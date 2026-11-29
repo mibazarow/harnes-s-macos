@@ -182,12 +182,12 @@ Swift 6 и SwiftUI, без Electron в рантайме. В простое — �
 
 ## Установка
 
-Последняя версия — [1.2.8](https://github.com/mibazarow/harnes-s-macos/releases/latest): `Harness-1.2.8.dmg`.
+Последняя версия — [1.5.0](https://github.com/mibazarow/harnes-s-macos/releases/latest): `Harness-1.5.0.dmg`.
 
 Открыть образ, перетащить `Harness.app` в `Applications`. Сборка подписана **Developer ID** и нотаризована Apple, если в релизе пристёгнут тикет нотаризации. Проверить это на скачанном файле можно так:
 
 ```bash
-xcrun stapler validate Harness-1.2.8.dmg
+xcrun stapler validate Harness-1.5.0.dmg
 spctl -a -vvv -t install /Applications/Harness.app
 ```
 
