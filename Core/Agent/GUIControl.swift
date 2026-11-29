@@ -328,7 +328,7 @@ enum AXTreeSignature {
     }
 
     static func of(pid: pid_t?, depth: Int = 3, budget: Int = 600) -> Signature? {
-        guard let pid else { return nil }
+        guard let pid, !AXBridge.isSelf(pid) else { return nil }
         let root = AXUIElementCreateApplication(pid)
         var nodes = budget
         let node = AXBridge.snapshot(root, depth: 0, budget: &nodes)

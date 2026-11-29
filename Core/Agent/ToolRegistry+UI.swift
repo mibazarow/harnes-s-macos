@@ -12,6 +12,21 @@ extension ToolRegistry {
         }
         guard InputAccess.isTrusted else { return .fail(InputAccess.refusal) }
 
+        // Своё окно не читаем: SwiftUI падает.
+        //
+        // Для чужого приложения AX идёт через сервер доступности и работает
+        // из любого потока. Для своего — вызов остаётся внутри процесса,
+        // попадает в SwiftUI и трогает AttributeGraph, который к фоновому
+        // обращению не готов: падение в `swift_beginAccess` (SIGSEGV/SIGBUS).
+        // Именно это убивало агента 29 ноября 2026 после кликов по своему окну.
+        // Гнать вызов в главный поток через `DispatchQueue.main.sync` нельзя:
+        // аргументы не Sendable, да и главный поток может быть занят агентом.
+        if AXBridge.isSelf(pid) {
+            return .fail("Своё собственное окно через AX не читаю: SwiftUI падает "
+                + "на обращении к своему AX-дереву из фонового потока. "
+                + "Для интерфейса Harness используй screenshot.")
+        }
+
         let root = AXUIElementCreateApplication(pid)
         switch action {
         case "tree":

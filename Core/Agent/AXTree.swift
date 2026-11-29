@@ -69,6 +69,17 @@ struct AXNode: Sendable, Equatable {
 }
 
 enum AXBridge {
+    /// Свой собственный процесс.
+    ///
+    /// К нему AX-запросы идут не через сервер доступности, а прямо внутри
+    /// процесса — и попадают в SwiftUI, который к AX относится как к чему-то,
+    /// что спрашивают только с главного потока. Мы спрашиваем из фонового
+    /// (агент работает в cooperative-пуле), AttributeGraph не потокобезопасен,
+    /// и `swift_beginAccess` падает с SIGSEGV. Поэтому себя не опрашиваем.
+    static var ownPID: pid_t { ProcessInfo.processInfo.processIdentifier }
+
+    static func isSelf(_ pid: pid_t) -> Bool { pid == ownPID }
+
     static func attribute(_ element: AXUIElement, _ key: String) -> CFTypeRef? {
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, key as CFString, &value) == .success else {
@@ -86,10 +97,14 @@ enum AXBridge {
         var size = CGSize.zero
         var hasPoint = false
         var hasSize = false
-        if let raw = attribute(element, kAXPositionAttribute) {
+        // Без force-cast: приложение вправе вернуть на месте AXValue что угодно,
+        // и `as!` на этом — падение всего агента из-за одного чужого окна.
+        if let raw = attribute(element, kAXPositionAttribute),
+           CFGetTypeID(raw) == AXValueGetTypeID() {
             hasPoint = AXValueGetValue(raw as! AXValue, .cgPoint, &point)
         }
-        if let raw = attribute(element, kAXSizeAttribute) {
+        if let raw = attribute(element, kAXSizeAttribute),
+           CFGetTypeID(raw) == AXValueGetTypeID() {
             hasSize = AXValueGetValue(raw as! AXValue, .cgSize, &size)
         }
         return hasPoint && hasSize ? (point, size) : nil
@@ -102,6 +117,13 @@ enum AXBridge {
     static func snapshot(_ element: AXUIElement, path: [Int] = [], depth: Int = 0,
                          budget: inout Int) -> AXNode {
         budget -= 1
+        // Себя не обходим: AX-запрос к своему же процессу остаётся внутри
+        // процесса и падает в SwiftUI (см. комментарий в `uiTool`).
+        var owner: pid_t = 0
+        if AXUIElementGetPid(element, &owner) == .success, owner == ownPID {
+            return AXNode(role: "self", title: "", value: "", identifier: "",
+                          position: nil, size: nil, enabled: true, path: path, children: [])
+        }
         let role = string(element, kAXRoleAttribute)
         let title = string(element, kAXTitleAttribute)
         let value = string(element, kAXValueAttribute)
