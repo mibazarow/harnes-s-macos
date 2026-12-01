@@ -34,6 +34,16 @@ enum Tuning {
     /// One memory line in the prompt. 200 characters cut most records mid-thought.
     static let memoryPromptBodyChars = 600
 
+    /// R46: the query section is appended after the stable memory block, so its budget
+    /// is separate. The 3 000-token block keeps its byte-stable order and stays cacheable;
+    /// 600 extra tokens for the current question are cheaper than a cold prefix on every
+    /// turn.
+    static let memoryQuerySectionTokens = 600
+
+    /// R46: at most one record per answer sentence. Eight is enough to cover the topic of
+    /// a question without turning the tail into a second memory dump.
+    static let memoryQuerySectionLimit = 8
+
     /// R30.7: how many earlier user messages the trust checker may quote.
     static let trustCandidateMessages = 10
 

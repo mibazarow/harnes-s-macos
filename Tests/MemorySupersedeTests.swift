@@ -103,7 +103,7 @@ final class MemorySupersedeTests: XCTestCase {
         XCTAssertEqual(first, second)
         XCTAssertEqual(before, after)
         XCTAssertTrue(first.contains("Противоречия"))
-        XCTAssertTrue(first.contains("Непрочитанные"))
+        XCTAssertTrue(first.contains("Никогда не читалось"))
     }
 
     func testSearchDisplayGroupsWithoutDiscardingFactsOrContradictions() {

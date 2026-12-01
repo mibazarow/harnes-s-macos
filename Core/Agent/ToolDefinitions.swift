@@ -831,6 +831,7 @@ extension ToolRegistry {
                 "quote": ["type": "string", "description": "Verbatim fragment of the user's message"],
                 "source_message_id": ["type": "string", "description": "Optional id of the user's message"],
                 "pinned": ["type": "boolean", "description": "true when the user asked to remember this explicitly"],
+                "critical": ["type": "boolean", "description": "true only for safety rules, credentials/signing, «never do», or client agreements; ranks above ordinary facts"],
                 "supersedes_id": ["oneOf": [["type": "integer"], ["type": "array", "items": ["type": "integer"], "minItems": 2]], "description": "Replace one id, or merge source ids into text; originals stay readable"],
                 "confirm": ["type": "boolean", "description": "User confirmed merging these ids into this text"],
                 "allow_pinned": ["type": "boolean", "description": "User explicitly authorized merging pinned sources"],

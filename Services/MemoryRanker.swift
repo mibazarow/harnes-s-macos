@@ -16,8 +16,9 @@ import Foundation
 /// for. And the decay is `0.985^days` (half weight in ~46 days), not `0.5^(days/30)`,
 /// which buried a month-old record.
 ///
-/// The prompt block deliberately stays ordered by area and id: reordering it on every
-/// touch would break the provider's prefix cache (M37, P34).
+/// The stable prompt block deliberately stays ordered by area, pinned, importance and
+/// id: reordering it on every touch would break the provider's prefix cache (M37, P34).
+/// R46 puts the question-specific records in a separately budgeted tail instead.
 enum MemoryRanker {
     /// Daily decay factor. Half the weight after ~46 days.
     static let dailyDecay: Double = 0.985
@@ -51,10 +52,16 @@ enum MemoryRanker {
         min(1 + frequencyStep * Double(max(hits, 0)), frequencyCap)
     }
 
-    /// 0.5 for a record explicitly marked worthless, 1 otherwise. Anything above 1 is
-    /// reserved for a future manual ranking.
+    /// R47: three levels, not a constant. `0` is an explicit "worthless", `1` is a normal
+    /// fact, and `2` marks a rule the answer must not violate. The top multiplier stays
+    /// at 1.5 on purpose: a critical but irrelevant record must not outrank a relevant
+    /// ordinary one merely because it was marked.
     static func importanceFactor(_ value: Int) -> Double {
-        value <= 0 ? 0.5 : 1
+        switch value {
+        case 0: return 0.5
+        case 2...: return 1.5
+        default: return 1
+        }
     }
 
     static func score(

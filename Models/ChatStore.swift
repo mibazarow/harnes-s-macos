@@ -51,6 +51,9 @@ final class ChatStore {
     /// R30.8: the memory block is read once per turn and shared by the prompt and the
     /// trust instructions. Nil means "outside a turn" — the prompt then reads its own.
     private var promptMemoryBlock: [MemoryItem]?
+    /// R46: the question-specific tail of the memory block. Kept separately so the
+    /// stable part stays byte-identical and only the tail changes between turns.
+    private var promptMemoryQueryBlock: [MemoryItem]?
     var compactionTask: Task<Void, Never>?
     /// Compaction is expensive and can fail for reasons outside our control (provider
     /// down, summary rejected). Without a cooldown a broken summary would be retried on
@@ -233,7 +236,10 @@ final class ChatStore {
         var assistantID = initialID
         var stepIndex = 0
         // The memory snapshot belongs to this turn; the next one reads fresh records.
-        defer { promptMemoryBlock = nil }
+        defer {
+            promptMemoryBlock = nil
+            promptMemoryQueryBlock = nil
+        }
 
         // R18.11: a fresh stop flag and a fresh click/event budget for this turn. The
         // focus restore runs on every exit path, including errors and Stop.
@@ -293,6 +299,7 @@ final class ChatStore {
         let trustCandidates = Self.trustCandidates(current: text, messages: messages)
         let memorySelection = await Self.promptMemoriesWithOverflow(services: services, query: text)
         promptMemoryBlock = memorySelection.items
+        promptMemoryQueryBlock = memorySelection.queryItems
         promptMemoryOmitted = memorySelection.omitted
         promptMemoryOmittedByArea = memorySelection.omittedByArea
         let trustInstructions = (promptMemoryBlock ?? [])
@@ -625,14 +632,23 @@ final class ChatStore {
     /// block after it even when nothing had been remembered or forgotten (M37). Query
     /// relevance still drives `memory_search`; the prompt keeps a stable order.
     static func promptMemories(services: AppServices, query _: String) async -> [MemoryItem] {
+        // M37: the stable block ignores the question on purpose. The query-specific
+        // records live in a separate tail (`queryItems`), so this list stays identical
+        // between two turns that ask different things.
         await promptMemoriesWithOverflow(services: services, query: "").items
     }
 
     static func promptMemoriesWithOverflow(
         services: AppServices,
-        query _: String
-    ) async -> (items: [MemoryItem], omitted: Int, omittedByArea: [String: Int]) {
-        (try? await services.memory.forPromptWithOverflow()) ?? ([], 0, [:])
+        query: String
+    ) async -> (
+        items: [MemoryItem],
+        omitted: Int,
+        omittedByArea: [String: Int],
+        queryItems: [MemoryItem]
+    ) {
+        (try? await services.memory.forPromptWithOverflow(query: query))
+            ?? ([], 0, [:], [])
     }
 
     /// R30.7: `current` is this turn's message; earlier user messages are the fallback
@@ -777,8 +793,12 @@ final class ChatStore {
         } else {
             memories = []
         }
-        promptMemoryCount = memories.count
-        promptMemoryTokens = memories.reduce(0) { $0 + TokenEstimator.tokens(in: $1.promptText) }
+        // R46: the question-specific tail is read with the stable block but rendered
+        // after it. Nil outside a turn means there is no current question to answer.
+        let queryMemories = promptMemoryQueryBlock ?? []
+        promptMemoryCount = memories.count + queryMemories.count
+        promptMemoryTokens = (memories + queryMemories)
+            .reduce(0) { $0 + TokenEstimator.tokens(in: $1.promptText) }
         if !promptMemoryOmittedByArea.isEmpty {
             // B6: one line names the areas that did not fit, so the budget can be judged
             // from the log instead of guessed from a silent omission.
@@ -787,7 +807,7 @@ final class ChatStore {
                 .joined(separator: ",")
             Self.logLatency("memory_omitted total=\(promptMemoryOmitted) \(detail)")
         }
-        if let services, !memories.isEmpty {
+        if let services, !memories.isEmpty || !queryMemories.isEmpty {
             // R30.2/R30.3: grouped by area, one line per record. Lessons are corrections
             // and are always here; they outrank facts. R30.8: the body is 600 characters
             // and the block is already bounded by tokens, not by a row count.
@@ -808,11 +828,11 @@ final class ChatStore {
             }.joined(separator: "\n")
             if !memoryTouchedThisTurn {
                 memoryTouchedThisTurn = true
-                try? await services.memory.touch(ids: memories.map(\.id))
+                try? await services.memory.touch(ids: (memories + queryMemories).map(\.id))
             }
             // R34.1: say what did not fit instead of letting the block look complete.
             let omitted = promptMemoryOmitted
-            var block = """
+            var block: String = """
 
             # Saved user memory
             These facts are already known. Use them without asking again. Do not restate them to the user just to confirm.
@@ -823,6 +843,25 @@ final class ChatStore {
             if omitted > 0 {
                 block += "\n" + PromptBlockBudget.omittedLine(omitted, noun: "записей")
                     + " (бюджет памяти); найдутся через memory_search."
+            }
+            // R46: the variable part is the last bytes of the block. The stable block
+            // above is unchanged, so the provider's exact prefix survives; only this
+            // tail moves when the question changes.
+            if !queryMemories.isEmpty {
+                // R46: make the invariant visible in the log. The stable block's hash must
+                // not change when only the question changes; the tail ids must.
+                let stableText = memories.map(\.promptText).joined(separator: "\n")
+                let stableKey = MemoryService.hash(stableText).prefix(8)
+                Self.logLatency(
+                    "memory_query_section stable=\(stableKey) "
+                        + "tail_ids=\(queryMemories.map { String($0.id) }.joined(separator: ","))"
+                )
+                let queryLines: String = queryMemories.map { item -> String in
+                    let mark = item.pinned ? "📌 " : ""
+                    return "- \(mark)\(item.promptText)"
+                }.joined(separator: "\n")
+                block += "\n\n## По текущему вопросу\n"
+                block += queryLines
             }
             parts.append(block)
         }

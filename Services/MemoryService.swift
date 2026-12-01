@@ -2,9 +2,29 @@ import CryptoKit
 import Foundation
 import GRDB
 
+/// R48: the small vocabulary the graph actually uses. `about` links a fact to a person,
+/// `supersedes` points from the replacement to the record it replaced, `contradicts`
+/// marks two current records that cannot both be true, `refines` narrows an earlier
+/// record, and `related` is the undirected fallback.
+enum MemoryRelation: String, CaseIterable, Sendable {
+    case about
+    case supersedes
+    case contradicts
+    case refines
+    case related
+
+    /// Relations a retrieval walk must not follow: `supersedes` leads to the outdated
+    /// record, which the active clause already hides.
+    static let notTraversed: Set<String> = [MemoryRelation.supersedes.rawValue]
+}
+
 actor MemoryService {
     private let database: AppDatabase
     private let backupDirectory: URL
+
+    /// R48: one hop is worth this share of the match that found the seed. Deeper walks
+    /// turn a 328-record base into noise.
+    static let linkWeight: Double = 0.6
 
     /// High similarity only nominates candidates; it never authorizes consolidation.
     /// Measured on the live base (182 embedded records): unrelated pairs sit near 0.70,
@@ -68,15 +88,53 @@ actor MemoryService {
                 }
             }
             let unread = items.filter { $0.hits == 0 && !$0.pinned }
+            // R49: a record may be unread because it is ballast, because it is outdated,
+            // or because the index lost it. The third case is a code bug, not a content
+            // problem, so the report names the ids whose own words do not answer from
+            // `memory_fts`. A plain rowid lookup is not enough: an external-content FTS
+            // table can still find the row through the content table.
+            let missingFromIndex = unread.compactMap { item -> Int64? in
+                let tokens = Self.tokenSet(item.content).sorted().prefix(5)
+                guard !tokens.isEmpty else { return nil }
+                let match = tokens.map { "\"\($0)\"*" }.joined(separator: " OR ")
+                let indexed = try? Int64.fetchOne(
+                    db,
+                    sql: "SELECT rowid FROM memory_fts WHERE memory_fts MATCH ? AND rowid = ?",
+                    arguments: [match, item.id]
+                )
+                return indexed == nil ? item.id : nil
+            }
             var sections = ["# Отчёт памяти",
                             "Точных дублей: \(exact.count); похожих на проверку: \(likely.count); непрочитанных незакреплённых: \(unread.count).",
                             "Только предложения. Данные памяти не изменены. Сводки требуют проверки смысла и подтверждения."]
             sections.append(Self.reportSection("Точные дубли", groups: exact))
             sections.append(Self.reportSection("Похожие, проверь", groups: likely))
             sections.append("## Противоречия\n" + (conflicts.isEmpty ? "Не обнаружены эвристикой." : conflicts.joined(separator: "\n\n")))
-            sections.append("## Непрочитанные кандидаты\n" + unread.map { "#\($0.id): \($0.content)" }.joined(separator: "\n"))
+            sections.append(Self.unreadSection(unread, missingFromIndex: missingFromIndex))
             return sections.joined(separator: "\n\n") + "\n"
         }
+    }
+
+    /// R49: the manual pass needs id, area, a recognizable prefix and the creation date;
+    /// the full body stays one `memory_search` away. Decision is the user's, so nothing
+    /// is archived or deleted here.
+    static func unreadSection(_ items: [MemoryItem], missingFromIndex: [Int64]) -> String {
+        guard !items.isEmpty else { return "## Никогда не читалось\nНе обнаружено." }
+        let rows = items.map { item -> String in
+            let body = item.content
+                .replacingOccurrences(of: "\n", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let snippet = body.count > 80 ? String(body.prefix(80)) + "…" : body
+            return "- #\(item.id) [\(item.area)] \(item.createdAt): \(snippet)"
+        }
+        var section = "## Никогда не читалось\n"
+            + "Всего: \(items.count). Разбор ручной: дубль, устаревшее или не находится по словам.\n"
+            + rows.joined(separator: "\n")
+        if !missingFromIndex.isEmpty {
+            section += "\n\nНесинхронизированные с memory_fts: "
+                + missingFromIndex.map { "#\($0)" }.joined(separator: ", ")
+        }
+        return section
     }
 
     private static func appendPair(_ pair: [MemoryItem], to groups: inout [[MemoryItem]]) {
@@ -196,6 +254,7 @@ actor MemoryService {
             let now = Timestamps.now()
             let mergedTags = tags.isEmpty ? duplicate.tags : Array(Set(duplicate.tags + tags)).sorted()
             let mergedPin = pinned || duplicate.pinned
+            let mergedImportance = Self.mergedImportance(existing: duplicate.importance, incoming: importance)
             let tagsJSON = String(data: try JSONEncoder().encode(mergedTags), encoding: .utf8) ?? "[]"
             try database.queue.write { db in
                 try db.execute(sql: """
@@ -203,12 +262,12 @@ actor MemoryService {
                         content_hash = ?, quote = COALESCE(?, quote),
                         quote_message_id = COALESCE(?, quote_message_id),
                         quote_verified = MAX(quote_verified, ?),
-                        importance = MIN(importance, ?), updated_at = ?
+                        importance = ?, updated_at = ?
                     WHERE id = ?
                     """, arguments: [
                         content, kind, area, tagsJSON, mergedPin ? 1 : 0, hash,
                         quote, quoteMessageID, quoteVerified ? 1 : 0,
-                        max(0, min(importance, 3)), now, duplicate.id
+                        mergedImportance, now, duplicate.id
                     ])
             }
 
@@ -224,7 +283,7 @@ actor MemoryService {
                 lastUsedAt: duplicate.lastUsedAt,
                 area: area,
                 quote: quote ?? duplicate.quote,
-                importance: min(duplicate.importance, max(0, min(importance, 3)))
+                importance: mergedImportance
             )
         }
 
@@ -251,6 +310,11 @@ actor MemoryService {
         // R33.1: a fact that names a known person joins the graph right away. Failure
         // here must not undo the save.
         try? autoLinkPerson(id: id, content: content, area: area)
+        // R48: a replacement is a graph edge, not only a column. The walk skips it, but
+        // the audit trail can now answer "what replaced this" without scanning columns.
+        if let supersedesID {
+            try? link(id, supersedesID, relation: MemoryRelation.supersedes.rawValue, directed: true)
+        }
 
         return MemoryItem(
             id: id,
@@ -412,15 +476,17 @@ actor MemoryService {
                 arguments: [old, Timestamps.now(), newID]
             )
         }
+        try? link(newID, old, relation: MemoryRelation.supersedes.rawValue, directed: true)
     }
 
     /// Memories injected into the prompt. R30.8: bounded by tokens, not by rows.
     ///
-    /// Order is stable — the prompt groups by area, pinned first inside an area — so the
-    /// prefix stays byte-identical between turns and the provider can reuse its prompt
-    /// cache. When the block does not fit, areas are served in prompt order and only the
-    /// overflow at the end is dropped: the old `id ASC` limit hid the newest records.
-    /// `relevance` (id → score) breaks ties inside an area for the current turn's query.
+    /// Order is stable — the prompt groups by area, pinned first inside an area, then
+    /// critical over ordinary — so the prefix stays byte-identical between turns and the
+    /// provider can reuse its prompt cache. When the block does not fit, areas are served
+    /// in prompt order and only the overflow at the end is dropped: the old `id ASC`
+    /// limit hid the newest records. `relevance` (id → score) breaks ties inside an area
+    /// for the current turn's query.
     func forPrompt(
         budgetTokens: Int = Tuning.memoryPromptBudgetTokens,
         relevance: [Int64: Double] = [:]
@@ -430,11 +496,17 @@ actor MemoryService {
 
     /// R34.1: the prompt says how many records did not fit. A block that silently drops
     /// half of what it knows reads as if that half never existed.
+    ///
+    /// R46: `query` does not reorder the stable block. It adds a separate, separately
+    /// budgeted tail that answers the current question, so the provider's cached prefix
+    /// is byte-identical while consecutive turns that differ only by the question still
+    /// carry the right facts.
     func forPromptWithOverflow(
         budgetTokens: Int = Tuning.memoryPromptBudgetTokens,
-        relevance: [Int64: Double] = [:]
-    ) throws -> (items: [MemoryItem], omitted: Int, omittedByArea: [String: Int]) {
-        try database.queue.read { db in
+        relevance: [Int64: Double] = [:],
+        query: String = ""
+    ) throws -> (items: [MemoryItem], omitted: Int, omittedByArea: [String: Int], queryItems: [MemoryItem]) {
+        let stable = try database.queue.read { db in
             // R30.3: corrections are always in the prompt, newest twenty of them; other
             // areas are bounded by the token budget. `scope = 'user'` keeps indexed
             // workspace chunks out of the prompt: they live in the same table.
@@ -458,6 +530,9 @@ actor MemoryService {
                 let rightRank = rank[right.area] ?? priority.count
                 if leftRank != rightRank { return leftRank < rightRank }
                 if left.pinned != right.pinned { return left.pinned }
+                // R47: inside one area a critical rule (`importance = 2`) sits above
+                // ordinary facts. This is deterministic, so the prefix cache survives.
+                if left.importance != right.importance { return left.importance > right.importance }
                 let leftScore = relevance[left.id] ?? 0
                 let rightScore = relevance[right.id] ?? 0
                 if leftScore != rightScore { return leftScore > rightScore }
@@ -487,8 +562,66 @@ actor MemoryService {
                 result.append(item)
                 used += cost
             }
-            return (result, omitted, omittedByArea)
+            return (items: result, omitted: omitted, omittedByArea: omittedByArea)
         }
+
+        var omittedByArea = stable.omittedByArea
+        var queryItems: [MemoryItem] = []
+        if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let section = try querySection(
+                for: query,
+                excluding: Set(stable.items.map(\.id))
+            )
+            queryItems = section.items
+            for (area, count) in section.omittedByArea {
+                omittedByArea[area, default: 0] += count
+            }
+        }
+        return (
+            stable.items,
+            omittedByArea.values.reduce(0, +),
+            omittedByArea,
+            queryItems
+        )
+    }
+
+    /// R46: the tail of the memory block. Records come from the same ranked lexical
+    /// search `memory_search` uses, so "relevance to the question" is real and not a
+    /// substring guess. The section has its own token budget and never repeats a record
+    /// that is already in the stable block.
+    func querySection(
+        for query: String,
+        excluding excludedIDs: Set<Int64>,
+        budgetTokens: Int = Tuning.memoryQuerySectionTokens,
+        limit: Int = Tuning.memoryQuerySectionLimit
+    ) throws -> (items: [MemoryItem], omittedByArea: [String: Int]) {
+        guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return ([], [:])
+        }
+        // Ask for more than the section can hold: lessons and already-shown records are
+        // filtered out below, and the budget is the real gate.
+        let ranked = try search(query, limit: max(limit * 3, limit), fallback: false)
+        let candidates = ranked
+            .filter { item in
+                item.area != "lessons"
+                    && item.importance > 0
+                    && !excludedIDs.contains(item.id)
+            }
+            .prefix(limit)
+
+        var items: [MemoryItem] = []
+        var omittedByArea: [String: Int] = [:]
+        var used = 0
+        for item in candidates {
+            let cost = TokenEstimator.tokens(in: item.promptText)
+            guard used + cost <= budgetTokens else {
+                omittedByArea[item.area, default: 0] += 1
+                continue
+            }
+            items.append(item)
+            used += cost
+        }
+        return (items, omittedByArea)
     }
 
     /// R30.8: records created before the hash column was added were invisible to the
@@ -565,12 +698,23 @@ actor MemoryService {
 
     // MARK: - Links (R33.1)
 
-    /// One undirected edge, stored as two rows so a lookup is a plain index read.
-    func link(_ a: Int64, _ b: Int64, relation: String = "related") throws {
+    /// One edge, usually stored as two rows so a lookup is a plain index read.
+    ///
+    /// R48: `supersedes` is directional (replacement → replaced) and is stored one way;
+    /// the rest of the vocabulary is undirected. Unknown relation names are rejected
+    /// here instead of silently entering the graph as dead vocabulary.
+    func link(_ a: Int64, _ b: Int64, relation: String = "related", directed: Bool = false) throws {
         guard a != b else { return }
+        guard MemoryRelation(rawValue: relation) != nil else {
+            throw ConfigurationError.invalidArguments(
+                "Неизвестная связь '\(relation)': "
+                    + MemoryRelation.allCases.map(\.rawValue).joined(separator: " | ")
+            )
+        }
         let now = Timestamps.now()
+        let pairs = directed ? [(a, b)] : [(a, b), (b, a)]
         try database.queue.write { db in
-            for (from, to) in [(a, b), (b, a)] {
+            for (from, to) in pairs {
                 try db.execute(sql: """
                     INSERT OR IGNORE INTO memory_links (from_id, to_id, relation, created_at)
                     VALUES (?, ?, ?, ?)
@@ -589,21 +733,28 @@ actor MemoryService {
     }
 
     /// Neighbours of the given records, as `neighbour -> seed`. The caller decides how
-    /// much a link is worth; this only reports the graph.
-    func neighbours(of ids: [Int64]) -> [Int64: Int64] {
+    /// much a link is worth; this only reports the graph. R48: `supersedes` is not
+    /// followed — it points at the outdated record, which must not come back as a hit.
+    func neighbours(
+        of ids: [Int64],
+        excluding excludedRelations: Set<String> = MemoryRelation.notTraversed
+    ) -> [Int64: Int64] {
         guard !ids.isEmpty else { return [:] }
         let placeholders = Array(repeating: "?", count: ids.count).joined(separator: ",")
         let rows = (try? database.queue.read { db in
             try Row.fetchAll(
                 db,
                 sql: """
-                    SELECT from_id, to_id FROM memory_links WHERE from_id IN (\(placeholders))
+                    SELECT from_id, to_id, relation FROM memory_links
+                    WHERE from_id IN (\(placeholders))
                     """,
                 arguments: StatementArguments(ids)
             )
         }) ?? []
         var result: [Int64: Int64] = [:]
         for row in rows {
+            let relation: String = row["relation"]
+            guard !excludedRelations.contains(relation) else { continue }
             let from: Int64 = row["from_id"]
             let to: Int64 = row["to_id"]
             if result[to] == nil { result[to] = from }
@@ -684,8 +835,8 @@ actor MemoryService {
 
     /// B6: a record nobody has ever read is ballast in a budget that is already full.
     /// After 30 days it stops entering the prompt (`importance = 0`); it is not deleted
-    /// and `memory_search` still finds it. Pinned records and lessons are exempt: the
-    /// user asked for those.
+    /// and `memory_search` still finds it. Pinned records, lessons and critical records
+    /// (`importance = 2`) are exempt: the user asked for those or marked them as rules.
     @discardableResult
     func demoteUnread(now: Date = Date(), olderThanDays: Int = 30) throws -> Int {
         let cutoff = ISO8601DateFormatter().string(
@@ -694,7 +845,7 @@ actor MemoryService {
         return try database.queue.write { db in
             try db.execute(sql: """
                 UPDATE memory SET importance = 0, updated_at = ?
-                WHERE hits = 0 AND pinned = 0 AND importance > 0
+                WHERE hits = 0 AND pinned = 0 AND importance > 0 AND importance < 2
                   AND area != 'lessons'
                   AND created_at < ?
                 """, arguments: [Timestamps.now(), cutoff])
@@ -725,6 +876,21 @@ actor MemoryService {
             try pruneOrphanEmbeddings()
         }
         return removed
+    }
+
+    /// R47: three levels with explicit meaning.
+    ///
+    /// A later write only moves a record when it says so. `0` is an explicit downgrade
+    /// (an unverified claim), `2` is an explicit promotion (safety rule, credentials,
+    /// "never do"), and the default `1` leaves the existing level alone. Plain `min`
+    /// would erase a critical mark on the next restatement; plain `max` would turn a
+    /// correction back into a trusted fact.
+    static func mergedImportance(existing: Int, incoming: Int) -> Int {
+        switch incoming {
+        case 0: return 0
+        case 2...: return max(existing, min(incoming, 3))
+        default: return max(0, min(existing, 3))
+        }
     }
 
     /// Stable content hash used for deduplication and for reusing embeddings.
@@ -789,7 +955,7 @@ actor MemoryService {
         }
     }
 
-    func search(_ query: String, limit: Int = 12) throws -> [MemoryItem] {
+    func search(_ query: String, limit: Int = 12, fallback: Bool = true) throws -> [MemoryItem] {
         let normalized = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !normalized.isEmpty else {
             return try recent(limit: limit)
@@ -807,7 +973,7 @@ actor MemoryService {
         let match = tokens.map { "\"\($0)\"*" }.joined(separator: " OR ")
 
         do {
-            let found: [MemoryItem] = try database.queue.read { db in
+            let ranked: [MemoryItem] = try database.queue.read { db in
                 // Read more than asked: the priors can move a record a few positions,
                 // and cutting to `limit` before ranking would hide the candidates the
                 // priors exist to promote (P34).
@@ -827,10 +993,10 @@ actor MemoryService {
                 let formatter = ISO8601DateFormatter()
                 // B12: a question about the past does not punish old records.
                 let past = MemoryRanker.isPastQuestion(query)
-                let ranked = rows.map { row -> MemoryItem in
+                let items = rows.map { row -> MemoryItem in
                     var item = Self.item(from: row)
-                    let lastUsed = (item.lastUsedAt ?? item.createdAt)
-                        .flatMap { formatter.date(from: $0) }
+                    let stamp = item.lastUsedAt ?? item.createdAt
+                    let lastUsed = formatter.date(from: stamp)
                     item.score = MemoryRanker.score(
                         relevance: MemoryRanker.relevance(bm25: row["rank"]),
                         hits: item.hits,
@@ -841,20 +1007,47 @@ actor MemoryService {
                     )
                     return item
                 }
-                return ranked
-                    .sorted { ($0.score ?? 0) > ($1.score ?? 0) }
-                    .prefix(limit)
-                    .map { $0 }
+                return items.sorted {
+                    let left = $0.score ?? 0
+                    let right = $1.score ?? 0
+                    return left == right ? $0.id < $1.id : left > right
+                }
             }
             // B12: an empty result is a dead end for the agent. When nothing matched,
             // the last two days are what it most likely wanted anyway.
-            if found.isEmpty {
-                return try recent(sinceHours: 48, limit: limit)
+            if ranked.isEmpty {
+                return fallback ? try recent(sinceHours: 48, limit: limit) : []
             }
-            return found
+            return expanded(Array(ranked.prefix(limit)), limit: limit)
         } catch {
-            return try list(limit: limit)
+            return fallback ? try list(limit: limit) : []
         }
+    }
+
+    /// R48: one hop from the records a word actually matched. A linked fact may share no
+    /// words with the question, so it can only arrive through the graph. The edge is
+    /// worth `linkWeight` of the seed's score, and `supersedes` is not followed — that
+    /// edge leads back to the record the current one replaced.
+    private func expanded(_ seeds: [MemoryItem], limit: Int) -> [MemoryItem] {
+        guard !seeds.isEmpty else { return [] }
+        let seedScores = Dictionary(uniqueKeysWithValues: seeds.map { ($0.id, $0.score ?? 0) })
+        let present = Set(seeds.map(\.id))
+        let neighbours = neighbours(of: seeds.map(\.id))
+        let missing = neighbours.keys.filter { !present.contains($0) }
+        guard !missing.isEmpty else { return seeds }
+        let resolved = items(ids: Array(missing))
+
+        var result = seeds
+        for (neighbour, seed) in neighbours {
+            guard !present.contains(neighbour), var item = resolved[neighbour] else { continue }
+            item.score = (seedScores[seed] ?? 0) * Self.linkWeight
+            result.append(item)
+        }
+        return Array(result.sorted {
+            let left = $0.score ?? 0
+            let right = $1.score ?? 0
+            return left == right ? $0.id < $1.id : left > right
+        }.prefix(limit))
     }
 
     /// B12: the fallback list. Active records written or used in the last `hours`,

@@ -148,6 +148,10 @@ extension ToolRegistry {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let claim = MemoryClaim.check(text: text, area: area, verifiedCommand: verifiedCommand)
         let unverified = claim == .unverified
+        // R47: level 2 is set only by an explicit flag. An unverified claim always stays
+        // at 0: it is not trusted enough to be a rule, however critical it sounds.
+        let critical = Self.bool(args, "critical") ?? false
+        let importance = unverified ? 0 : (critical ? 2 : 1)
         let tags = unverified ? [MemoryClaim.unverifiedTag] : []
 
         let item = try await memory.add(
@@ -160,7 +164,7 @@ extension ToolRegistry {
             quoteMessageID: currentUserMessageID.map(String.init),
             quoteVerified: true,
             supersedesID: supersedesID,
-            importance: unverified ? 0 : 1
+            importance: importance
         )
 
         // R33.4: embed now, not at the next re-index. Best-effort: the record is
