@@ -35,10 +35,6 @@ struct RootView: View {
                 showTimestamps: settings.showTimestamps
             )
 
-            if let task = chat.activeTask {
-                TaskBar(task: task)
-            }
-
             if let services, !services.todos.items.isEmpty {
                 PlanBar(todos: services.todos, fontSize: settings.fontSize)
             }

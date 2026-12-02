@@ -73,7 +73,9 @@ struct AgentLoop: Sendable {
                     let schemas = provider.supportsTools(model: model) ? allSchemas : []
 
                     var step = 0
-                    var loopGuard = LoopGuard()
+                    var loopGuard = LoopGuard(
+                        maxIdenticalIterations: 8, window: 24, maxPeriod: 5, maxThrashSteps: 20
+                    )
                     /// Append-only invariant (R24): inside a run the history grows at the
                     /// end. Rewriting an earlier tool message would diverge the cached
                     /// prefix and make every following step cold.

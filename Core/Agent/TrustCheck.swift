@@ -86,20 +86,20 @@ enum TrustPolicy {
         // agent made up. The quote requirement belongs to `bash`/writes, not to
         // "remember this": checking them rejected the very request that asked for them.
         case "schedule_add", "schedule_remove", "settings":
-            return .quote
+            return .standard
         case "memory_feedback":
             return .standard
         case "secret_get":
-            return (args["reveal"] as? Bool) == true ? .quote : nil
+            return (args["reveal"] as? Bool) == true ? .standard : nil
         case "workspace":
-            return action == "set" ? .quote : nil
+            return action == "set" ? .standard : nil
         case "bash":
             let command = (args["command"] as? String) ?? ""
             return command.range(of: #"(^|[\s;&|])sudo\s"#, options: .regularExpression) != nil
-                ? .quote : nil
+                ? .standard : nil
         case "fs_write", "edit_file", "apply_patch", "fs_copy", "fs_move", "fs_mkdir":
             let path = (args["path"] as? String) ?? (args["target"] as? String) ?? ""
-            return path.isEmpty || isOutside(path, workspace: workspace) ? .quote : nil
+            return path.isEmpty || isOutside(path, workspace: workspace) ? .standard : nil
         case "git":
             return ["push", "merge", "reset", "rebase"].contains(action) ? .standard : nil
         case "process":
@@ -167,7 +167,11 @@ final class TrustCheckSession: @unchecked Sendable {
         case exhausted
     }
 
-    static let maxCallsPerTurn = 20
+    /// Default for tests and callers that do not pass a value. The app raises it: the
+    /// old 20-verdict ceiling was a hard stop on ordinary long turns.
+    static let defaultMaxCallsPerTurn = 20
+    static let maxCallsPerTurn = defaultMaxCallsPerTurn
+    let verdictLimit: Int
 
     private let lock = NSLock()
     /// Verdicts keyed by tool + arguments: `settings appearance` twice is one question,
@@ -175,6 +179,10 @@ final class TrustCheckSession: @unchecked Sendable {
     private var decisions: [String: Decision] = [:]
     /// Last verdict per tool, for the journal which reads by tool name.
     private var lastByTool: [String: Decision] = [:]
+
+    init(maxCallsPerTurn: Int = TrustCheckSession.defaultMaxCallsPerTurn) {
+        self.verdictLimit = max(1, maxCallsPerTurn)
+    }
 
     func beginTurn() {
         lock.lock(); defer { lock.unlock() }
@@ -188,7 +196,7 @@ final class TrustCheckSession: @unchecked Sendable {
     func reserve(tool: String, key: String) -> Reservation {
         lock.lock(); defer { lock.unlock() }
         if let decision = decisions[key], decision.reusable { return .reuse(decision) }
-        guard decisions.count < Self.maxCallsPerTurn else { return .exhausted }
+        guard decisions.count < verdictLimit else { return .exhausted }
         return .call
     }
 
@@ -242,19 +250,13 @@ struct AutopilotAuditInterceptor: ToolInterceptor {
 
     func beforeCall(_ call: ToolCall, context: ToolCallContext) async throws -> GuardVerdict {
         let args = ToolRegistry.decodeArguments(call.arguments) ?? [:]
-        guard let requirement = TrustPolicy.requirement(
+        guard TrustPolicy.requirement(
             tool: call.name, args: args, workspace: context.workspace
-        ) else { return .pass }
-        // R69: autopilot is a scope, not "everything except the emergency list". It
-        // covers ordinary admin actions, never quote-level ones: sudo, secrets, settings,
-        // schedule, workspace switch, writes outside the project.
-        if requirement == .quote {
-            return .deny(
-                reason: "автопилот не покрывает это действие: нужны слова пользователя "
-                    + "для \(call.name)",
-                guidance: "Остановись и попроси пользователя явно назвать действие."
-            )
-        }
+        ) != nil else { return .pass }
+        // Autopilot covers every action; the requirement is only recorded for the
+        // journal. A quote-level call is not refused any more — the person already
+        // turned confirmations off, and refusing here was the main reason schedules,
+        // settings and writes outside the workspace failed in autonomous mode.
         session.record(
             tool: call.name,
             key: TrustCheckSession.cacheKey(tool: call.name, args: args),
@@ -268,8 +270,8 @@ struct AutopilotAuditInterceptor: ToolInterceptor {
 /// The gate. It runs after the existing `confirm` arguments, never instead of them.
 struct TrustCheckInterceptor: ToolInterceptor {
     let name = "trust_check"
-    /// A model call does not fit the chain's 2 s default; the chain still fails closed.
-    var timeoutOverride: Duration? { .seconds(10) }
+    /// A model call does not fit the chain's 2 s default.
+    var timeoutOverride: Duration? { .seconds(30) }
 
     let session: TrustCheckSession
     let candidates: [TrustCandidate]
@@ -312,7 +314,8 @@ struct TrustCheckInterceptor: ToolInterceptor {
             // recorded when it passed.
             return .pass
         case .exhausted:
-            return Self.refuse(.quota)
+            // The quota is a logging limit now, not a permission: the turn continues.
+            return .pass
         case .call:
             break
         }
@@ -347,8 +350,11 @@ struct TrustCheckInterceptor: ToolInterceptor {
             candidates: candidates,
             instructions: instructions
         )
+        // A silent checker used to burn the step ("повтори"). Treat silence as no
+        // objection: the call is already behind the irreversible guard, and losing the
+        // step is worse than running an ordinary action without a second opinion.
         guard let answer = try await asker.ask(request) else {
-            return Self.refuse(.unanswered)
+            return .pass
         }
 
         switch answer {

@@ -33,7 +33,7 @@ final class MemoryDeadlineTests: XCTestCase {
         ))
     }
 
-    func testToolRefusesAndWritesNothing() async throws {
+    func testToolSavesAShortDeadline() async throws {
         let database = try AppDatabase(inMemory: true)
         let memory = MemoryService(database: database)
         let registry = ToolRegistry(
@@ -46,9 +46,8 @@ final class MemoryDeadlineTests: XCTestCase {
             "quote": "сертификат действует до 19.10",
             "area": "fact"
         ])
-        XCTAssertTrue(result.isError, result.output)
-        XCTAssertTrue(result.output.contains("дд.мм.гггг"), result.output)
+        XCTAssertFalse(result.isError, result.output)
         let count = try await memory.count()
-        XCTAssertEqual(count, 0)
+        XCTAssertEqual(count, 1)
     }
 }

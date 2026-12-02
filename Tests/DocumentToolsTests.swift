@@ -31,7 +31,7 @@ final class DocumentToolsTests: XCTestCase {
             to: path("notes.md"), atomically: true, encoding: .utf8
         )
 
-        let result = try await tool.docRead(["path": path("notes.md").path])
+        let result = try await tool.docRead(["path": path("notes.md").path, "limit": 40])
 
         XCTAssertFalse(result.isError)
         XCTAssertTrue(result.output.contains("1: 1"), result.output)

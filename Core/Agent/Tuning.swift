@@ -24,7 +24,7 @@ enum Tuning {
     static let imageTokenEstimate = 1_100
 
     /// Ceiling for the serialized tool catalog, used by the schema budget test.
-    static let schemaTokenBudget = 5_600
+    static let schemaTokenBudget = 7_000
 
     /// R30.8: the memory block is bounded by tokens, not by a row count. Forty rows cut
     /// a third of a 57-record base while the newest records stayed invisible; 3 000

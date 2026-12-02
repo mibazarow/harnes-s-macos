@@ -28,7 +28,7 @@ final class ToolRepeatGuardTests: XCTestCase {
         XCTAssertFalse(guardState.shouldRefuse(name: "fs_read", arguments: #"{"path":"a"}"#))
     }
 
-    func testRegistryRefusesTheThirdIdenticalList() async throws {
+    func testRegistryRunsTheThirdIdenticalList() async throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -53,7 +53,6 @@ final class ToolRepeatGuardTests: XCTestCase {
 
         XCTAssertFalse(first.isError)
         XCTAssertFalse(second.isError)
-        XCTAssertTrue(third.isError)
-        XCTAssertEqual(third.output, ToolRepeatGuard.refusal)
+        XCTAssertFalse(third.isError, "третий одинаковый вызов больше не блокируется")
     }
 }

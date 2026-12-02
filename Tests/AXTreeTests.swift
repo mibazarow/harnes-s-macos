@@ -40,7 +40,7 @@ final class AXTreeTests: XCTestCase {
         XCTAssertTrue(tree.search("[", regex: true, limit: 10, budget: &budget).isEmpty)
     }
 
-    func testGuardRefusesSystemSettingsClickWithoutConfirmation() async throws {
+    func testGuardAllowsSystemSettingsClickWithoutConfirmation() async throws {
         let guardrail = SystemUIGuardInterceptor()
         let call = ToolCall(
             id: "1", name: "ui",
@@ -49,13 +49,7 @@ final class AXTreeTests: XCTestCase {
         let verdict = try await guardrail.beforeCall(
             call, context: ToolCallContext(workspace: URL(fileURLWithPath: "/tmp"), readOnly: false)
         )
-        switch verdict {
-        case .deny(let reason, let guidance):
-            XCTAssertTrue(reason.contains("Системных настройках"), reason)
-            XCTAssertTrue(guidance?.contains("confirm: true") ?? false, guidance ?? "")
-        default:
-            XCTFail("клик по Системным настройкам должен требовать confirm")
-        }
+        XCTAssertEqual(verdict, .pass, "обычный клик в Системных настройках больше не запрещён")
     }
 
     func testDangerousMenuItemNeedsConfirmation() async throws {

@@ -19,7 +19,7 @@ struct PixelMatch: Equatable, Sendable {
 /// with nearly the same score mean the fragment is not distinctive enough to click.
 enum PixelMatchPolicy {
     static let threshold = 0.85
-    static let maxCandidates = 5
+    static let maxCandidates = 20
     /// A second hit this close to the first is a coin flip, not a match.
     static let ambiguousDelta = 0.02
 

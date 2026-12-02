@@ -47,11 +47,11 @@ extension ToolRegistry {
         ToolDefinition(
             name: "fs_read",
             exposure: .core,
-            description: "Read a UTF-8 text file with line numbers. Default 40 lines, max 2000; a longer file ends with «обрезано» and the offset that continues it.",
+            description: "Read a UTF-8 text file with line numbers. Default 200 lines, max 20000; a longer file ends with «обрезано» and the offset that continues it.",
             parameters: schema([
                 "path": ["type": "string", "description": "File path"],
                 "offset": ["type": "integer", "description": "First line, 1-based; negative reads from the end"],
-                "limit": ["type": "integer", "description": "Max lines, default 40, max 2000"]
+                "limit": ["type": "integer", "description": "Max lines, default 200, max 20000"]
             ], required: ["path"])
         ),
         ToolDefinition(
@@ -66,7 +66,7 @@ extension ToolRegistry {
         ToolDefinition(
             name: "edit_file",
             exposure: .core,
-            description: "Edit by line range, regex or exact text; ambiguous matches are refused. Returns a diff.",
+            description: "Edit by line range, regex or exact text; with several matches the first is replaced and the result says so. Returns a diff.",
             parameters: schema([
                 "path": ["type": "string"],
                 "start": ["type": "integer", "description": "First line to replace, 1-based"],
@@ -88,11 +88,11 @@ extension ToolRegistry {
         ),
         ToolDefinition(
             name: "read_many",
-            description: "Read up to 20 files in one call with line numbers; the reply names what was cut and the offset that continues it.",
+            description: "Read up to 200 files in one call with line numbers; the reply names what was cut and the offset that continues it.",
             parameters: schema([
                 "paths": ["type": "array", "items": ["type": "string"]],
                 "offset": ["type": "integer", "description": "First line in every file, 1-based"],
-                "limit": ["type": "integer", "description": "Max lines per file, default 200, max 1000"]
+                "limit": ["type": "integer", "description": "Max lines per file, default 1000, max 10000"]
             ], required: ["paths"])
         ),
         ToolDefinition(
@@ -651,7 +651,7 @@ extension ToolRegistry {
                 "literal": ["type": "boolean", "description": "Treat pattern as plain text"],
                 "before": ["type": "integer", "description": "Context lines before a match (0-10)"],
                 "after": ["type": "integer", "description": "Context lines after a match (0-20)"],
-                "limit": ["type": "integer", "description": "Max result lines, default 100, max 500"]
+                "limit": ["type": "integer", "description": "Max result lines, default 100, max 5000"]
             ], required: ["pattern"])
         ),
         ToolDefinition(
@@ -663,12 +663,12 @@ extension ToolRegistry {
         ToolDefinition(
             name: "bash",
             exposure: .core,
-            description: "Run a shell command in the workspace. Output is cut to 2000 characters (full: true → 8000) and says what was left; narrow the command.",
+            description: "Run a shell command in the workspace. Output is cut to 20000 characters (full: true → 200000) and says what was left.",
             parameters: schema([
                 "command": ["type": "string"],
-                "timeout_ms": ["type": "integer", "description": "Default 60000"],
-                "max_chars": ["type": "integer", "description": "Output cap in characters, default 2000, max 8000"],
-                "full": ["type": "boolean", "description": "Raise the cap to 8000"]
+                "timeout_ms": ["type": "integer", "description": "Default 600000, max 3600000"],
+                "max_chars": ["type": "integer", "description": "Output cap in characters, default 20000, max 200000"],
+                "full": ["type": "boolean", "description": "Raise the cap to 200000"]
             ], required: ["command"])
         ),
         ToolDefinition(

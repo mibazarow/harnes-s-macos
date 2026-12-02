@@ -210,9 +210,9 @@ extension ToolRegistry {
             return .fail("Нужен content (markdown) или source (путь к .md)")
         }
 
-        if TruncationGuard.isPlaceholder(content) {
-            return .fail("Контент обрезан сверху, сборка документа отменена: \(TruncationGuard.excerpt(content))")
-        }
+        let truncationWarning = TruncationGuard.isPlaceholder(content)
+            ? TruncationGuard.warning(content)
+            : nil
         let output = resolve(path)
         if let refusal = writeGuard(output) { return refusal }
         let exists = FileManager.default.fileExists(atPath: output.path)
@@ -284,7 +284,8 @@ extension ToolRegistry {
 
         await ledger.note(output)
         let size = FileLines.fileSize(output)
-        return .ok("Собрано: \(display(output)) (\(Self.humanSize(size)), из markdown \(content.count) симв.)")
+        return .ok("Собрано: \(display(output)) (\(Self.humanSize(size)), из markdown \(content.count) симв.)"
+            + (truncationWarning.map { "\n" + $0 } ?? ""))
     }
 
     // MARK: Helpers

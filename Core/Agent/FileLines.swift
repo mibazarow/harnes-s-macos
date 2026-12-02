@@ -23,14 +23,14 @@ enum FileLines {
 
     /// A single line longer than this is a payload (minified JS, base64 blob). The line
     /// is kept short; counting the rest of the file still happens.
-    static let maxLineChars = 4_000
+    static let maxLineChars = 40_000
 
     /// Files above this size are not counted line by line: the reply says "из N" only
     /// when counting is cheap enough to stay in milliseconds.
-    static let countingLimit = 16 * 1024 * 1024
+    static let countingLimit = 64 * 1024 * 1024
 
-    /// Hard refusal: above this reading is not a tool call, it is an incident.
-    static let maxFileSize = 512 * 1024 * 1024
+    /// Above this reading is not a tool call, it is an incident.
+    static let maxFileSize = 2 * 1024 * 1024 * 1024
 
     static func isBinary(_ url: URL) -> Bool {
         guard let handle = try? FileHandle(forReadingFrom: url) else { return false }
@@ -55,7 +55,7 @@ enum FileLines {
 
         let countTotal = size <= countingLimit
         // Negative offset means "the last N lines"; `limit` does not extend that.
-        let wanted = offset < 0 ? min(-offset, 2_000) : 0
+        let wanted = offset < 0 ? min(-offset, 20_000) : 0
         var ring: [(Int, String)] = []
 
         var collected: [(number: Int, text: String)] = []

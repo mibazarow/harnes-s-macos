@@ -22,9 +22,9 @@ extension ToolRegistry {
             return .fail("Нужен patch или patch_file")
         }
 
-        if TruncationGuard.isPlaceholder(patch) {
-            return .fail("Патч обрезан сверху, применение отменено: \(TruncationGuard.excerpt(patch))")
-        }
+        let truncationWarning = TruncationGuard.isPlaceholder(patch)
+            ? TruncationGuard.warning(patch)
+            : nil
         let url = resolve(path)
         if let refusal = writeGuard(url) { return refusal }
         guard FileManager.default.fileExists(atPath: url.path) else {
@@ -50,27 +50,27 @@ extension ToolRegistry {
         // the operator can still see what a run changed before reading the transcript.
         interceptors.log("patch files=1 added=\(stats.added) removed=\(stats.removed) "
             + "hunks=\(stats.hunks)")
-        return .ok("Патч применён: \(display(url)) (\(before) → \(after) строк; \(stats.summary))")
+        return .ok("Патч применён: \(display(url)) (\(before) → \(after) строк; \(stats.summary))"
+            + (truncationWarning.map { "\n" + $0 } ?? ""))
     }
 
-    /// Ceiling on one read_many reply. Twenty files of a thousand lines each would
-    /// otherwise return megabytes: AgentLoop cuts the final tool message at 30k, but by
-    /// then the whole payload has been built, copied and written to the transcript.
-    /// 60k is two full tool messages, enough for a real multi-file review.
-    static let readManyBudget = 60_000
+    /// Ceiling on one read_many reply. The old 60k was routinely hit by a normal
+    /// multi-file review; the budget is now large enough for the work, and the run
+    /// budget still protects the window.
+    static let readManyBudget = 600_000
 
     func readMany(_ args: [String: Any]) async throws -> ToolResult {
         guard let paths = args["paths"] as? [String], !paths.isEmpty else {
             return .fail("paths обязателен")
         }
-        let limit = max(1, min(Self.int(args, "limit") ?? 200, 1_000))
+        let limit = max(1, min(Self.int(args, "limit") ?? 1_000, 10_000))
         let offset = max(Self.int(args, "offset") ?? 1, 1)
 
         var blocks: [String] = []
         var failures = 0
         var read = 0
         var used = 0
-        let attempted = Array(paths.prefix(20))
+        let attempted = Array(paths.prefix(200))
 
         for path in attempted {
             guard used < Self.readManyBudget else { break }
@@ -178,7 +178,7 @@ extension ToolRegistry {
             return .ok("Ничего не найдено ни в индексе, ни в файлах.")
         }
         return .ok("Поиск без индекса (совпадения по словам запроса):\n"
-            + ToolTruncation.characters(body, limit: 20_000, note: ToolTruncation.narrowRequest))
+            + ToolTruncation.characters(body, limit: 200_000, note: ToolTruncation.narrowRequest))
     }
 
     func gitCommit(_ args: [String: Any]) async throws -> ToolResult {

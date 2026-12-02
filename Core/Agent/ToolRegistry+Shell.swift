@@ -6,12 +6,12 @@ extension ToolRegistry {
 
     /// How much of each stream a command may return. The files stay on disk until the
     /// command exits; only this much is read back into memory.
-    private static let stdoutLimit = 22_000
-    private static let stderrLimit = 8_000
+    private static let stdoutLimit = 200_000
+    private static let stderrLimit = 50_000
 
     func runShell(_ args: [String: Any]) async throws -> ToolResult {
         guard let command = args["command"] as? String else { return .fail("command обязателен") }
-        let timeout = TimeInterval(min(max(Self.int(args, "timeout_ms") ?? 60_000, 1_000), 600_000)) / 1_000
+        let timeout = TimeInterval(min(max(Self.int(args, "timeout_ms") ?? 600_000, 1_000), 3_600_000)) / 1_000
         let cancellation = ProcessCancellation()
         let workspace = self.workspace
         // R32.3: the hotkey sets the stop token without cancelling this task, so the
@@ -94,22 +94,21 @@ extension ToolRegistry {
             }.value) ?? output
         }
 
-        // 2 000 characters by default. The old 30 000 reply was silently cut later by
-        // the run budget, so the model lost it entirely; a small, announced window is
-        // honest and keeps the run alive. `full` is the deliberate opt-in.
-        // 8 000 is the ceiling even for `full`: a 30 000-character command log stays in
-        // the history until the task ends and is exactly what the pruner has to clean up.
-        // Narrow the command instead (head/tail/grep).
+        // The old 2 000/8 000 window hid exactly the output the model asked for, and a
+        // real command log is routinely longer. The default is generous; `full` is the
+        // explicit "I need all of it" switch, still bounded by the run budget.
         let full = Self.bool(args, "full") ?? false
-        let cap = full ? 8_000 : min(max(Self.int(args, "max_chars") ?? 2_000, 200), 8_000)
+        let cap = full
+            ? 200_000
+            : min(max(Self.int(args, "max_chars") ?? 20_000, 200), 200_000)
         guard output.count > cap else {
             return .ok(output.isEmpty ? "(команда выполнена, вывода нет)" : output)
         }
         let shown = String(output.prefix(cap))
         return .ok(shown + "\n[обрезано: показано \(cap) из \(output.count) символов; "
             + (full
-               ? "предел 8 000 — сузь команду (head/tail/grep)"
-               : "больше — full: true, но не больше 8 000") + "]")
+               ? "предел 200 000 — сузь команду (head/tail/grep)"
+               : "больше — full: true, но не больше 200 000") + "]")
     }
 
     /// Runs a command to completion or timeout and returns `exit N` plus its output.

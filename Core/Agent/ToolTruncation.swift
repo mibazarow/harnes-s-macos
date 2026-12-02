@@ -16,5 +16,5 @@ enum ToolTruncation {
     /// The wording is spelled out on purpose: tool text goes to the model, so it must
     /// not depend on the user's locale number formatting.
     static let narrowRequest =
-        "[обрезано на 20 000 символов; сузь pattern/glob или добавь before/after]"
+        "[обрезано на 200 000 символов; сузь pattern/glob или добавь before/after]"
 }

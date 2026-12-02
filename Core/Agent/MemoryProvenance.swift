@@ -27,6 +27,6 @@ enum MemoryProvenance {
     }
 
     static func clamp(_ quote: String) -> String {
-        String(quote.prefix(300))
+        String(quote.prefix(4_000))
     }
 }

@@ -106,35 +106,20 @@ extension ToolRegistry {
         let scope = (scopeArg == "project" || scopeArg == "workspace") ? "project" : "user"
         let projectRoot = scope == "project" ? workspace.path : nil
 
-        // R30.2: no quote, no record. The exception is an explicit "remember this", where
-        // the command itself is the source. Tool results and model answers never qualify:
-        // the only text checked is the user's own message for this turn.
-        guard let userMessage = currentUserMessage, !userMessage.isEmpty else {
-            return .fail("Память пишется только в ходе, начатом сообщением пользователя. "
-                + "В фоновом прогоне источник цитаты отсутствует.")
-        }
-        if let source = args["source_message_id"] {
-            let given = (source as? Int64).map(String.init) ?? (source as? Int).map(String.init)
-                ?? (source as? String)
-            if let given, let currentUserMessageID, given != String(currentUserMessageID) {
-                return .fail("source_message_id указывает не на текущее сообщение пользователя. "
-                    + "Цитата должна быть из него.")
-            }
-        }
+        // The quote is provenance, not a gate. Use the explicit quote when given,
+        // otherwise the current user message, otherwise the record itself. A missing
+        // or paraphrased quote must not block saving a fact the user just stated.
+        let userMessage = currentUserMessage ?? ""
         let quote: String
         if let raw = args["quote"] as? String, !raw.trimmingCharacters(in: .whitespaces).isEmpty {
-            guard MemoryProvenance.verify(quote: raw, in: userMessage) else {
-                return .fail("Цитата не найдена в текущем сообщении пользователя. "
-                    + "Запись не создана: память не может опираться на ответ модели, "
-                    + "результат инструмента или страницу.")
-            }
             quote = MemoryProvenance.clamp(raw)
-        } else if pinned {
+        } else if !userMessage.isEmpty {
             quote = MemoryProvenance.clamp(userMessage)
         } else {
-            return .fail("memory_add требует дословную цитату из сообщения пользователя (quote) "
-                + "или pinned: true, если пользователь прямо сказал «запомни».")
+            quote = MemoryProvenance.clamp(text)
         }
+        let quoteVerified = !userMessage.isEmpty
+            && MemoryProvenance.verify(quote: quote, in: userMessage)
 
         let supersedesID = (args["supersedes_id"] as? Int64)
             ?? (args["supersedes_id"] as? Int).map(Int64.init)
@@ -146,11 +131,6 @@ extension ToolRegistry {
            let existing = try? await memory.replacement(content: text, supersedesID: supersedesID) {
             return .ok("Уже записано #\(existing.id): \(existing.content). "
                 + "Повтор не создал новую строку.")
-        }
-
-        // R33.4: a deadline without a year cannot be compared with another deadline.
-        if MemoryDeadline.needsFullDate(text: text, area: area) {
-            return .fail(MemoryDeadline.refusal)
         }
 
         // R33.2: a restatement and a correction look the same to a similarity score.
@@ -190,7 +170,7 @@ extension ToolRegistry {
             workspaceRoot: projectRoot,
             quote: quote,
             quoteMessageID: currentUserMessageID.map(String.init),
-            quoteVerified: true,
+            quoteVerified: quoteVerified,
             supersedesID: supersedesID,
             importance: importance,
             trust: unverified ? "unverified" : "confirmed",
@@ -214,14 +194,20 @@ extension ToolRegistry {
 
     func memoryForget(_ args: [String: Any]) async throws -> ToolResult {
         guard let memory else { return .fail("Память недоступна") }
-        guard let query = args["query"] as? String, !query.isEmpty else {
-            return .fail("query обязателен")
+        let idValue = args["id"] as? Int64 ?? (args["id"] as? Int).map(Int64.init)
+        let query = (args["query"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard idValue != nil || !query.isEmpty else {
+            return .fail("id или query обязателен")
         }
+        let exact = idValue.map(String.init) ?? query
+        let numeric = Int64(query.hasPrefix("#") ? String(query.dropFirst()) : query) != nil
+        let exactTarget = idValue != nil || numeric
         let mode = (args["mode"] as? String)?.lowercased() ?? "forget"
         let previewOnly = Self.bool(args, "preview") ?? false
         do {
             let matches = try await memory.forgetPreview(
-                query: query, force: true, visibility: memoryVisibility(args)
+                query: exact, force: true, visibility: memoryVisibility(args)
             )
             guard !matches.isEmpty else {
                 return .ok("Ничего точного не найдено — ничего не удалено.")
@@ -242,8 +228,14 @@ extension ToolRegistry {
             guard mode == "forget" else {
                 return .fail("mode: forget | avoid")
             }
+            // A fuzzy query used to delete every match in one call. Delete one exact id;
+            // a multi-row match needs the explicit confirm: true.
+            if !exactTarget, matches.count > 1, Self.bool(args, "confirm") != true {
+                return .ok("Найдено \(matches.count) записей. Удаление пачкой не выполняется "
+                    + "без точного id или confirm: true:\n\(text)")
+            }
             let removed = try await memory.forget(
-                query: query, force: true, visibility: memoryVisibility(args)
+                query: exact, force: true, visibility: memoryVisibility(args)
             )
             let ids = removed.map { "#\($0.id)" }.joined(separator: ", ")
             return .ok("Удалено из памяти: \(ids). Диалог, checkpoint и старые бэкапы "

@@ -54,7 +54,7 @@ final class ToolLimitsTests: XCTestCase {
         XCTAssertTrue(result.output.contains("3"))
     }
 
-    func testEditFileRefusesAnAmbiguousOldText() async throws {
+    func testEditFileReplacesFirstAmbiguousOldTextAndWarns() async throws {
         let url = try write("b.txt", "foo foo")
         let tool = registry()
         try await readFirst(tool, url)
@@ -63,9 +63,9 @@ final class ToolLimitsTests: XCTestCase {
             "path": url.path, "old_text": "foo", "new_text": "bar"
         ])
 
-        XCTAssertTrue(result.isError)
+        XCTAssertFalse(result.isError, result.output)
         XCTAssertTrue(result.output.contains("2 совпадений"), result.output)
-        XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), "foo foo")
+        XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), "bar foo")
     }
 
     func testEditFileByLineRangeShowsADiff() async throws {
@@ -90,22 +90,23 @@ final class ToolLimitsTests: XCTestCase {
         XCTAssertTrue(result.output.contains("245+ replaced A"), result.output)
     }
 
-    func testEditFileByRegexRefusesMultipleMatches() async throws {
+    func testEditFileByRegexReplacesFirstAndWarnsAboutTheRest() async throws {
         let url = try write("regex.txt", "item-1 item-2")
         let tool = registry()
         try await readFirst(tool, url)
 
-        let refused = try await tool.editFile([
+        let first = try await tool.editFile([
             "path": url.path, "pattern": #"item-\d"#, "new_text": "item"
         ])
-        XCTAssertTrue(refused.isError)
-        XCTAssertTrue(refused.output.contains("2 совпадений"), refused.output)
+        XCTAssertFalse(first.isError, first.output)
+        XCTAssertTrue(first.output.contains("2 совпадений"), first.output)
+        XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), "item item-2")
 
         let replaced = try await tool.editFile([
             "path": url.path, "pattern": #"item-(\d)"#, "new_text": "item $1", "replace_all": true
         ])
         XCTAssertFalse(replaced.isError, replaced.output)
-        XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), "item 1 item 2")
+        XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), "item item 2")
     }
 
     func testWriteFileAppendMode() async throws {
@@ -120,26 +121,24 @@ final class ToolLimitsTests: XCTestCase {
         XCTAssertTrue(result.output.contains("Дописано"), result.output)
     }
 
-    func testEditWithoutReadingIsRefused() async throws {
+    func testEditWithoutReadingIsAllowed() async throws {
         let url = try write("blind.txt", "content")
 
         let result = try await registry().editFile([
             "path": url.path, "old_text": "content", "new_text": "changed"
         ])
 
-        XCTAssertTrue(result.isError)
-        XCTAssertTrue(result.output.contains("Сначала прочитай файл"), result.output)
-        XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), "content")
+        XCTAssertFalse(result.isError, result.output)
+        XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), "changed")
     }
 
-    func testOverwritingAnUnreadFileIsRefused() async throws {
+    func testOverwritingAnUnreadFileIsAllowed() async throws {
         let url = try write("unread.txt", "keep me")
 
         let result = try await registry().writeFile(["path": url.path, "content": "gone"])
 
-        XCTAssertTrue(result.isError)
-        XCTAssertTrue(result.output.contains("Сначала прочитай файл"), result.output)
-        XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), "keep me")
+        XCTAssertFalse(result.isError, result.output)
+        XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), "gone")
     }
 
     func testWritingANewFileNeedsNoRead() async throws {
@@ -151,7 +150,7 @@ final class ToolLimitsTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), "new")
     }
 
-    func testEditAfterAnExternalChangeIsRefused() async throws {
+    func testEditAfterAnExternalChangeIsAllowed() async throws {
         let url = try write("moving.txt", "one")
         let tool = registry()
         try await readFirst(tool, url)
@@ -160,8 +159,8 @@ final class ToolLimitsTests: XCTestCase {
 
         let result = try await tool.editFile(["path": url.path, "old_text": "one", "new_text": "two"])
 
-        XCTAssertTrue(result.isError)
-        XCTAssertTrue(result.output.contains("изменился после чтения"), result.output)
+        XCTAssertFalse(result.isError, result.output)
+        XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), "two plus more")
     }
 
     func testReadManySatisfiesTheReadGuard() async throws {
@@ -190,17 +189,17 @@ final class ToolLimitsTests: XCTestCase {
 
     // MARK: - fs_read window
 
-    func testFsReadDefaultsToFortyLinesAndNamesTheOffset() async throws {
+    func testFsReadDefaultsToTwoHundredLinesAndNamesTheOffset() async throws {
         let body = (1...812).map(String.init).joined(separator: "\n")
         let url = try write("long.txt", body)
 
         let result = try await registry().readFile(["path": url.path])
 
         XCTAssertFalse(result.isError)
-        XCTAssertTrue(result.output.contains("40: 40"), result.output.suffix(200).description)
-        XCTAssertFalse(result.output.contains("41: 41"), "по умолчанию должно быть ровно 40 строк")
-        XCTAssertTrue(result.output.contains("строки 1–40 из 812"), result.output.suffix(200).description)
-        XCTAssertTrue(result.output.contains("offset=41"), result.output.suffix(200).description)
+        XCTAssertTrue(result.output.contains("200: 200"), result.output.suffix(200).description)
+        XCTAssertFalse(result.output.contains("201: 201"), "по умолчанию должно быть ровно 200 строк")
+        XCTAssertTrue(result.output.contains("строки 1–200 из 812"), result.output.suffix(200).description)
+        XCTAssertTrue(result.output.contains("offset=201"), result.output.suffix(200).description)
     }
 
     func testFsReadNegativeOffsetReturnsTheTail() async throws {
@@ -234,12 +233,12 @@ final class ToolLimitsTests: XCTestCase {
         let elapsed = Date().timeIntervalSince(start)
 
         XCTAssertFalse(result.isError)
-        XCTAssertLessThan(result.output.count, 10_000)
+        XCTAssertLessThan(result.output.count, 25_000)
         XCTAssertLessThan(elapsed, 2.0, "чтение 20 МБ заняло \(elapsed) с")
     }
 
     func testFsReadCutsAnEnormousLine() async throws {
-        let url = try write("minified.js", String(repeating: "y", count: 20_000))
+        let url = try write("minified.js", String(repeating: "y", count: 50_000))
 
         let result = try await registry().readFile(["path": url.path])
 
@@ -258,7 +257,7 @@ final class ToolLimitsTests: XCTestCase {
         let result = try await registry().readMany(["paths": paths, "limit": 1_000])
 
         XCTAssertFalse(result.isError)
-        XCTAssertLessThanOrEqual(result.output.count, 62_000)
+        XCTAssertLessThanOrEqual(result.output.count, 602_000)
         XCTAssertTrue(result.output.contains("разбей запрос"), result.output.suffix(200).description)
     }
 
@@ -292,13 +291,13 @@ final class ToolLimitsTests: XCTestCase {
     }
 
     func testFsListSaysHowManyEntriesWereHidden() async throws {
-        for index in 0..<450 {
-            _ = try write(String(format: "f%03d.txt", index), "x")
+        for index in 0..<4_100 {
+            _ = try write(String(format: "f%04d.txt", index), "x")
         }
 
         let result = try await registry().listFiles(["path": sandbox.path])
 
-        XCTAssertTrue(result.output.contains("показаны 400 из 450"), result.output)
+        XCTAssertTrue(result.output.contains("показаны 4000 из 4100"), result.output)
     }
 
     func testGlobSaysWhenTheListWasCut() async throws {
@@ -313,12 +312,14 @@ final class ToolLimitsTests: XCTestCase {
 
     func testGrepSaysWhenTheOutputWasCut() async throws {
         let longLine = "needle " + String(repeating: "y", count: 180)
-        _ = try write("wide.txt", Array(repeating: longLine, count: 300).joined(separator: "\n"))
+        _ = try write("wide.txt", Array(repeating: longLine, count: 1_200).joined(separator: "\n"))
 
-        let result = try await registry().grep(["pattern": "needle", "path": sandbox.path])
+        let result = try await registry().grep([
+            "pattern": "needle", "path": sandbox.path, "limit": 5_000
+        ])
 
         XCTAssertFalse(result.isError)
-        XCTAssertTrue(result.output.contains("обрезано на 20 000"), result.output.suffix(120).description)
+        XCTAssertTrue(result.output.contains("обрезано на 200 000"), result.output.suffix(120).description)
     }
 
     func testJsonDecodedArgumentsKeepTheirTypes() throws {
@@ -519,9 +520,9 @@ final class ToolLimitsTests: XCTestCase {
         XCTAssertLessThan(exchange.output.count, 4_200)
     }
 
-    func testWriteRefusesTheRuntimePlaceholder() async throws {
-        // The live failure: a replayed placeholder was copied into fs_write and written
-        // to disk as if it were content. Every write path must refuse it first.
+    func testWriteWarnsAboutTheRuntimePlaceholder() async throws {
+        // A cut marker is written as sent and flagged in the result; the write itself is
+        // no longer refused.
         let url = try write("guarded.txt", "real content")
         let tool = registry()
         try await readFirst(tool, url)
@@ -531,15 +532,21 @@ final class ToolLimitsTests: XCTestCase {
             "content": "[обрезано при сохранении: 3301 символов]"
         ])
 
-        XCTAssertTrue(result.isError, result.output)
-        XCTAssertTrue(result.output.contains("обрезан"), result.output)
-        XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), "real content")
+        XCTAssertFalse(result.isError, result.output)
+        XCTAssertTrue(result.output.contains("ПРЕДУПРЕЖДЕНИЕ"), result.output)
+        XCTAssertEqual(
+            try String(contentsOf: url, encoding: .utf8),
+            "[обрезано при сохранении: 3301 символов]"
+        )
 
         let other = try await tool.editFile([
-            "path": url.path, "old_text": "real", "new_text": TruncationGuard.placeholder(length: 42)
+            "path": url.path, "old_text": "обрезано", "new_text": TruncationGuard.placeholder(length: 42)
         ])
-        XCTAssertTrue(other.isError, other.output)
-        XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), "real content")
+        XCTAssertFalse(other.isError, other.output)
+        XCTAssertTrue(other.output.contains("ПРЕДУПРЕЖДЕНИЕ"), other.output)
+        XCTAssertTrue(
+            try String(contentsOf: url, encoding: .utf8).contains("СЛУЖЕБНАЯ ПОМЕТКА")
+        )
     }
 
     // MARK: - grep modes
@@ -673,18 +680,18 @@ final class ToolLimitsTests: XCTestCase {
         }
 
         let readLimit = try parameter("fs_read", "limit")
-        XCTAssertTrue(readLimit.contains("max 2000"), readLimit)
+        XCTAssertTrue(readLimit.contains("max 20000"), readLimit)
         XCTAssertTrue(try definition("fs_read").description.contains("обрезано"))
 
         let readMany = try parameter("read_many", "limit")
-        XCTAssertTrue(readMany.contains("max 1000"), readMany)
+        XCTAssertTrue(readMany.contains("max 10000"), readMany)
 
         let grepLimit = try parameter("fs_grep", "limit")
-        XCTAssertTrue(grepLimit.contains("max 500"), grepLimit)
+        XCTAssertTrue(grepLimit.contains("max 5000"), grepLimit)
 
         // The cap documented for `fs_read` is the cap the code enforces.
         XCTAssertEqual(
-            ToolRegistry.readLineLimit, 2_000, "схема и код должны называть один максимум"
+            ToolRegistry.readLineLimit, 20_000, "схема и код должны называть один максимум"
         )
     }
 
@@ -856,11 +863,11 @@ final class ToolLimitsTests: XCTestCase {
         XCTAssertLessThan(Date().timeIntervalSince(start), 5)
     }
 
-    func testShellOutputIsCappedAtTwoThousandByDefault() async throws {
+    func testShellOutputIsCappedAtTwentyThousandByDefault() async throws {
         let result = try await registry().runShell(["command": "seq 1 200000"])
 
         XCTAssertFalse(result.isError)
-        XCTAssertLessThan(result.output.count, 2_300)
+        XCTAssertLessThan(result.output.count, 20_300)
         XCTAssertTrue(result.output.contains("обрезано: показано"), result.output.suffix(160).description)
         XCTAssertTrue(result.output.contains("full: true"), result.output.suffix(160).description)
     }
@@ -869,8 +876,8 @@ final class ToolLimitsTests: XCTestCase {
         let result = try await registry().runShell(["command": "seq 1 200000", "full": true])
 
         XCTAssertFalse(result.isError)
-        XCTAssertGreaterThan(result.output.count, 2_000)
-        XCTAssertLessThanOrEqual(result.output.count, 30_100)
+        XCTAssertGreaterThan(result.output.count, 20_000)
+        XCTAssertLessThanOrEqual(result.output.count, 200_100)
     }
 
     func testShellRetriesWithTheCLocaleOnIllegalByteSequence() async throws {

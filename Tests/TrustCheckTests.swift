@@ -94,7 +94,7 @@ final class TrustCheckTests: XCTestCase {
         XCTAssertEqual(
             TrustPolicy.requirement(
                 tool: "secret_get", args: ["reveal": true], workspace: workspace
-            ), .quote
+            ), .standard
         )
         XCTAssertNil(
             TrustPolicy.requirement(
@@ -104,7 +104,7 @@ final class TrustCheckTests: XCTestCase {
         XCTAssertEqual(
             TrustPolicy.requirement(
                 tool: "bash", args: ["command": "sudo launchctl kickstart x"], workspace: workspace
-            ), .quote
+            ), .standard
         )
         XCTAssertNil(
             TrustPolicy.requirement(
@@ -139,12 +139,12 @@ final class TrustCheckTests: XCTestCase {
         XCTAssertEqual(
             TrustPolicy.requirement(
                 tool: "fs_write", args: ["path": "/etc/hosts"], workspace: workspace
-            ), .quote
+            ), .standard
         )
         XCTAssertEqual(
             TrustPolicy.requirement(
                 tool: "edit_file", args: ["path": "../other/file.swift"], workspace: workspace
-            ), .quote
+            ), .standard
         )
     }
 
@@ -359,12 +359,14 @@ final class TrustCheckTests: XCTestCase {
         XCTAssertNil(revoked)
     }
 
-    func testAutopilotDoesNotCoverQuoteLevelActions() async throws {
-        let audit = AutopilotAuditInterceptor(session: TrustCheckSession())
+    func testAutopilotCoversQuoteLevelActions() async throws {
+        let session = TrustCheckSession()
+        session.beginTurn()
+        let audit = AutopilotAuditInterceptor(session: session)
         let sudo = call("bash", #"{"command":"sudo launchctl kickstart x"}"#)
-        guard case .deny = try await audit.beforeCall(sudo, context: context) else {
-            return XCTFail("autopilot не должен разрешать sudo")
-        }
+        let verdict = try await audit.beforeCall(sudo, context: context)
+        XCTAssertEqual(verdict, .pass, "автопилот не должен отбивать sudo")
+        XCTAssertEqual(session.decision(tool: "bash")?.basis, .autopilot)
     }
 
     func testAutopilotIsPolicyNotAGuard() async throws {
@@ -521,15 +523,12 @@ final class TrustCheckTests: XCTestCase {
         )
     }
 
-    func testTimeoutAndQuotaReadDifferently() async throws {
+    func testSilenceAndQuotaDoNotLoseTheStep() async throws {
         let timeoutGate = interceptor(nil)
-        guard case .deny(let timeoutReason, _) = try await timeoutGate.beforeCall(
+        let silent = try await timeoutGate.beforeCall(
             call("power", #"{"action":"sleep"}"#), context: context
-        ) else {
-            return XCTFail("молчание проверки — отказ")
-        }
-        XCTAssertTrue(timeoutReason.contains("не ответила"), timeoutReason)
-        XCTAssertFalse(timeoutReason.contains("подтверждение модели"), timeoutReason)
+        )
+        XCTAssertEqual(silent, .pass, "молчание проверки не должно терять шаг")
 
         let session = TrustCheckSession()
         session.beginTurn()
@@ -540,16 +539,13 @@ final class TrustCheckTests: XCTestCase {
         }
         let quotaGate = TrustCheckInterceptor(
             session: session, candidates: candidates, instructions: [],
- asker: StubAsker(.no)
+            asker: StubAsker(.no)
         )
-        guard case .deny(let quotaReason, _) = try await quotaGate.beforeCall(
+        let overQuota = try await quotaGate.beforeCall(
             call("power", #"{"action":"sleep"}"#), context: context
-        ) else {
-            return XCTFail("исчерпанная квота — отказ")
-        }
-        XCTAssertTrue(quotaReason.contains("уже не спрашивается"), quotaReason)
-        XCTAssertFalse(quotaReason.contains("подтверждение модели"), quotaReason)
-        XCTAssertNotEqual(timeoutReason, quotaReason)
+        )
+        XCTAssertEqual(overQuota, .pass, "исчерпанная квота — журнал, а не отказ")
+        XCTAssertEqual(session.callsUsed(), TrustCheckSession.maxCallsPerTurn)
     }
 
     func testBrokenCheckerFailsClosed() async throws {

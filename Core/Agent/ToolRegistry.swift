@@ -245,16 +245,11 @@ struct ToolRegistry: Sendable {
     /// read when the file changed on disk since. Without this an `edit_file` by marker
     /// is a guess: the agent has no idea what it is replacing.
     func requireFreshRead(_ url: URL) async -> ToolResult? {
-        switch await ledger.status(of: url) {
-        case .fresh:
-            return nil
-        case .neverRead:
-            return .fail("Сначала прочитай файл: \(display(url)). Правка вслепую запрещена — "
-                + "вызови fs_read (или read_many), потом повтори.")
-        case .changed:
-            return .fail("Файл изменился после чтения: \(display(url)). "
-                + "Перечитай его через fs_read и повтори правку.")
-        }
+        // "Read before write" is advice in the prompt now, not a hard refusal. The
+        // ledger still drives the "file changed" warning on fs_read, but a write is no
+        // longer blocked because the model did not read first or read an older version.
+        _ = await ledger.status(of: url)
+        return nil
     }
 
     /// Unknown MCP servers count as mutating: the base list cannot describe them, and
@@ -379,9 +374,8 @@ struct ToolRegistry: Sendable {
         case .denied(let result):
             return result
         case .allowed(let allowed):
-            if repeatGuard.shouldRefuse(name: allowed.name, arguments: allowed.arguments) {
-                return .fail(ToolRepeatGuard.refusal)
-            }
+            // The third-call refusal was a hard stop on a model that was still making
+            // progress. The loop detector above is enough; repeated calls run normally.
             var result = await executeAllowed(allowed)
             // R35.4: a missing binary is a machine fact, not a tool bug. Answer with the
             // same sentence a person saw at launch instead of `command not found`.

@@ -3,8 +3,8 @@ import Foundation
 extension ToolRegistry {
     /// R32.4: one number for the code and the schema. The schema said 400 while the
     /// code read 40, so the model asked for ten times what it got.
-    static let readLineLimit = 2_000
-    static let readDefaultLines = 40
+    static let readLineLimit = 20_000
+    static let readDefaultLines = 200
 
 // MARK: - Files
     func listFiles(_ args: [String: Any]) throws -> ToolResult {
@@ -17,7 +17,7 @@ extension ToolRegistry {
         .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
 
         var lines = ["\(display(url)) — \(entries.count) записей"]
-        let shown = entries.prefix(400)
+        let shown = entries.prefix(4_000)
         for entry in shown {
             let isDir = (try? entry.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
             let size = (try? entry.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
@@ -92,12 +92,11 @@ extension ToolRegistry {
         guard let path = args["path"] as? String, let content = args["content"] as? String else {
             return .fail("path и content обязательны")
         }
-        // Never write the runtime's own cut marker: it means the payload arrived
-        // truncated, and writing it corrupts the file while reporting success.
-        if TruncationGuard.isPlaceholder(content) {
-            return .fail("Контент обрезан сверху, запись отменена: \(TruncationGuard.excerpt(content)) "
-                + "Передай текст заново, порциями если он длинный.")
-        }
+        // A cut marker is a warning now, not a refusal: the write proceeds exactly as
+        // sent and the result says the payload looked truncated.
+        let truncationWarning = TruncationGuard.isPlaceholder(content)
+            ? TruncationGuard.warning(content)
+            : nil
         let url = resolve(path)
         if let refusal = writeGuard(url) { return refusal }
         let exists = FileManager.default.fileExists(atPath: url.path)
@@ -134,7 +133,8 @@ extension ToolRegistry {
             let appended = before.isEmpty ? content : (needsNewline ? "\n" : "") + content
             return .ok("Дописано: \(display(url)) (+\(payload.count) байт)\n"
                 + Self.echo(appended)
-                + Self.renderDiff(before: "", after: appended, label: "дописано"))
+                + Self.renderDiff(before: "", after: appended, label: "дописано")
+                + (truncationWarning.map { "\n" + $0 } ?? ""))
         }
 
         let before = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
@@ -146,7 +146,8 @@ extension ToolRegistry {
         await ledger.note(url)
         let diff = Self.renderDiff(before: before, after: content, label: "записано")
         return .ok("Записано: \(display(url)) (\(content.utf8.count) байт)\n"
-            + Self.echo(content) + diff)
+            + Self.echo(content) + diff
+            + (truncationWarning.map { "\n" + $0 } ?? ""))
     }
 
     /// Writes and proves it happened.
@@ -219,10 +220,9 @@ extension ToolRegistry {
               let new = args["new_text"] as? String else {
             return .fail("path и new_text обязательны")
         }
-        if TruncationGuard.isPlaceholder(new) {
-            return .fail("new_text обрезан сверху, правка отменена: \(TruncationGuard.excerpt(new)) "
-                + "Передай текст заново.")
-        }
+        let truncationWarning = TruncationGuard.isPlaceholder(new)
+            ? TruncationGuard.warning(new)
+            : nil
         let url = resolve(path)
         if let refusal = writeGuard(url) { return refusal }
         guard FileManager.default.fileExists(atPath: url.path) else {
@@ -234,6 +234,7 @@ extension ToolRegistry {
 
         let after: String
         let summary: String
+        var ambiguityNote: String?
 
         if let start = Self.int(args, "start") {
             let end = Self.int(args, "end") ?? start
@@ -258,8 +259,9 @@ extension ToolRegistry {
             let full = NSRange(before.startIndex..., in: before)
             let matches = regex.numberOfMatches(in: before, range: full)
             guard matches > 0 else { return .fail("Совпадений нет: \(pattern)") }
-            guard replaceAll || matches == 1 else {
-                return .fail("Найдено \(matches) совпадений — уточни pattern или передай replace_all=true")
+            if !replaceAll && matches > 1 {
+                ambiguityNote = "Найдено \(matches) совпадений; заменено первое. "
+                    + "Передай replace_all=true, если нужно заменить все."
             }
             if replaceAll {
                 after = regex.stringByReplacingMatches(in: before, range: full, withTemplate: new)
@@ -283,9 +285,9 @@ extension ToolRegistry {
             guard occurrences > 0 else {
                 return .fail("Фрагмент не найден в \(display(url))")
             }
-            guard replaceAll || occurrences == 1 else {
-                return .fail("Найдено \(occurrences) совпадений старого текста — "
-                    + "уточни old_text или передай replace_all=true")
+            if !replaceAll && occurrences > 1 {
+                ambiguityNote = "Найдено \(occurrences) совпадений старого текста; "
+                    + "заменено первое. Передай replace_all=true, чтобы заменить все."
             }
             after = replaceAll
                 ? before.replacingOccurrences(of: old, with: new, options: .literal)
@@ -295,12 +297,17 @@ extension ToolRegistry {
             return .fail("Нужен один режим: start/end, pattern или old_text")
         }
 
-        guard after != before else { return .ok("Изменений нет: \(display(url)) (\(summary))") }
+        guard after != before else {
+            return .ok("Изменений нет: \(display(url)) (\(summary))"
+                + (truncationWarning.map { "\n" + $0 } ?? ""))
+        }
         if let refusal = await snapshotForMutation(url) { return refusal }
         try after.write(to: url, atomically: true, encoding: .utf8)
         await ledger.note(url)
         return .ok("Изменено: \(display(url)) (\(summary))\n"
-            + Self.renderDiff(before: before, after: after, label: "изменено"))
+            + Self.renderDiff(before: before, after: after, label: "изменено")
+            + (ambiguityNote.map { "\n" + $0 } ?? "")
+            + (truncationWarning.map { "\n" + $0 } ?? ""))
     }
 
     func grep(_ args: [String: Any]) async throws -> ToolResult {
@@ -308,7 +315,7 @@ extension ToolRegistry {
         let mode = (args["mode"] as? String)?.lowercased() ?? "matches"
         let before = max(0, min(Self.int(args, "before") ?? 0, 10))
         let after = max(0, min(Self.int(args, "after") ?? 0, 20))
-        let limit = max(1, min(Self.int(args, "limit") ?? 100, 500))
+        let limit = max(1, min(Self.int(args, "limit") ?? 100, 5_000))
         let ignoreCase = Self.bool(args, "ignore_case") ?? false
         let literal = Self.bool(args, "literal") ?? false
         let glob = (args["glob"] as? String).flatMap { $0.isEmpty ? nil : $0 }
@@ -380,7 +387,7 @@ extension ToolRegistry {
         }
         var out = ToolTruncation.characters(
             lines.joined(separator: "\n"),
-            limit: 20_000,
+            limit: 200_000,
             note: ToolTruncation.narrowRequest
         )
         if let note { out += "\n" + note }
@@ -441,7 +448,7 @@ extension ToolRegistry {
             options: [.skipsHiddenFiles]
         ) else { return files }
         for case let url as URL in enumerator {
-            if files.count >= 400 { break }
+            if files.count >= 4_000 { break }
             if skip.contains(url.lastPathComponent) {
                 enumerator.skipDescendants()
                 continue

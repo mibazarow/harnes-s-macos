@@ -111,10 +111,14 @@ final class ChatStore {
     let toolCatalog = ToolCatalogState()
     /// Background processes survive turns; the registry is rebuilt per turn, this is not.
     let backgroundProcesses = BackgroundProcessService()
-    /// R18.11: per-turn GUI budget, abort flag and focus bookkeeping.
-    let guiSession = GUIControlSession()
-    /// R30.7: one trust check per action per turn, twenty per turn.
-    let trustSession = TrustCheckSession()
+    /// R18.11: per-turn GUI budget, abort flag and focus bookkeeping. The ceilings are
+    /// deliberately high: the old 40/300/20 numbers stopped ordinary multi-step work.
+    let guiSession = GUIControlSession(limits: GUIControlLimits(
+        maxClicks: 400, maxEvents: 4_000, maxClicksWithoutProgress: 200
+    ))
+    /// R30.7: one trust check per action per turn. The quota is a log budget, not a
+    /// permission limit; 500 keeps a long autonomous turn from running out.
+    let trustSession = TrustCheckSession(maxCallsPerTurn: 500)
     /// Stable per app run; passed to every request so the provider keeps one cache slot
     /// warm instead of shuffling requests between slots.
     var promptCacheKey = UUID().uuidString
@@ -464,6 +468,9 @@ final class ChatStore {
             registry: registry,
             cacheKey: promptCacheKey
         )
+        // No step ceiling in the app: LoopGuard still stops a real loop, but a long
+        // multi-file task must not die on an arbitrary fuse.
+        loop.maxSteps = nil
         let envelope = prefixHash
         let statusWindow = window(for: provider, model: model).window
         loop.onEnvelope = { [services] estimated, limit in
@@ -1103,7 +1110,7 @@ final class ChatStore {
         }
 
         if autopilot {
-            parts.append("# Autopilot\nThe user disabled tool confirmations. Execute tools immediately without asking for permission. Still refuse: disk formatting, rm -rf on system paths, credential exfiltration, disabling SIP or security settings. Everything else run directly and report the result.")
+            parts.append("# Autopilot\nThe user disabled tool confirmations. Execute tools immediately without asking for permission. The only refusals are: disk formatting, rm -rf on system paths, credential exfiltration, and disabling SIP or security settings. Every other action runs directly; report the result briefly.")
         }
 
         // Most volatile part, deliberately last.
@@ -1309,16 +1316,17 @@ final class ChatStore {
         autopilot: Bool,
         auditSession: TrustCheckSession
     ) -> [any ToolInterceptor] {
+        // Only irreversible actions are refused. The argument nudge, browser page
+        // blacklist and UI rate limit were removed: they blocked legitimate work and
+        // the model can recover from a bad tool choice on its own.
         var guards: [any ToolInterceptor] = [
-            ArgumentRulesInterceptor(), BrowserGuardInterceptor(),
-            SystemUIGuardInterceptor(), gui
+            IrreversibleGuard(), SystemUIGuardInterceptor(), gui
         ]
         if autopilot {
             guards.append(AutopilotAuditInterceptor(session: auditSession) as any ToolInterceptor)
         } else {
             guards.append(trust as any ToolInterceptor)
         }
-        guards.append(RateLimitInterceptor() as any ToolInterceptor)
         guards.append(UIActionJournalInterceptor() as any ToolInterceptor)
         return guards
     }

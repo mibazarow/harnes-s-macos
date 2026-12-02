@@ -26,6 +26,13 @@ enum TruncationGuard {
         return trimmed.range(of: #"^\[обрезано[^\]]*\]$"#, options: .regularExpression) != nil
     }
 
+    /// The line a write path appends when the payload looks cut. It is a warning, not a
+    /// refusal: the person can still see that the literal marker reached the file.
+    static func warning(_ text: String) -> String {
+        "ПРЕДУПРЕЖДЕНИЕ: в теле вызова найден маркер обрезанного текста "
+            + "(\(excerpt(text))). Запись выполнена как передана; проверь содержимое."
+    }
+
     /// A short, readable excerpt for the refusal message.
     static func excerpt(_ text: String) -> String {
         let head = String(text.prefix(80)).replacingOccurrences(of: "\n", with: " ")
