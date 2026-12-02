@@ -2,6 +2,27 @@ import Foundation
 import CoreFoundation
 
 extension ToolRegistry {
+    /// R57: the default view is personal plus the current project. Another project or
+    /// history is only reachable when the caller names it.
+    func memoryVisibility(_ args: [String: Any]) -> MemoryVisibility {
+        let scope = (args["scope"] as? String)?.lowercased() ?? "current"
+        var visibility: MemoryVisibility
+        switch scope {
+        case "user", "personal":
+            visibility = .personal
+        case "all":
+            visibility = .all
+        case "project":
+            let root = (args["project"] as? String).map { resolve($0).path } ?? workspace.path
+            visibility = .project(root)
+        default:
+            visibility = .current(projectRoot: workspace.path)
+        }
+        visibility.includeHistory = Self.bool(args, "history") ?? false
+        visibility.source = (args["source"] as? String)?.trimmingCharacters(in: .whitespaces)
+        return visibility
+    }
+
     /// One line per reveal, never the value.
     ///
     /// Working with production credentials needs a trail: when a secret was read and
@@ -81,6 +102,9 @@ extension ToolRegistry {
         guard MemoryProvenance.areas.contains(area) else {
             return .fail("area: " + MemoryProvenance.areas.sorted().joined(separator: " | "))
         }
+        let scopeArg = (args["scope"] as? String)?.lowercased() ?? "user"
+        let scope = (scopeArg == "project" || scopeArg == "workspace") ? "project" : "user"
+        let projectRoot = scope == "project" ? workspace.path : nil
 
         // R30.2: no quote, no record. The exception is an explicit "remember this", where
         // the command itself is the source. Tool results and model answers never qualify:
@@ -132,7 +156,9 @@ extension ToolRegistry {
         // R33.2: a restatement and a correction look the same to a similarity score.
         // Ask which one it is instead of merging silently — the user knows.
         if supersedesID == nil {
-            let similar = (try? await memory.similar(text: text, area: area)) ?? []
+            let similar = (try? await memory.similar(
+                text: text, area: area, scope: scope, workspaceRoot: projectRoot
+            )) ?? []
             if let existing = similar.first {
                 let others = similar.dropFirst().map { " #\($0.id)" }.joined()
                 return .ok("Похоже на #\(existing.id) [\(existing.area)]: \(existing.content)"
@@ -148,23 +174,27 @@ extension ToolRegistry {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let claim = MemoryClaim.check(text: text, area: area, verifiedCommand: verifiedCommand)
         let unverified = claim == .unverified
-        // R47: level 2 is set only by an explicit flag. An unverified claim always stays
-        // at 0: it is not trusted enough to be a rule, however critical it sounds.
+        // R61: trust and priority are separate. An unverified claim keeps its normal
+        // priority (critical still wins) and is marked by trust, not by importance=0.
         let critical = Self.bool(args, "critical") ?? false
-        let importance = unverified ? 0 : (critical ? 2 : 1)
+        let importance = unverified ? 1 : (critical ? 2 : 1)
         let tags = unverified ? [MemoryClaim.unverifiedTag] : []
 
         let item = try await memory.add(
             text,
             kind: kind,
+            scope: scope,
             tags: tags,
             pinned: pinned,
             area: area,
+            workspaceRoot: projectRoot,
             quote: quote,
             quoteMessageID: currentUserMessageID.map(String.init),
             quoteVerified: true,
             supersedesID: supersedesID,
-            importance: importance
+            importance: importance,
+            trust: unverified ? "unverified" : "confirmed",
+            localOnly: Self.bool(args, "local_only") ?? false
         )
 
         // R33.4: embed now, not at the next re-index. Best-effort: the record is
@@ -185,37 +215,68 @@ extension ToolRegistry {
     func memoryForget(_ args: [String: Any]) async throws -> ToolResult {
         guard let memory else { return .fail("Память недоступна") }
         guard let query = args["query"] as? String, !query.isEmpty else {
-            return .fail("query обязателен: id записи или текст")
+            return .fail("query обязателен")
         }
-        // The user asked to forget this, so a pinned record goes too.
-        let removed = try await memory.forget(query: query, force: true)
-        guard !removed.isEmpty else { return .ok("Ничего не найдено — забывать нечего.") }
-        return .ok("Забыто:\n" + removed.map { "#\($0.id) \($0.content)" }.joined(separator: "\n"))
+        let mode = (args["mode"] as? String)?.lowercased() ?? "forget"
+        let previewOnly = Self.bool(args, "preview") ?? false
+        do {
+            let matches = try await memory.forgetPreview(
+                query: query, force: true, visibility: memoryVisibility(args)
+            )
+            guard !matches.isEmpty else {
+                return .ok("Ничего точного не найдено — ничего не удалено.")
+            }
+            var text = matches.map { "#\($0.id) [\($0.scope)] \($0.content)" }
+                .joined(separator: "\n")
+            if previewOnly {
+                return .ok("Предпросмотр \(mode):\n\(text)\n"
+                    + "История диалога, checkpoint и бэкапы не переписываются; "
+                    + "tombstone заблокирует повторное извлечение.")
+            }
+            if mode == "avoid" {
+                try await memory.avoid(ids: matches.map(\.id),
+                                       reason: "пользователь: не использовать")
+                return .ok("Помечено «не использовать», запись остаётся в истории:\n"
+                    + text)
+            }
+            guard mode == "forget" else {
+                return .fail("mode: forget | avoid")
+            }
+            let removed = try await memory.forget(
+                query: query, force: true, visibility: memoryVisibility(args)
+            )
+            let ids = removed.map { "#\($0.id)" }.joined(separator: ", ")
+            return .ok("Удалено из памяти: \(ids). Диалог, checkpoint и старые бэкапы "
+                + "не переписаны; tombstone не даст факту вернуться при извлечении, "
+                + "переиндексации и поддерживаемом восстановлении. Secure erase SSD/WAL "
+                + "не обещается.")
+        } catch {
+            return .fail(error.localizedDescription)
+        }
     }
 
     func memoryList(_ args: [String: Any]) async throws -> ToolResult {
         guard let memory else { return .fail("Память недоступна") }
-        let items = try await memory.list(limit: 60)
+        let items = try await memory.list(limit: 60, visibility: memoryVisibility(args))
         guard !items.isEmpty else { return .ok("Память пуста.") }
-        // R33.3: show contradictions, do not resolve them.
         let marks = MemoryContradiction.marks(items)
         return .ok(items.map { item in
             let mark = item.pinned ? "📌 " : ""
             let conflict = MemoryContradiction.suffix(item.id, marks: marks)
-            return "#\(item.id) \(mark)[\(item.kind)] \(item.content)\(conflict)"
+            let local = item.localOnly ? " [local-only]" : ""
+            return "#\(item.id) \(mark)[\(item.kind)]\(local) \(item.content)\(conflict)"
         }.joined(separator: "\n"))
     }
 
     func memorySearch(_ args: [String: Any]) async throws -> ToolResult {
         guard let memory else { return .fail("Память недоступна") }
-        let query = (args["query"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let query = (args["query"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let visibility = memoryVisibility(args)
 
-        // R32.2: no query means "show me what I should know before answering": pinned
-        // records and recent decisions, ten lines at most. It is the cheap way to look
-        // up when there is nothing specific to search for.
         if query.isEmpty {
             memoryUsage?.recordCall()
-            let overview = try await memory.overview()
+            let overview = try await memory.overview(visibility: visibility)
             memoryUsage?.recordHits(overview.count)
             let text = overview.isEmpty ? "Память пуста." : overview.map { item in
                 let mark = item.pinned ? "📌 " : ""
@@ -226,10 +287,26 @@ extension ToolRegistry {
 
         memoryUsage?.recordCall()
 
+        // R60: "as of" is a different question from "now".
+        if let raw = args["at"] as? String, let date = CalendarDates.parse(raw) {
+            let hits = try await memory.searchAt(query, at: date, visibility: visibility)
+            memoryUsage?.recordHits(hits.count)
+            guard !hits.isEmpty else {
+                return Self.memoryHitsResult(query: query, items: [], text: "На эту дату ничего нет.")
+            }
+            let top = Array(hits.prefix(8))
+            return Self.memoryHitsResult(
+                query: query, items: top,
+                text: "На \(String(raw.prefix(10))):\n"
+                    + MemoryContradiction.groupedSearchText(top)
+            )
+        }
+
         if let id = Int64(query.hasPrefix("#") ? String(query.dropFirst()) : query),
            let item = try await memory.item(id: id) {
             let destination = try await memory.successor(of: id)
-            let suffix = destination.map { " ⤶ #\($0)" } ?? (item.archived ? " [архив]" : "")
+            let suffix = destination.map { " ⤶ #\($0)" }
+                ?? (item.archived ? " [архив]" : "")
             return Self.memoryHitsResult(
                 query: query, items: [item],
                 text: "#\(item.id) [\(item.kind)] \(item.content)\(suffix)"
@@ -238,8 +315,7 @@ extension ToolRegistry {
 
         if let embeddings {
             let search = HybridSearch(
-                memory: memory,
-                embeddings: embeddings,
+                memory: memory, embeddings: embeddings, visibility: visibility,
                 label: "memory_search",
                 log: { line in ChatStore.logLatency(line) }
             )
@@ -248,25 +324,132 @@ extension ToolRegistry {
             memoryUsage?.recordHits(hits.count)
             if hits.isEmpty { await noteMiss(query) }
             guard !hits.isEmpty else {
-                return Self.memoryHitsResult(query: query, items: [], text: "Ничего не найдено.")
+                let reason = outcome.incomplete
+                    ? " Поиск неполный: \(outcome.reason ?? "часть источников недоступна")."
+                    : ""
+                return Self.memoryHitsResult(
+                    query: query, items: [], text: "Ничего не найдено." + reason
+                )
             }
             let top = Array(hits.prefix(8).map(\.item))
+            try? await memory.touch(
+                ids: top.map(\.id), kind: .retrieved,
+                requestID: currentUserMessageID.map(String.init)
+            )
             return Self.memoryHitsResult(
                 query: query, items: top,
                 text: MemoryContradiction.groupedSearchText(top)
             )
         }
 
-        let hits = try await memory.search(query)
+        let hits = try await memory.search(query, visibility: visibility)
         memoryUsage?.recordHits(hits.count)
         if hits.isEmpty { await noteMiss(query) }
         guard !hits.isEmpty else {
             return Self.memoryHitsResult(query: query, items: [], text: "Ничего не найдено.")
         }
         let top = Array(hits.prefix(8))
+        try? await memory.touch(
+            ids: top.map(\.id), kind: .retrieved,
+            requestID: currentUserMessageID.map(String.init)
+        )
         return Self.memoryHitsResult(
             query: query, items: top, text: MemoryContradiction.groupedSearchText(top)
         )
+    }
+
+    /// R73: read a range of an artifact by its source id. Another workspace/scope is
+    /// refused; the model does not need the whole file to find a late paragraph.
+    func artifactRead(_ args: [String: Any]) async throws -> ToolResult {
+        guard let artifacts else { return .fail("Artifacts недоступны") }
+        guard let id = args["id"] as? String, !id.isEmpty else {
+            return .fail("id обязателен")
+        }
+        let offset = max(0, (args["offset"] as? Int) ?? 0)
+        let limit = max(1, min((args["limit"] as? Int) ?? 8_000, 32_000))
+        do {
+            let result = try await artifacts.read(
+                id: id, offset: offset, limit: limit,
+                scope: "user", workspaceRoot: nil
+            )
+            var text = "artifact \(result.meta.id) \(result.meta.name) "
+                + "\(result.meta.mime) с \(offset) до \(offset + limit) из \(result.meta.bytes)"
+            if result.truncated { text += " (есть продолжение)" }
+            text += "\n" + result.text
+            return .ok(text)
+        } catch {
+            return .fail("Artifact недоступен: \(error.localizedDescription)")
+        }
+    }
+
+    /// R63: search the persisted transcript, not the visible screen. Returns exact
+    /// message ids, dates, snippets and a small neighbourhood; history can be
+    /// incomplete only when the index says so.
+    func historySearch(_ args: [String: Any]) async throws -> ToolResult {
+        guard let history else { return .fail("История недоступна") }
+        let query = (args["query"] as? String) ?? ""
+        let from = (args["from"] as? String).flatMap(CalendarDates.parse)
+        let to = (args["to"] as? String).flatMap(CalendarDates.parse)
+        let role = (args["role"] as? String)?.lowercased()
+        let project = (args["project"] as? String).map { resolve($0).path }
+        let limit = max(1, min((args["limit"] as? Int) ?? 20, 50))
+        do {
+            let result = try await history.searchHistory(
+                query: query, from: from, to: to, role: role,
+                projectID: project, limit: limit
+            )
+            guard !result.hits.isEmpty else {
+                return .ok("В истории ничего не найдено."
+                    + (result.indexIncomplete
+                        ? " Индекс истории не совпадает с базой." : ""))
+            }
+            var text = "История (вся база, не текущий экран):\n"
+            for hit in result.hits {
+                let date = String(hit.message.createdAt.prefix(16))
+                let mark = hit.message.role == "user" ? "→" : "←"
+                text += "#\(hit.message.id) \(date) \(mark) \(hit.snippet)"
+                    + (hit.snippet.isEmpty ? hit.message.text.prefix(160) : "")
+                    + "\n"
+                if !hit.before.isEmpty || !hit.after.isEmpty {
+                    let context = (hit.before.map(\.text) + hit.after.map(\.text))
+                        .map { String($0.prefix(120)) }
+                        .joined(separator: " / ")
+                    text += "   рядом: \(context)\n"
+                }
+            }
+            if result.indexIncomplete {
+                text += "Индекс истории не совпадает с базой: часть обсуждений может "
+                    + "отсутствовать в выдаче.\n"
+            }
+            return .ok(text)
+        } catch {
+            return .fail("Поиск по истории не удался: \(error.localizedDescription)")
+        }
+    }
+
+    /// R61: explicit user feedback. It changes trust, never popularity; a correction
+    /// replaces the wrong record through the normal supersede path.
+    func memoryFeedback(_ args: [String: Any]) async throws -> ToolResult {
+        guard let memory else { return .fail("Память недоступна") }
+        guard let rawID = args["id"] as? Int64 ?? (args["id"] as? Int).map(Int64.init) else {
+            return .fail("id обязателен")
+        }
+        guard let verdict = args["verdict"] as? String else {
+            return .fail("verdict: correct | incorrect | stale")
+        }
+        do {
+            let item = try await memory.feedback(
+                id: rawID, verdict: verdict, correction: args["correction"] as? String
+            )
+            guard let item else { return .fail("Запись #\(rawID) не найдена.") }
+            var text = "#\(item.id) [\(item.kind)] trust=\(item.trust): \(item.content)"
+            if verdict == "incorrect", item.id != rawID {
+                text += "\nПрежняя запись #\(rawID) заменена; популярность не менялась."
+            }
+            return .ok(text)
+        } catch {
+            return .fail(error.localizedDescription)
+        }
     }
 
     /// D3: the value behind `memory_search` — ids and texts a caller can reuse without

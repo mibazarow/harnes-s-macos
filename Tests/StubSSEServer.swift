@@ -15,6 +15,7 @@ final class StubSSEServer: @unchecked Sendable {
     private let queue = DispatchQueue(label: "stub-sse")
     private(set) var port: UInt16 = 0
     private(set) var receivedBodies: [String] = []
+    private(set) var receivedHeaders: [String] = []
     private let lock = NSLock()
 
     convenience init(chunks: [String], delayMs: Int = 0) throws {
@@ -58,6 +59,11 @@ final class StubSSEServer: @unchecked Sendable {
         return receivedBodies
     }
 
+    var headers: [String] {
+        lock.lock(); defer { lock.unlock() }
+        return receivedHeaders
+    }
+
     private func handle(_ connection: NWConnection) {
         connection.start(queue: queue)
         receiveRequest(connection, accumulated: Data())
@@ -71,6 +77,9 @@ final class StubSSEServer: @unchecked Sendable {
 
             if let headerEnd = buffer.range(of: Data("\r\n\r\n".utf8)) {
                 let headerText = String(data: buffer[..<headerEnd.lowerBound], encoding: .utf8) ?? ""
+                self.lock.lock()
+                self.receivedHeaders.append(headerText)
+                self.lock.unlock()
                 let contentLength = Self.contentLength(in: headerText)
                 let body = buffer[headerEnd.upperBound...]
                 if body.count >= contentLength {

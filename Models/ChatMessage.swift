@@ -294,6 +294,12 @@ struct ChatMessage: Identifiable, Sendable, Equatable {
         }
     }
 
+    enum SaveState: String, Sendable {
+        case pending
+        case saved
+        case failed
+    }
+
     enum State: String, Sendable {
         /// Waiting for the current turn to finish. Not sent to the model yet.
         case queued
@@ -304,6 +310,17 @@ struct ChatMessage: Identifiable, Sendable, Equatable {
     }
 
     let id: UUID
+    /// R78: stable identity from creation to replay. The integer row id is assigned by
+    /// SQLite later; this is what makes a retry idempotent.
+    var clientID: String
+    /// R78: never assume the row is on disk. The bubble says so when it is not.
+    var saveState: SaveState = .saved
+    var persistedID: Int64?
+    /// R78: assigned before the first write and reused by every checkpoint/retry, so a
+    /// delayed row cannot jump ahead of the answer that followed it.
+    var logicalSequence: Int64?
+    /// R74: what memory selection was sent with this answer.
+    var memoryReceipt: MemoryReceipt?
     let role: Role
     var text: String
     var reasoning: String?
@@ -335,9 +352,13 @@ struct ChatMessage: Identifiable, Sendable, Equatable {
         warning: String? = nil,
         date: Date = .now,
         state: State = .complete,
-        toolsBeforeText: Bool = true
+        toolsBeforeText: Bool = true,
+        clientID: String? = nil,
+        persistedID: Int64? = nil
     ) {
         self.id = UUID()
+        self.clientID = clientID ?? UUID().uuidString
+        self.persistedID = persistedID
         self.role = role
         self.text = text
         self.reasoning = reasoning
@@ -352,6 +373,19 @@ struct ChatMessage: Identifiable, Sendable, Equatable {
 }
 
 extension ChatMessage {
+    /// R78: value-typed restore helper; the memberwise init stays focused on UI fields.
+    func withReceipt(_ receipt: MemoryReceipt?) -> ChatMessage {
+        var copy = self
+        copy.memoryReceipt = receipt
+        return copy
+    }
+
+    func withLogicalSequence(_ sequence: Int64?) -> ChatMessage {
+        var copy = self
+        copy.logicalSequence = sequence
+        return copy
+    }
+
     /// A step that only called tools: nothing the user reads, only traces.
     var isToolOnly: Bool {
         role == .assistant

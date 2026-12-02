@@ -43,6 +43,7 @@ struct HybridSearch {
 
     let memory: MemoryService
     let embeddings: EmbeddingsService
+    var visibility: MemoryVisibility = .personal
     var label: String = "hybrid_search"
     var log: (@Sendable (String) -> Void)? = nil
 
@@ -55,6 +56,9 @@ struct HybridSearch {
         let hits: [HybridHit]
         let mode: Mode
         let reason: String?
+        let incomplete: Bool
+        let lexicalFailed: Bool
+        let hasQueryVector: Bool
     }
 
     static func mode(hasQueryVector: Bool, semanticCount: Int) -> (Mode, String?) {
@@ -68,7 +72,13 @@ struct HybridSearch {
     }
 
     func searchDetailed(_ query: String, limit: Int = 10) async -> Outcome {
-        let lexical = (try? await memory.search(query, limit: limit * 2)) ?? []
+        // R58: no recent fallback. A miss must stay a miss, not a random event from
+        // yesterday that looks like a match.
+        let lexicalAttempt = try? await memory.search(
+            query, limit: limit * 2, fallback: false, visibility: visibility
+        )
+        let lexicalFailed = lexicalAttempt == nil
+        let lexical = lexicalAttempt ?? []
 
         var semantic: [(id: Int64, score: Double)] = []
         var hasQueryVector = false
@@ -77,7 +87,8 @@ struct HybridSearch {
             let matches = (try? await embeddings.bestMatches(
                 refKind: "memory",
                 query: queryVector.values,
-                limit: limit * 2
+                limit: limit * 2,
+                visibility: visibility
             )) ?? []
             semantic = matches.compactMap { match in
                 guard let id = Int64(match.refID) else { return nil }
@@ -89,18 +100,26 @@ struct HybridSearch {
             hasQueryVector: hasQueryVector, semanticCount: semantic.count
         )
         let lexicalRank = Dictionary(uniqueKeysWithValues: lexical.enumerated().map { ($1.id, $0) })
-        let lexicalScores = Dictionary(uniqueKeysWithValues: lexical.map { ($0.id, $0.score ?? 0) })
+        // R58: FTS and cosine live on different scales. Fuse ranks, not raw scores, so a
+        // confident cosine cannot silently outvote an exact word without a measurement.
+        let lexicalScores = Dictionary(uniqueKeysWithValues: lexical.enumerated().map {
+            ($1.id, 1 / Double($0 + 1))
+        })
+        let semanticRanks = Dictionary(uniqueKeysWithValues: semantic.enumerated().map {
+            ($1.id, 1 / Double($0 + 1))
+        })
         let semanticScore = Dictionary(uniqueKeysWithValues: semantic.map { ($0.id, $0.score) })
         // R48: `memory.search` already walks one graph hop, so the lexical side brings
         // linked facts in; fusing it once here is enough.
-        let fused = HybridFusion.fuse(lexical: lexicalScores, semantic: semanticScore)
+        let fused = HybridFusion.fuse(lexical: lexicalScores, semantic: semanticRanks)
 
         var resolved: [Int64: MemoryItem] = Dictionary(
             uniqueKeysWithValues: lexical.map { ($0.id, $0) }
         )
         let missing = fused.keys.filter { resolved[$0] == nil }
         if !missing.isEmpty {
-            resolved.merge(await memory.items(ids: Array(missing))) { first, _ in first }
+            resolved.merge(await memory.items(ids: Array(missing), visibility: visibility))
+                { first, _ in first }
         }
 
         let hits = fused.compactMap { id, score -> HybridHit? in
@@ -127,6 +146,46 @@ struct HybridSearch {
                 + "hits_used=\(hits.count)")
         }
 
-        return Outcome(hits: hits, mode: mode, reason: reason)
+        return Outcome(
+            hits: hits, mode: mode, reason: reason,
+            incomplete: lexicalFailed || !hasQueryVector,
+            lexicalFailed: lexicalFailed, hasQueryVector: hasQueryVector
+        )
+    }
+
+    /// R58: the prompt section and the tool use this one pipeline. It returns the mode,
+    /// the reason, source ids and an explicit incompleteness flag; it never substitutes
+    /// recent records for a miss.
+    func retrieve(_ query: String, limit: Int,
+                  deadline: TimeInterval = 0.3) async -> MemoryRetrieval {
+        let started = Date()
+        let outcome = await searchDetailed(query, limit: max(limit * 2, limit))
+        if outcome.lexicalFailed && !outcome.hasQueryVector && outcome.hits.isEmpty {
+            return .unavailable("лексический и векторный поиск недоступны")
+        }
+        let elapsed = Date().timeIntervalSince(started)
+        let top = outcome.hits.first?.score ?? 0
+        let threshold = top * 0.2
+        var byArea: [String: Int] = [:]
+        var items: [MemoryItem] = []
+        for hit in outcome.hits where hit.score >= threshold {
+            let count = byArea[hit.item.area, default: 0]
+            if count >= 3 { continue }
+            byArea[hit.item.area] = count + 1
+            items.append(hit.item)
+            if items.count >= limit { break }
+        }
+        let timedOut = elapsed > deadline
+        let mode: MemoryRetrieval.Mode = outcome.hasQueryVector ? .query : .lexicalFallback
+        let reason = timedOut
+            ? "поиск превысил \(Int(deadline * 1000)) мс, выдача может быть неполной"
+            : (outcome.reason ?? "гибридный поиск")
+        return MemoryRetrieval(
+            items: items, mode: mode, reason: reason,
+            incomplete: outcome.incomplete || timedOut,
+            scores: Dictionary(uniqueKeysWithValues: outcome.hits.map {
+                ($0.item.id, $0.score)
+            })
+        )
     }
 }

@@ -4,13 +4,16 @@
 сообщениях. Нужен для двух вещей: поставить базис перед правками R14 и проверить,
 что после них отбор перестал быть пустым.
 
-Запуск: python3 Scripts/prune_probe.py
+Запуск: python3 Scripts/prune_probe.py <path-to-harness.db>
+
+R56: путь обязателен, соединение read-only, живая база по умолчанию не читается.
 """
 
+import argparse
 import json
 import sqlite3
+import sys
 
-DB = '/Users/mb/HARNES_S_DATA/database/harness.db'
 STUB = 400
 # Порог пачки в токенах, как в ToolOutputPruner.batchThresholdTokens.
 THRESHOLD_TOKENS = 20_000
@@ -60,9 +63,18 @@ def analyze(messages, cutoff: int, threshold_tokens: int = THRESHOLD_TOKENS):
 
 
 def main() -> None:
-    rows = sqlite3.connect(DB).execute(
-        'select id, role, text, exchanges from messages order by id'
-    ).fetchall()
+    parser = argparse.ArgumentParser(description='Read-only tool-output pruning probe')
+    parser.add_argument('db_path', help='путь к harness.db; живая база не подставляется')
+    args = parser.parse_args()
+    uri = f'file:{args.db_path}?mode=ro'
+    try:
+        connection = sqlite3.connect(uri, uri=True)
+        rows = connection.execute(
+            'select id, role, text, exchanges from messages order by id'
+        ).fetchall()
+    except sqlite3.Error as error:
+        print(f'не удалось открыть базу read-only: {error}', file=sys.stderr)
+        raise SystemExit(2)
     messages = [(r[0], r[1], r[2] or '', r[3]) for r in rows]
     total = sum(len(m[3] or '') for m in messages)
     print(f'сообщений {len(messages)}, tool-выводов в базе {total} символов')

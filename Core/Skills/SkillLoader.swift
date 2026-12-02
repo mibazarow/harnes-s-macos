@@ -119,7 +119,9 @@ struct SkillLoader: Sendable {
                 triggers: manifest.triggers,
                 scope: scope,
                 directory: entry,
-                enabled: !fileManager.fileExists(atPath: disabledMarker.path)
+                enabled: !fileManager.fileExists(atPath: disabledMarker.path),
+                version: manifest.version,
+                contentHash: SkillManifest.contentHash(text)
             )
         }
     }

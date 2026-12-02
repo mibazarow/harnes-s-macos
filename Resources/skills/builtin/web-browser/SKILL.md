@@ -12,9 +12,8 @@ allowed-tools:
   - browser
   - webfetch
   - websearch
-  - http_request
   - screenshot
-  - vision
+  - image_read
   - ocr
 ---
 
@@ -27,7 +26,7 @@ allowed-tools:
    - `fetch` / `bulk_fetch` — страницы с JS;
    - `stealthy_fetch` — Cloudflare, капчи, антибот;
    - `screenshot` — визуальная проверка;
-   - сессии закрывать через `close_session`.
+   - сессии закрывать через `close_session` (MCP) или `close` у browser-сессии.
 2. **Playwright** (`browser`) — если scrapling упал, завис или MCP-сервер недоступен. Нужен для кликов, форм и полноценной сессии.
 3. **Резерв** — `webfetch` для статики, `websearch` для поиска, `bash`+`curl` в крайнем случае.
 

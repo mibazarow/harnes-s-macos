@@ -61,7 +61,8 @@ final class MemoryClaimTests: XCTestCase {
         XCTAssertTrue(result.output.contains("не проверено"), result.output)
 
         let items = try await memory.list()
-        XCTAssertEqual(items.first?.importance, 0, "непроверенное не идёт в промпт")
+        XCTAssertEqual(items.first?.importance, 1)
+        XCTAssertEqual(items.first?.trust, "unverified", "доверие отдельно от приоритета")
         XCTAssertEqual(items.first?.tags, [MemoryClaim.unverifiedTag])
 
         let prompt = try await memory.forPrompt()

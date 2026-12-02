@@ -154,11 +154,12 @@ struct TranscriptSearchBar: View {
             Image(systemName: "magnifyingglass")
                 .foregroundStyle(theme.labelTertiary)
 
-            TextField("Поиск по чату", text: $search.query)
+            TextField("Поиск в этом чате", text: $search.query)
                 .textFieldStyle(.plain)
                 .font(AppFont.ui(FontSize.transcriptDefault))
                 .focused($focused)
                 .frame(width: Spacing.offGrid32 * 7)
+                .help("Ищет только текущий экран. Вся сохранённая история — через history_search.")
 
             Text(search.status)
                 .font(.caption)

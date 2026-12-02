@@ -27,7 +27,7 @@ final class SchedulerTests: XCTestCase {
         XCTAssertEqual(try scheduler.due().count, 1)
     }
 
-    func testTickWithoutConsumerKeepsDueTask() async throws {
+    func testTickWithoutConsumerLeavesDurableOccurrence() async throws {
         let database = try AppDatabase(inMemory: true)
         let scheduler = SchedulerService(database: database)
         _ = try scheduler.add(title: "pending", prompt: "deliver", intervalMinutes: 0,
@@ -36,7 +36,10 @@ final class SchedulerTests: XCTestCase {
             try db.execute(sql: "UPDATE schedules SET next_run_at = '2000-01-01T00:00:00Z'")
         }
         scheduler.tick()
-        XCTAssertEqual(try scheduler.due().count, 1)
+        XCTAssertEqual(try scheduler.due().count, 0, "due time became an occurrence")
+        let occurrences = try scheduler.occurrences()
+        XCTAssertEqual(occurrences.first?.status, .missed,
+                       "без потребителя one-shot не запускается, но помечается missed")
     }
 
     func testAddListRemove() async throws {

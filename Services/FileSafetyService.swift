@@ -122,11 +122,43 @@ actor FileSafetyService {
         }
         try FileManager.default.moveItem(atPath: storedPath, toPath: originalPath)
 
-        try database.queue.write { db in
-            try db.execute(sql: "UPDATE trash SET restored = 1 WHERE id = ?", arguments: [entryID])
+        do {
+            try database.queue.write { db in
+                try db.execute(sql: "UPDATE trash SET restored = 1 WHERE id = ?",
+                               arguments: [entryID])
+            }
+        } catch {
+            // R52: the file is already back. Undoing that would destroy a successful
+            // restore, so keep it and name the row that still needs reconciliation.
+            throw ConfigurationError.invalidArguments(
+                "Файл восстановлен в \(originalPath), но запись корзины #\(entryID) не "
+                + "обновилась: \(error.localizedDescription). Повторный restore не нужен; "
+                + "закрой запись через reconciliation."
+            )
         }
 
         return originalPath
+    }
+
+    /// R52: reconciliation after the file was returned but the DB update failed.
+    func markRestored(_ entryID: Int64) throws {
+        try database.queue.write { db in
+            try db.execute(sql: "UPDATE trash SET restored = 1 WHERE id = ?",
+                           arguments: [entryID])
+        }
+    }
+
+    func entry(_ entryID: Int64) throws -> TrashEntry? {
+        try database.queue.read { db in
+            try Row.fetchOne(db, sql: "SELECT * FROM trash WHERE id = ?", arguments: [entryID])
+                .map {
+                    TrashEntry(
+                        id: $0["id"], originalPath: $0["original_path"],
+                        storedPath: $0["stored_path"], createdAt: $0["created_at"],
+                        deleted: false
+                    )
+                }
+        }
     }
 
     func listTrash(limit: Int = 30) throws -> [TrashEntry] {
@@ -164,6 +196,18 @@ actor FileSafetyService {
         let target = URL(fileURLWithPath: originalPath)
         guard FileManager.default.fileExists(atPath: source.path) else {
             throw ConfigurationError.notFound(source.lastPathComponent)
+        }
+        // R52: a version is valid only for the path it was saved from. The model must
+        // not be able to point `version` at an arbitrary file.
+        let owned = try database.queue.read { db in
+            try Int.fetchOne(db, sql: """
+                SELECT COUNT(*) FROM file_versions WHERE path = ? AND stored_at = ?
+                """, arguments: [originalPath, storedPath]) ?? 0
+        }
+        guard owned > 0 else {
+            throw ConfigurationError.invalidArguments(
+                "Версия \(storedPath) не принадлежит \(originalPath)."
+            )
         }
         _ = try snapshot(target)
         try AppPaths.ensureDirectory(target.deletingLastPathComponent())

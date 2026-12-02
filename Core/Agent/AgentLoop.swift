@@ -28,6 +28,8 @@ struct AgentLoop: Sendable {
     /// Stable prompt-cache key for this session. A provider keeps one K/V cache per
     /// slot; without pinning, a request can land on a cold slot and lose the prefix.
     var cacheKey: String? = nil
+    /// R65: reports the estimate of the body actually about to be sent.
+    var onEnvelope: (@Sendable (Int, Int) async -> Void)?
 
     enum Event: Sendable {
         /// One model request begins. Everything after it belongs to a new step, which the
@@ -65,7 +67,10 @@ struct AgentLoop: Sendable {
             let task = Task {
                 do {
                     var messages = history
-                    let schemas = await registry.schemas()
+                    // R79: never offer tools to an endpoint that was probed or configured
+                    // without tool support. No retries, just the plain answer.
+                    let allSchemas = await registry.schemas()
+                    let schemas = provider.supportsTools(model: model) ? allSchemas : []
 
                     var step = 0
                     var loopGuard = LoopGuard()
@@ -88,6 +93,17 @@ struct AgentLoop: Sendable {
                         var finishReason: String?
 
                         let estimated = Self.estimateTokens(messages: messages, schemas: schemas)
+                        // R65: never send a body already known to overflow. The check is
+                        // on every step, not only the first, because tool results grow
+                        // the request between steps.
+                        try RequestBudget.check(
+                            messages: messages, schemas: schemas,
+                            provider: provider, stage: "step \(step)"
+                        )
+                        if let onEnvelope {
+                            let usable = RequestBudget.usableInput(for: provider)
+                            await onEnvelope(estimated, usable)
+                        }
                         let stream = client.stream(
                             provider: provider,
                             model: model,
@@ -284,8 +300,10 @@ struct AgentLoop: Sendable {
     /// R30.1: one place decides whether a result is foreign data. Kept as a function so
     /// the "exactly one pair of tags" property is tested on the real code path.
     static func guardedToolContent(_ content: String, tool: String, isError: Bool) -> String {
-        guard !isError, UntrustedContent.isUntrusted(tool: tool) else { return content }
-        return UntrustedContent.wrap(content, source: tool)
+        // R70: an error body is foreign data too. It used to stay raw, so a 403 page
+        // could speak directly to the model.
+        guard isError || UntrustedContent.isUntrusted(tool: tool) else { return content }
+        return UntrustedContent.wrap(content, source: isError ? "\(tool) error" : tool)
     }
 
     static func runCalls(_ calls: [ToolCall], registry: ToolRegistry) async -> [ToolResult?] {

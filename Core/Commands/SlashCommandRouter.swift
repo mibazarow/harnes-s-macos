@@ -16,6 +16,8 @@ struct SlashCommandRouter: Sendable {
     let secrets: SecretsService
     let memory: MemoryService
     let embeddings: EmbeddingsService?
+    /// R57: the same default view as the tools: personal plus the current project.
+    var workspace: WorkspaceState?
 
     func handle(_ input: String) async -> SlashCommandResult {
         let tokens = Self.tokenize(input)
@@ -393,7 +395,9 @@ struct SlashCommandRouter: Sendable {
                 return SlashCommandResult("Нужно: `/memory forget <текст|id>`", isError: true)
             }
             do {
-                let removed = try await memory.forget(query: query, force: true)
+                let removed = try await memory.forget(
+                    query: query, force: true, visibility: memoryVisibility
+                )
                 guard !removed.isEmpty else {
                     return SlashCommandResult("По запросу «\(query)» ничего не найдено.")
                 }
@@ -432,9 +436,15 @@ struct SlashCommandRouter: Sendable {
         )
     }
 
+    /// R57: no project means personal memory; the current workspace is read live, so a
+    /// `/workspace` switch changes the view without rebuilding the router.
+    private var memoryVisibility: MemoryVisibility {
+        .current(projectRoot: workspace?.url.path)
+    }
+
     private func listMemory() async -> SlashCommandResult {
         do {
-            let items = try await memory.recent(limit: 30)
+            let items = try await memory.recent(limit: 30, visibility: memoryVisibility)
             guard !items.isEmpty else {
                 return SlashCommandResult("Память пуста. `/remember <текст>` — добавить.")
             }
@@ -456,7 +466,7 @@ struct SlashCommandRouter: Sendable {
         }
 
         do {
-            let hits = try await memory.search(query)
+            let hits = try await memory.search(query, visibility: memoryVisibility)
             guard !hits.isEmpty else {
                 return SlashCommandResult("По запросу «\(query)» ничего не найдено.")
             }

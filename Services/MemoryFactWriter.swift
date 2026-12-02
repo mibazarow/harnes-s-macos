@@ -35,13 +35,26 @@ struct MemoryFactWriter: Sendable {
             }
 
             do {
+                if let source = candidate.sourceClientID,
+                   let hash = candidate.quoteHash,
+                   try await memory.sourceExists(clientID: source, quoteHash: hash) {
+                    outcome.skipped += 1
+                    continue
+                }
                 let item = try await memory.add(
                     candidate.content,
                     kind: kind,
                     source: "compaction",
                     area: candidate.area,
                     quote: candidate.quote,
-                    quoteVerified: true
+                    quoteVerified: true,
+                    trust: "extracted",
+                    sourceClientID: candidate.sourceClientID,
+                    quoteStart: candidate.quoteStart,
+                    quoteEnd: candidate.quoteEnd,
+                    quoteHash: candidate.quoteHash,
+                    acquisition: "extraction",
+                    meaningVerified: false
                 )
                 await MemoryIndexer.index(id: item.id, content: item.content, sink: embeddings)
                 outcome.added += 1

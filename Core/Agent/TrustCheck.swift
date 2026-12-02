@@ -87,6 +87,8 @@ enum TrustPolicy {
         // "remember this": checking them rejected the very request that asked for them.
         case "schedule_add", "schedule_remove", "settings":
             return .quote
+        case "memory_feedback":
+            return .standard
         case "secret_get":
             return (args["reveal"] as? Bool) == true ? .quote : nil
         case "workspace":
@@ -154,6 +156,9 @@ final class TrustCheckSession: @unchecked Sendable {
     struct Decision: Equatable, Sendable {
         let basis: TrustBasis
         let quote: String
+        /// R69: a quote verdict may be reused for the same call in this turn; a
+        /// one-time approval must not be replayed for a second side effect.
+        let reusable: Bool
     }
 
     enum Reservation: Equatable, Sendable {
@@ -182,14 +187,17 @@ final class TrustCheckSession: @unchecked Sendable {
     /// asks again, and the quota counts unique verdicts.
     func reserve(tool: String, key: String) -> Reservation {
         lock.lock(); defer { lock.unlock() }
-        if let decision = decisions[key] { return .reuse(decision) }
+        if let decision = decisions[key], decision.reusable { return .reuse(decision) }
         guard decisions.count < Self.maxCallsPerTurn else { return .exhausted }
         return .call
     }
 
-    func record(tool: String, key: String, basis: TrustBasis, quote: String) {
+    func record(tool: String, key: String, basis: TrustBasis, quote: String,
+                reusable: Bool = true) {
         lock.lock(); defer { lock.unlock() }
-        let decision = Decision(basis: basis, quote: TrustCheck.clamp(quote))
+        let decision = Decision(
+            basis: basis, quote: TrustCheck.clamp(quote), reusable: reusable
+        )
         decisions[key] = decision
         lastByTool[tool] = decision
     }
@@ -234,9 +242,19 @@ struct AutopilotAuditInterceptor: ToolInterceptor {
 
     func beforeCall(_ call: ToolCall, context: ToolCallContext) async throws -> GuardVerdict {
         let args = ToolRegistry.decodeArguments(call.arguments) ?? [:]
-        guard TrustPolicy.requirement(
+        guard let requirement = TrustPolicy.requirement(
             tool: call.name, args: args, workspace: context.workspace
-        ) != nil else { return .pass }
+        ) else { return .pass }
+        // R69: autopilot is a scope, not "everything except the emergency list". It
+        // covers ordinary admin actions, never quote-level ones: sudo, secrets, settings,
+        // schedule, workspace switch, writes outside the project.
+        if requirement == .quote {
+            return .deny(
+                reason: "автопилот не покрывает это действие: нужны слова пользователя "
+                    + "для \(call.name)",
+                guidance: "Остановись и попроси пользователя явно назвать действие."
+            )
+        }
         session.record(
             tool: call.name,
             key: TrustCheckSession.cacheKey(tool: call.name, args: args),
@@ -257,6 +275,28 @@ struct TrustCheckInterceptor: ToolInterceptor {
     let candidates: [TrustCandidate]
     let instructions: [String]
     let asker: any TrustAsking
+    /// R69: approvals issued by the person, scoped to this task.
+    var grants: GrantStore?
+    var taskID: String?
+    var approvals: ApprovalCenter?
+
+    init(
+        session: TrustCheckSession,
+        candidates: [TrustCandidate],
+        instructions: [String],
+        asker: any TrustAsking,
+        grants: GrantStore? = nil,
+        taskID: String? = nil,
+        approvals: ApprovalCenter? = nil
+    ) {
+        self.session = session
+        self.candidates = candidates
+        self.instructions = instructions
+        self.asker = asker
+        self.grants = grants
+        self.taskID = taskID
+        self.approvals = approvals
+    }
 
     func beforeCall(_ call: ToolCall, context: ToolCallContext) async throws -> GuardVerdict {
         let args = ToolRegistry.decodeArguments(call.arguments) ?? [:]
@@ -264,7 +304,6 @@ struct TrustCheckInterceptor: ToolInterceptor {
             tool: call.name, args: args, workspace: context.workspace
         ) != nil else { return .pass }
 
-        let confirmed = (args["confirm"] as? Bool) == true
         let key = TrustCheckSession.cacheKey(tool: call.name, args: args)
 
         switch session.reserve(tool: call.name, key: key) {
@@ -273,9 +312,33 @@ struct TrustCheckInterceptor: ToolInterceptor {
             // recorded when it passed.
             return .pass
         case .exhausted:
-            return Self.refuse(.quota, confirmed: confirmed)
+            return Self.refuse(.quota)
         case .call:
             break
+        }
+
+        // R69: a real approval is a scoped, single-use row created by the person. It is
+        // checked before the model arbiter, but it never comes from `confirm: true`.
+        if let grants,
+           let approval = try? await grants.consume(
+               taskID: taskID,
+               tool: call.name,
+               action: args["action"] as? String,
+               target: Self.grantTarget(tool: call.name, args: args),
+               workspace: context.workspace.path,
+               argsFingerprint: GrantStore.argsFingerprint(args)
+           ) {
+            session.record(
+                tool: call.name, key: key, basis: .approved,
+                quote: "approval:\(approval)", reusable: false
+            )
+            approvals?.resolve(
+                taskID: taskID, tool: call.name, action: args["action"] as? String,
+                target: Self.grantTarget(tool: call.name, args: args),
+                workspace: context.workspace.path,
+                argsFingerprint: GrantStore.argsFingerprint(args)
+            )
+            return .pass
         }
 
         let request = TrustCheckRequest(
@@ -285,17 +348,28 @@ struct TrustCheckInterceptor: ToolInterceptor {
             instructions: instructions
         )
         guard let answer = try await asker.ask(request) else {
-            return Self.refuse(.unanswered, confirmed: confirmed)
+            return Self.refuse(.unanswered)
         }
 
         switch answer {
         case .no, .other:
-            return Self.refuse(.notCovered, confirmed: confirmed)
+            // R69: make the denial actionable. The request carries the exact scope and
+            // argument fingerprint; approving it issues a single-use grant.
+            approvals?.request(
+                taskID: taskID,
+                tool: call.name,
+                action: args["action"] as? String,
+                target: Self.grantTarget(tool: call.name, args: args),
+                workspace: context.workspace.path,
+                argsFingerprint: GrantStore.argsFingerprint(args),
+                summary: Self.summary(tool: call.name, args: args)
+            )
+            return Self.refuse(.notCovered)
         case .yes(let sourceID, let quote):
             guard let source = Self.source(id: sourceID, quote: quote, in: candidates),
                   TrustCheck.verify(quote: quote, in: source.text) else {
                 return Self.refuse(
-                    .notCovered, confirmed: confirmed,
+                    .notCovered,
                     detail: "цитата не найдена в словах пользователя"
                 )
             }
@@ -316,17 +390,15 @@ struct TrustCheckInterceptor: ToolInterceptor {
 
     /// `confirm` is the last resort, not a bypass: without it the call is refused with a
     /// reason the model can act on.
-    static func refuse(_ kind: Refusal, confirmed: Bool, detail: String? = nil) -> GuardVerdict {
-        if confirmed {
-            return .pass
-        }
+    static func refuse(_ kind: Refusal, detail: String? = nil) -> GuardVerdict {
         switch kind {
         case .notCovered:
             let head = detail ?? "действие не покрыто тем, что пользователь просил"
             return .deny(
-                reason: "\(head); нужен confirm: true, если пользователь действительно просил",
+                reason: "\(head); подтверждение модели (confirm: true) не считается "
+                    + "разрешением — нужно решение пользователя",
                 guidance: "Не повторяй действие вслепую. Сформулируй, что именно собираешься "
-                    + "сделать, и повтори с confirm: true только после ясной просьбы пользователя."
+                    + "сделать, и попроси пользователя подтвердить это действие."
             )
         case .unanswered:
             return .deny(
@@ -351,6 +423,16 @@ struct TrustCheckInterceptor: ToolInterceptor {
             return candidates.first { $0.id == id }
         }
         return candidates.first { TrustCheck.verify(quote: quote, in: $0.text) }
+    }
+
+    /// R69: the part of the call a grant is scoped to. Arguments are hashed separately;
+    /// this makes a push to project A not match project B even before the hash.
+    static func grantTarget(tool: String, args: [String: Any]) -> String? {
+        for key in ["target", "path", "command", "url", "title", "ssid", "value"] {
+            if let value = args[key] as? String, !value.isEmpty { return value }
+        }
+        if let id = args["id"] as? Int { return String(id) }
+        return nil
     }
 
     static func summary(tool: String, args: [String: Any]) -> String {

@@ -10,7 +10,7 @@ final class MemoryLinkTests: XCTestCase {
         XCTAssertNil(MemoryService.personName("просто заметка без имени"))
     }
 
-    func testFactNamingAPersonIsLinkedAutomatically() async throws {
+    func testFactNamingAPersonIsNotLinkedByAGuess() async throws {
         let database = try AppDatabase(inMemory: true)
         let memory = MemoryService(database: database)
 
@@ -18,7 +18,7 @@ final class MemoryLinkTests: XCTestCase {
         let fact = try await memory.add("Миха любит тёмную тему в редакторе")
 
         let neighbours = await memory.neighbours(of: [person.id])
-        XCTAssertEqual(neighbours[fact.id], person.id, "факт должен оказаться рядом с персоной")
+        XCTAssertNil(neighbours[fact.id], "имя с заглавной буквы — не идентичность (R60)")
     }
 
     func testQueryAboutPersonFindsLinkedFactWithoutSharedWords() async throws {

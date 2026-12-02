@@ -192,8 +192,21 @@ actor EmbeddingsService {
     /// fits in memory the search runs as one SGEMM-style matrix-vector product through
     /// Accelerate instead of one decode and one call per row; otherwise it streams rows
     /// and does the same math per row. Results and ordering are identical either way.
-    func bestMatches(refKind: String, query: [Float], limit: Int) throws -> [(refID: String, score: Double)] {
+    func bestMatches(
+        refKind: String,
+        query: [Float],
+        limit: Int,
+        visibility: MemoryVisibility? = nil
+    ) throws -> [(refID: String, score: Double)] {
         guard !query.isEmpty, limit > 0 else { return [] }
+        // R57: a visibility filter must apply before the top-K, so the cached table
+        // (which holds every vector) cannot be used. The streamed pass joins memory and
+        // filters there; a foreign project's vector never occupies a slot.
+        if let visibility {
+            return try streamedMatches(
+                refKind: refKind, query: query, limit: limit, visibility: visibility
+            )
+        }
         if let cached = try cachedMatches(refKind: refKind, query: query, limit: limit) {
             return cached
         }
@@ -306,17 +319,28 @@ actor EmbeddingsService {
     private func streamedMatches(
         refKind: String,
         query: [Float],
-        limit: Int
+        limit: Int,
+        visibility: MemoryVisibility? = nil
     ) throws -> [(refID: String, score: Double)] {
         try database.queue.read { db in
             var best: [(refID: String, score: Double)] = []
             best.reserveCapacity(limit + 1)
 
-            let rows = try Row.fetchCursor(
-                db,
-                sql: "SELECT ref_id, vector FROM embeddings WHERE ref_kind = ?",
-                arguments: [refKind]
-            )
+            let sql: String
+            let arguments: StatementArguments
+            if let visibility {
+                let visible = visibility.clause(alias: "m")
+                sql = """
+                    SELECT e.ref_id, e.vector FROM embeddings e
+                    JOIN memory m ON m.id = CAST(e.ref_id AS INTEGER)
+                    WHERE e.ref_kind = ? AND \(visible.sql)
+                    """
+                arguments = StatementArguments([refKind] + visible.arguments)
+            } else {
+                sql = "SELECT ref_id, vector FROM embeddings WHERE ref_kind = ?"
+                arguments = [refKind]
+            }
+            let rows = try Row.fetchCursor(db, sql: sql, arguments: arguments)
             while let row = try rows.next() {
                 let blob: Data = row["vector"]
                 guard let values = Self.decode(blob), values.count == query.count else { continue }

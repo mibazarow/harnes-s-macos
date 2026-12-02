@@ -215,9 +215,12 @@ extension ToolRegistry {
         }
         let output = resolve(path)
         if let refusal = writeGuard(output) { return refusal }
-        if FileManager.default.fileExists(atPath: output.path),
-           let refusal = await requireFreshRead(output) { return refusal }
+        let exists = FileManager.default.fileExists(atPath: output.path)
+        if exists, let refusal = await requireFreshRead(output) { return refusal }
         try AppPaths.ensureDirectory(output.deletingLastPathComponent())
+        // R52: a generated document is a file mutation like any other. Keep a version
+        // and build beside the destination, so a failed converter never truncates it.
+        if exists, let refusal = await snapshotForMutation(output) { return refusal }
 
         let ext = output.pathExtension.lowercased()
         let stem = FileManager.default.temporaryDirectory
@@ -228,6 +231,9 @@ extension ToolRegistry {
         }
         let htmlURL = stem.appendingPathExtension("html")
         let txtURL = stem.appendingPathExtension("txt")
+        let staged = output.deletingLastPathComponent()
+            .appendingPathComponent(".harness-doc-\(UUID().uuidString).\(ext)")
+        defer { try? FileManager.default.removeItem(at: staged) }
 
         switch ext {
         case "docx", "rtf":
@@ -235,7 +241,7 @@ extension ToolRegistry {
             try Self.markdownToHTML(content).write(to: htmlURL, atomically: true, encoding: .utf8)
             let format = ext == "docx" ? "docx" : "rtf"
             let result = try Self.runSync(
-                "\(textutil) -convert \(format) -output \(Self.shellQuote(output.path)) "
+                "\(textutil) -convert \(format) -output \(Self.shellQuote(staged.path)) "
                 + Self.shellQuote(htmlURL.path),
                 cwd: workspace, timeout: 60
             )
@@ -247,17 +253,33 @@ extension ToolRegistry {
             }
             try Self.plainText(fromMarkdown: content).write(to: txtURL, atomically: true, encoding: .utf8)
             let result = try Self.runSync(
-                "\(cupsfilter) -m application/pdf \(Self.shellQuote(txtURL.path)) > \(Self.shellQuote(output.path))",
+                "\(cupsfilter) -m application/pdf \(Self.shellQuote(txtURL.path)) > \(Self.shellQuote(staged.path))",
                 cwd: workspace, timeout: 60
             )
             let (status, body) = Self.splitExit(result)
             guard status == 0 else { return .fail("cupsfilter: \(String(body.prefix(300)))") }
         case "html", "htm":
-            try Self.markdownToHTML(content).write(to: output, atomically: true, encoding: .utf8)
+            try Self.markdownToHTML(content).write(to: staged, atomically: true, encoding: .utf8)
         case "md", "markdown", "txt":
-            try content.write(to: output, atomically: true, encoding: .utf8)
+            try content.write(to: staged, atomically: true, encoding: .utf8)
         default:
             return .fail("Формат .\(ext) не поддержан. Есть: docx, rtf, pdf, html, md, txt.")
+        }
+
+        guard FileManager.default.fileExists(atPath: staged.path),
+              FileLines.fileSize(staged) > 0 else {
+            return .fail("Документ не создан: конвертер вернул пустой файл. "
+                + "Прежний файл не тронут.")
+        }
+        do {
+            if exists {
+                _ = try FileManager.default.replaceItemAt(output, withItemAt: staged)
+            } else {
+                try FileManager.default.moveItem(at: staged, to: output)
+            }
+        } catch {
+            return .fail("Документ собран, но не установлен: \(error.localizedDescription). "
+                + "Прежний файл сохранён.")
         }
 
         await ledger.note(output)

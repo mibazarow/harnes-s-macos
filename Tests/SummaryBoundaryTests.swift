@@ -52,15 +52,16 @@ final class SummaryBoundaryTests: XCTestCase {
         XCTAssertEqual(CompactionService.merge(previous: "", delta: ""), "")
     }
 
-    func testLimitCutsTheNewPartAndKeepsTheOldOne() {
+    func testLimitKeepsTheNewStateEvenWhenTheOldSummaryMustShrink() {
         let old = String(repeating: "старое ", count: 3_000)
         let merged = CompactionService.merge(
             previous: old,
             delta: String(repeating: "новое ", count: 3_000),
             limit: old.count + 200
         )
-        XCTAssertTrue(merged.hasPrefix(old), "старое саммари должно остаться дословным")
-        XCTAssertTrue(merged.contains("дописано частично"))
+        XCTAssertTrue(merged.contains("новое"), "новое состояние не теряется")
+        XCTAssertFalse(merged.contains("дописано частично"),
+                       "новое больше не режется как хвост")
     }
 
     func testBoundaryPersistsInItsOwnTable() async throws {

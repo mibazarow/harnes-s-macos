@@ -396,7 +396,11 @@ extension ToolRegistry {
                 "value": ["type": ["boolean", "string"], "description": "wifi radio on/off; vpn restart; proxy on/off"],
                 "types": ["type": "array", "items": ["type": "string"], "description": "discover: services, default ssh/http/smb/ipp"],
                 "service": ["type": "string", "description": "proxy: network service, default Wi-Fi"],
-                "confirm": ["type": "boolean", "description": "wifi join, vpn restart, proxy set"]
+                "secret_alias": ["type": "string", "description": "http: use a saved secret without showing its value; requires secret_host and confirm"],
+                "secret_host": ["type": "string", "description": "http: exact host the alias may be sent to"],
+                "secret_header": ["type": "string", "description": "http: header name, default Authorization"],
+                "secret_prefix": ["type": "string", "description": "http: value prefix, e.g. Bearer "],
+                "confirm": ["type": "boolean", "description": "wifi join, vpn restart, proxy set, secret use"]
             ], required: ["action"]),
             outputSchema: schema([
                 "action": ["type": "string"],
@@ -427,14 +431,14 @@ extension ToolRegistry {
         ToolDefinition(
             name: "activity",
             exposure: .deferred,
-            description: "Audit trail: list steps by day, show one, export CSV for a range, prune older than 30 days.",
+            description: "Audit trail: list steps by day, show one, preview/export a scrubbed CSV, scrub old rows, prune older than 30 days.",
             parameters: schema([
-                "action": ["type": "string", "enum": ["list", "show", "export", "prune"]],
+                "action": ["type": "string", "enum": ["list", "show", "preview", "scrub", "export", "prune"]],
                 "id": ["type": "integer", "description": "show: action id"],
                 "limit": ["type": "integer", "description": "list: default 40"],
                 "from": ["type": "string", "description": "export: ISO date"],
                 "to": ["type": "string", "description": "export: ISO date"],
-                "confirm": ["type": "boolean", "description": "Required for prune"]
+                "confirm": ["type": "boolean", "description": "Required for scrub and prune"]
             ], required: ["action"])
         ),
         ToolDefinition(
@@ -835,7 +839,9 @@ extension ToolRegistry {
                 "supersedes_id": ["oneOf": [["type": "integer"], ["type": "array", "items": ["type": "integer"], "minItems": 2]], "description": "Replace one id, or merge source ids into text; originals stay readable"],
                 "confirm": ["type": "boolean", "description": "User confirmed merging these ids into this text"],
                 "allow_pinned": ["type": "boolean", "description": "User explicitly authorized merging pinned sources"],
-                "verified_command": ["type": "string", "description": "Command that proved a claim of a result (released, works, done); without it such a record is saved unverified"]
+                "verified_command": ["type": "string", "description": "Command that proved a claim of a result (released, works, done); without it such a record is saved unverified"],
+                "local_only": ["type": "boolean", "description": "Never send this record to a remote provider"],
+                "scope": ["type": "string", "enum": ["user", "project"], "description": "user (default, personal) or project (only visible in the current workspace)"]
             ], required: ["text"]),
             outputSchema: schema([
                 "id": ["type": "integer"],
@@ -844,18 +850,69 @@ extension ToolRegistry {
             ], required: ["id", "content", "pinned"])
         ),
         ToolDefinition(
+            name: "artifact_read",
+            description: "Read a byte range of an attachment or large tool output by artifact id. Another scope is refused.",
+            parameters: schema([
+                "id": ["type": "string"],
+                "offset": ["type": "integer", "description": "byte offset, default 0"],
+                "limit": ["type": "integer", "description": "bytes, default 8000, max 32000"]
+            ], required: ["id"])
+        ),
+        ToolDefinition(
+            name: "knowledge_lookup",
+            exposure: .deferred,
+            description: "Look up saved external observations with source, retrieved date, published date if declared, freshness and revisions. Works offline.",
+            parameters: schema([
+                "query": ["type": "string"],
+                "kind": ["type": "string", "enum": ["price", "api", "version", "event", "general"]],
+                "url": ["type": "string"],
+                "limit": ["type": "integer"]
+            ], required: [])
+        ),
+        ToolDefinition(
+            name: "history_search",
+            exposure: .core,
+            description: "Read-only search over the full persisted chat history (not only the current screen). Returns message ids, dates, snippets and nearby messages.",
+            parameters: schema([
+                "query": ["type": "string", "description": "Words to find; empty returns recent messages"],
+                "from": ["type": "string", "description": "ISO date lower bound"],
+                "to": ["type": "string", "description": "ISO date upper bound"],
+                "role": ["type": "string", "enum": ["user", "assistant", "tool", "system"]],
+                "project": ["type": "string", "description": "Project root filter"],
+                "limit": ["type": "integer", "description": "1–50, default 20"]
+            ], required: [])
+        ),
+        ToolDefinition(
+            name: "memory_feedback",
+            description: "Mark a memory record as correct, incorrect or stale. An incorrect record can be replaced with a correction; this never raises popularity.",
+            parameters: schema([
+                "id": ["type": "integer", "description": "Memory record id"],
+                "verdict": ["type": "string", "enum": ["correct", "incorrect", "stale"]],
+                "correction": ["type": "string", "description": "Replacement text; replaces the wrong record on verdict=incorrect"]
+            ], required: ["id", "verdict"])
+        ),
+        ToolDefinition(
             name: "memory_forget",
             exposure: .core,
-            description: "Delete saved memory by id, or by text query when the user asks to forget something.",
+            description: "Delete saved memory by id, or by text query when the user asks to forget something. Searches personal memory plus the current project.",
             parameters: schema([
-                "query": ["type": "string", "description": "Memory id or text describing what to forget"]
+                "query": ["type": "string", "description": "Memory id or text describing what to forget"],
+                "scope": ["type": "string", "description": "current (default) | user | project | all"],
+                "project": ["type": "string", "description": "Explicit project root for scope=project"],
+                "history": ["type": "boolean", "description": "Include superseded and archived records"],
+                "mode": ["type": "string", "enum": ["forget", "avoid"], "description": "forget removes the record; avoid hides it without deleting history"],
+                "preview": ["type": "boolean", "description": "Show exact ids and what remains without changing anything"]
             ], required: ["query"])
         ),
         ToolDefinition(
             name: "memory_list",
             exposure: .core,
-            description: "List saved memory records with ids, so you can point at or delete a specific one.",
-            parameters: schema([:], required: [])
+            description: "List saved memory records with ids, so you can point at or delete a specific one. Default: personal plus current project.",
+            parameters: schema([
+                "scope": ["type": "string", "description": "current (default) | user | project | all"],
+                "project": ["type": "string", "description": "Explicit project root for scope=project"],
+                "history": ["type": "boolean", "description": "Include superseded and archived records"]
+            ], required: [])
         ),
         ToolDefinition(
             name: "memory_stats",
@@ -866,9 +923,14 @@ extension ToolRegistry {
         ToolDefinition(
             name: "memory_search",
             exposure: .core,
-            description: "Search saved memory. Without query: pinned records and recent decisions, ten lines.",
+            description: "Search saved memory. Without query: pinned records and recent decisions, ten lines. Default: personal plus current project.",
             parameters: schema([
-                "query": ["type": "string", "description": "Words to find; omit to see what is worth knowing"]
+                "query": ["type": "string", "description": "Words to find; omit to see what is worth knowing"],
+                "scope": ["type": "string", "description": "current (default) | user | project | all"],
+                "project": ["type": "string", "description": "Explicit project root for scope=project"],
+                "history": ["type": "boolean", "description": "Include superseded and archived records with an explicit mark"],
+                "source": ["type": "string", "description": "Filter by source: chat, compaction, index"],
+                "at": ["type": "string", "description": "ISO date: answer what was known/valid then, including superseded rows"]
             ], required: []),
             outputSchema: schema([
                 "query": ["type": "string"],

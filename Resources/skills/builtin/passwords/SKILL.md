@@ -13,8 +13,7 @@ allowed-tools:
   - secret_save
   - secret_get
   - secret_search
-  - secret_list
-  - secret_delete
+  - secret_search
   - memory_search
 ---
 
@@ -38,7 +37,7 @@ HARNES-S — личное приложение на личном Mac. Секре
 
 ## Список и удаление
 
-- `secret_list` — только алиасы и заметки, значения скрыты.
+- `secret_search` — только алиасы и заметки, значения скрыты.
 - `secret_delete` — перед удалением назови алиас.
 
 ## Запреты

@@ -18,6 +18,7 @@ external GSD Core runtime installed at ~/.config/kilo/gsd-core.
 import argparse
 import pathlib
 import re
+import uuid
 import shutil
 
 HOME = pathlib.Path.home()
@@ -200,10 +201,14 @@ def copy_skill(source: pathlib.Path, dest_root: pathlib.Path):
     version = meta.get("version") or "1.0.0"
     license_name = meta.get("license")
 
+    # R77: prepare in a sibling staging folder, then swap. A broken copy must not
+    # destroy the installed skill.
     target = dest_root / name
-    if target.exists():
-        shutil.rmtree(target)
-    target.mkdir(parents=True)
+    staging = dest_root / f".staging-{name}-{uuid.uuid4().hex}"
+    backup = dest_root / f".backup-{name}-{uuid.uuid4().hex}"
+    if staging.exists():
+        shutil.rmtree(staging)
+    staging.mkdir(parents=True)
 
     for entry in source.rglob("*"):
         if any(part in SKIP_DIRS for part in entry.relative_to(source).parts):
@@ -211,7 +216,7 @@ def copy_skill(source: pathlib.Path, dest_root: pathlib.Path):
         rel = entry.relative_to(source)
         if rel == pathlib.Path("SKILL.md"):
             continue
-        out = target / rel
+        out = staging / rel
         if entry.is_dir():
             out.mkdir(parents=True, exist_ok=True)
             continue
@@ -231,7 +236,24 @@ def copy_skill(source: pathlib.Path, dest_root: pathlib.Path):
     if license_name:
         header.append(f"license: {license_name}")
     header.append("---")
-    (target / "SKILL.md").write_text("\n".join(header) + "\n\n" + body + "\n", encoding="utf-8")
+    (staging / "SKILL.md").write_text(
+        "\n".join(header) + "\n\n" + body + "\n", encoding="utf-8"
+    )
+    # R77: verify the staged manifest before touching the installed skill.
+    if not (staging / "SKILL.md").read_text(encoding="utf-8").strip():
+        shutil.rmtree(staging, ignore_errors=True)
+        print(f"  skip {name}: empty staged SKILL.md")
+        return None
+    if target.exists():
+        target.rename(backup)
+    try:
+        staging.rename(target)
+    except Exception:
+        if not target.exists() and backup.exists():
+            backup.rename(target)
+        raise
+    else:
+        shutil.rmtree(backup, ignore_errors=True)
     return name, description
 
 

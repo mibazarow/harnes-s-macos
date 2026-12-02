@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import Foundation
 import Vision
 
@@ -12,6 +13,7 @@ extension ToolRegistry {
         request.timeoutInterval = 30
         request.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 15_0) Harness/1.0", forHTTPHeaderField: "User-Agent")
         let (data, response) = try await URLSession.shared.data(for: request)
+        let finalURL = response.url?.absoluteString ?? raw
         if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
             let body = String(data: data, encoding: .utf8)?
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -42,7 +44,56 @@ extension ToolRegistry {
             out += "\n\n[обрезано: символы \(offset)–\(full.distance(from: full.startIndex, to: end)) "
                 + "из \(full.count); продолжение — offset=\(full.distance(from: full.startIndex, to: end))]"
         }
-        return .ok(out)
+        let metadata = WebMetadata.parse(html: html, finalURL: finalURL)
+        let hash = SHA256.hash(data: Data(full.utf8))
+            .map { String(format: "%02x", $0) }.joined()
+        let kind = KnowledgeObservation.Kind(rawValue: (args["kind"] as? String) ?? "general")
+            ?? .general
+        var card = "[источник] url=\(finalURL) title=\(metadata.title ?? "без заголовка") "
+            + "retrievedAt=\(Timestamps.now()) publishedAt=\(metadata.publishedAt ?? "не указана") "
+            + "kind=\(kind.rawValue) hash=\(hash.prefix(16))"
+        if let knowledge, Self.bool(args, "remember") == true {
+            let statement = (args["statement"] as? String)
+                ?? metadata.title
+                ?? String(full.prefix(400))
+            if let saved = try? await knowledge.save(
+                query: args["query"] as? String, kind: kind, statement: statement,
+                url: raw, finalURL: finalURL, title: metadata.title,
+                publishedAt: metadata.publishedAt, quote: String(full.prefix(600)),
+                textHash: hash, scope: "user", workspaceRoot: nil
+            ) {
+                card += " observation=\(saved.id) ttl=\(saved.ttlSeconds)s"
+            }
+        }
+        return .ok(card + "\n\n" + out)
+    }
+
+    /// R72: offline-accessible observations with age and freshness. A stale source is
+    /// shown as stale, never promoted to a current fact.
+    func knowledgeLookup(_ args: [String: Any]) async throws -> ToolResult {
+        guard let knowledge else { return .fail("Хранилище знаний недоступно") }
+        let kind = (args["kind"] as? String).flatMap(KnowledgeObservation.Kind.init(rawValue:))
+        do {
+            let items = try await knowledge.lookup(
+                query: args["query"] as? String, kind: kind,
+                url: args["url"] as? String,
+                limit: max(1, min((args["limit"] as? Int) ?? 8, 20))
+            )
+            guard !items.isEmpty else {
+                return .ok("Сохранённых наблюдений нет. Это не доказательство, что источников не существует.")
+            }
+            let text = items.map { item in
+                let fresh = item.isFresh() ? "свежо" : "устарело"
+                return "#\(item.id) [\(item.kind.rawValue), \(fresh), \(item.ageDescription())] "
+                    + "\(item.statement)\n  \(item.url)"
+                    + (item.publishedAt.map { " (published \($0))" } ?? " (publishedAt не указана)")
+                    + (item.quote.map { "\n  «\($0.prefix(300))»" } ?? "")
+                    + (item.revisionOf.map { "\n  предыдущая ревизия: #\($0)" } ?? "")
+            }.joined(separator: "\n\n")
+            return .ok(text)
+        } catch {
+            return .fail("Знания не прочитаны: \(error.localizedDescription)")
+        }
     }
 
     func webSearch(_ args: [String: Any]) async throws -> ToolResult {
@@ -56,7 +107,10 @@ extension ToolRegistry {
         var request = URLRequest(url: url)
         request.timeoutInterval = 30
         request.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 15_0) Harness/1.0", forHTTPHeaderField: "User-Agent")
-        let (data, _) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await URLSession.shared.data(for: request)
+        if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            return .fail("Поиск вернул HTTP \(http.statusCode); это не «ничего не найдено».")
+        }
         let html = String(data: data, encoding: .utf8) ?? ""
 
         let pattern = #"<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>"#
@@ -70,7 +124,13 @@ extension ToolRegistry {
             let title = Self.plainText(fromHTML: String(html[titleRange]), limit: 200)
             results.append("- \(title)\n  \(link)")
         }
-        return .ok(results.isEmpty ? "Ничего не найдено." : results.joined(separator: "\n"))
+        if results.isEmpty {
+            return .ok(html.isEmpty
+                ? "Поиск вернул пустой ответ."
+                : "Поиск вернул страницу, но разметка не распознана (parser failure); "
+                    + "это не доказательство отсутствия результатов.")
+        }
+        return .ok(results.joined(separator: "\n"))
     }
 
     /// R16.6: a persistent browser with a real profile. The tool only ensures the process

@@ -6,6 +6,10 @@ final class AppDatabase: Sendable {
 
     init(path: URL) throws {
         try AppPaths.ensureDirectory(path.deletingLastPathComponent())
+        // R55: a staged restore is applied before any connection is opened. Replacing a
+        // database under live connections is not safe, so the service stages it and the
+        // next launch swaps it in one step.
+        let restored = try Self.applyPendingRestoreIfNeeded(databasePath: path)
 
         var configuration = Configuration()
         // WAL: without it every write transaction creates and deletes a journal file.
@@ -19,8 +23,76 @@ final class AppDatabase: Sendable {
         }
 
         let queue = try DatabaseQueue(path: path.path, configuration: configuration)
+        // R54: the database holds plaintext secrets; the file must not be readable by
+        // other local accounts even when the folder permissions are wider.
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600],
+                                               ofItemAtPath: path.path)
         try Self.migrator.migrate(queue)
+        if restored {
+            // The restored file may carry an index from another schema state; rebuilding
+            // is cheap compared to serving a search that silently misses records.
+            try? queue.write { db in
+                try db.execute(sql: "INSERT INTO memory_fts(memory_fts) VALUES('rebuild')")
+            }
+        }
         self.queue = queue
+    }
+
+    /// Returns true when a staged restore was swapped in.
+    @discardableResult
+    private static func applyPendingRestoreIfNeeded(databasePath: URL) throws -> Bool {
+        let directory = databasePath.deletingLastPathComponent()
+        let marker = directory.appendingPathComponent("restore-pending.json")
+        guard FileManager.default.fileExists(atPath: marker.path) else { return false }
+        let pending = try JSONDecoder().decode(
+            PendingRestore.self, from: Data(contentsOf: marker)
+        )
+        let staging = URL(fileURLWithPath: pending.databaseStaging)
+        guard staging.deletingLastPathComponent().standardizedFileURL
+                == directory.standardizedFileURL,
+              FileManager.default.fileExists(atPath: staging.path) else {
+            throw ConfigurationError.invalidArguments(
+                "Staging-файл восстановления отсутствует: \(pending.databaseStaging)."
+            )
+        }
+        let manager = FileManager.default
+        let replaced = directory.appendingPathComponent("harness.db.replaced")
+        let config = directory.deletingLastPathComponent()
+            .appendingPathComponent("config", isDirectory: true)
+        let configStaging = pending.configStaging.map { URL(fileURLWithPath: $0) }
+        let configReplaced = directory.deletingLastPathComponent()
+            .appendingPathComponent("config.replaced", isDirectory: true)
+
+        do {
+            // Keep the file that is being replaced next to the database. The service also
+            // wrote a VACUUM snapshot; this is a second, local recovery point.
+            try? manager.removeItem(at: replaced)
+            if manager.fileExists(atPath: databasePath.path) {
+                try manager.moveItem(at: databasePath, to: replaced)
+            }
+            try? manager.removeItem(at: URL(fileURLWithPath: databasePath.path + "-wal"))
+            try? manager.removeItem(at: URL(fileURLWithPath: databasePath.path + "-shm"))
+            try manager.moveItem(at: staging, to: databasePath)
+            try manager.setAttributes([.posixPermissions: 0o600],
+                                      ofItemAtPath: databasePath.path)
+
+            if let configStaging, manager.fileExists(atPath: configStaging.path) {
+                try? manager.removeItem(at: configReplaced)
+                if manager.fileExists(atPath: config.path) {
+                    try manager.moveItem(at: config, to: configReplaced)
+                }
+                try manager.moveItem(at: configStaging, to: config)
+            }
+            try? manager.removeItem(at: marker)
+            return true
+        } catch {
+            // Put the previous file back: a half-applied restore is worse than none.
+            if !manager.fileExists(atPath: databasePath.path),
+               manager.fileExists(atPath: replaced.path) {
+                try? manager.moveItem(at: replaced, to: databasePath)
+            }
+            throw error
+        }
     }
 
     init(inMemory: Bool = true) throws {
@@ -571,6 +643,409 @@ final class AppDatabase: Sendable {
             if !columns.contains("subagent_model") {
                 try db.execute(sql: "ALTER TABLE providers ADD COLUMN subagent_model TEXT;")
             }
+        }
+
+        migrator.registerMigration("v28_operation_states") { db in
+            // R67: prepared/running/succeeded/failed/unknown instead of a single
+            // "done" written before the side effect. Old rows are marked legacy
+            // (hash_version 0): their process-seeded hash cannot be reconstructed.
+            let columns = try db.columns(in: "operations").map(\.name)
+            if !columns.contains("state") {
+                try db.execute(sql: "ALTER TABLE operations ADD COLUMN state TEXT NOT NULL DEFAULT 'legacy';")
+                try db.execute(sql: "ALTER TABLE operations ADD COLUMN operation_id TEXT;")
+                try db.execute(sql: "ALTER TABLE operations ADD COLUMN workspace TEXT;")
+                try db.execute(sql: "ALTER TABLE operations ADD COLUMN target TEXT;")
+                try db.execute(sql: "ALTER TABLE operations ADD COLUMN hash_version INTEGER NOT NULL DEFAULT 0;")
+                try db.execute(sql: "ALTER TABLE operations ADD COLUMN finished_at TEXT;")
+                try db.execute(sql: "ALTER TABLE operations ADD COLUMN note TEXT;")
+                try db.execute(sql: """
+                    UPDATE operations SET state = CASE outcome
+                        WHEN 'unknown' THEN 'unknown'
+                        WHEN 'failed' THEN 'failed'
+                        ELSE 'legacy' END;
+                    """)
+            }
+        }
+
+        migrator.registerMigration("v29_memory_scope_index") { db in
+            // R57: the default view filters personal plus the current project on every
+            // read. Additive: no row is rewritten and legacy rows stay `scope=user`.
+            try db.execute(sql: """
+                CREATE INDEX IF NOT EXISTS memory_scope_root
+                    ON memory (scope, workspace_root);
+                """)
+        }
+
+        migrator.registerMigration("v30_message_identity") { db in
+            // R78: a message has a client-side identity from creation, a logical
+            // sequence independent of insert order, and a persisted status. Legacy rows
+            // get a deterministic client id and `complete`, so old transcripts read as
+            // before.
+            let columns = try db.columns(in: "messages").map(\.name)
+            if !columns.contains("client_id") {
+                try db.execute(sql: "ALTER TABLE messages ADD COLUMN client_id TEXT;")
+                try db.execute(sql: "ALTER TABLE messages ADD COLUMN run_id TEXT;")
+                try db.execute(sql: "ALTER TABLE messages ADD COLUMN status TEXT NOT NULL DEFAULT 'complete';")
+                try db.execute(sql: "ALTER TABLE messages ADD COLUMN sequence INTEGER;")
+                try db.execute(sql: "ALTER TABLE messages ADD COLUMN updated_at TEXT;")
+                try db.execute(sql: """
+                    UPDATE messages SET client_id = 'legacy-' || id,
+                        sequence = id, updated_at = created_at;
+                    """)
+                try db.execute(sql: """
+                    CREATE UNIQUE INDEX IF NOT EXISTS messages_client_id
+                        ON messages (client_id);
+                    """)
+            }
+        }
+
+        migrator.registerMigration("v31_grants") { db in
+            // R69: permission comes from a person's decision, not from `confirm: true`
+            // in the model's arguments. A grant is scoped and single-use.
+            try db.execute(sql: """
+                CREATE TABLE IF NOT EXISTS grants (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    approval_id TEXT NOT NULL UNIQUE,
+                    task_id TEXT,
+                    tool TEXT NOT NULL,
+                    action TEXT,
+                    target TEXT,
+                    workspace TEXT,
+                    args_hash TEXT,
+                    scope TEXT NOT NULL DEFAULT 'once',
+                    source TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    used_at TEXT,
+                    revoked_at TEXT
+                );
+                """)
+            try db.execute(sql: """
+                CREATE INDEX IF NOT EXISTS grants_task ON grants (task_id, revoked_at);
+                """)
+        }
+
+        migrator.registerMigration("v32_memory_trust_events") { db in
+            // R61: exposure and usefulness are different facts; trust is not priority.
+            let columns = try db.columns(in: "memory").map(\.name)
+            if !columns.contains("trust") {
+                try db.execute(sql: """
+                    ALTER TABLE memory ADD COLUMN trust TEXT NOT NULL DEFAULT 'unverified';
+                    """)
+                try db.execute(sql: """
+                    UPDATE memory SET trust = CASE WHEN quote_verified = 1
+                        THEN 'confirmed' ELSE 'unverified' END;
+                    """)
+            }
+            try db.execute(sql: """
+                CREATE TABLE IF NOT EXISTS memory_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    memory_id INTEGER NOT NULL,
+                    kind TEXT NOT NULL,
+                    request_id TEXT,
+                    at TEXT NOT NULL,
+                    reason TEXT
+                );
+                """)
+            try db.execute(sql: """
+                CREATE INDEX IF NOT EXISTS memory_events_memory
+                    ON memory_events (memory_id, kind, at);
+                """)
+        }
+
+        migrator.registerMigration("v33_fact_provenance") { db in
+            // R59: a fact points at the exact message and quote it came from. A found
+            // quote is not the same claim as "the meaning is confirmed".
+            let columns = try db.columns(in: "memory").map(\.name)
+            if !columns.contains("source_client_id") {
+                try db.execute(sql: "ALTER TABLE memory ADD COLUMN source_client_id TEXT;")
+                try db.execute(sql: "ALTER TABLE memory ADD COLUMN quote_start INTEGER;")
+                try db.execute(sql: "ALTER TABLE memory ADD COLUMN quote_end INTEGER;")
+                try db.execute(sql: "ALTER TABLE memory ADD COLUMN quote_hash TEXT;")
+                try db.execute(sql: "ALTER TABLE memory ADD COLUMN subject TEXT;")
+                try db.execute(sql: """
+                    ALTER TABLE memory ADD COLUMN acquisition TEXT NOT NULL DEFAULT 'legacy';
+                    """)
+                try db.execute(sql: """
+                    ALTER TABLE memory ADD COLUMN meaning_verified INTEGER NOT NULL DEFAULT 0;
+                    """)
+                try db.execute(sql: """
+                    CREATE INDEX IF NOT EXISTS memory_source ON memory (source_client_id, quote_hash);
+                    """)
+            }
+        }
+
+        migrator.registerMigration("v34_extraction_jobs") { db in
+            // R59: a failed extraction leaves repeatable work, not a silent gap.
+            try db.execute(sql: """
+                CREATE TABLE IF NOT EXISTS extraction_jobs (
+                    source_ids TEXT NOT NULL PRIMARY KEY,
+                    error TEXT,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                """)
+        }
+
+        migrator.registerMigration("v35_history_search") { db in
+            // R63: full read-only history search over the persisted transcript.
+            let columns = try db.columns(in: "messages").map(\.name)
+            if !columns.contains("project_id") {
+                try db.execute(sql: "ALTER TABLE messages ADD COLUMN project_id TEXT;")
+            }
+            try db.execute(sql: """
+                CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+                    text, content = 'messages', content_rowid = 'id',
+                    tokenize = 'unicode61 remove_diacritics 2'
+                );
+                """)
+            try db.execute(sql: """
+                CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts_vocab
+                    USING fts5vocab(messages_fts, 'row');
+                """)
+            try db.execute(sql: """
+                CREATE TRIGGER IF NOT EXISTS messages_fts_ai AFTER INSERT ON messages BEGIN
+                    INSERT INTO messages_fts(rowid, text) VALUES (new.id, new.text);
+                END;
+                """)
+            try db.execute(sql: """
+                CREATE TRIGGER IF NOT EXISTS messages_fts_ad AFTER DELETE ON messages BEGIN
+                    INSERT INTO messages_fts(messages_fts, rowid, text)
+                    VALUES ('delete', old.id, old.text);
+                END;
+                """)
+            try db.execute(sql: """
+                CREATE TRIGGER IF NOT EXISTS messages_fts_au AFTER UPDATE OF text ON messages
+                BEGIN
+                    INSERT INTO messages_fts(messages_fts, rowid, text)
+                    VALUES ('delete', old.id, old.text);
+                    INSERT INTO messages_fts(rowid, text) VALUES (new.id, new.text);
+                END;
+                """)
+            // Backfill is a single transaction; old rows become searchable immediately.
+            try db.execute(sql: "INSERT INTO messages_fts(messages_fts) VALUES('rebuild')")
+            try db.execute(sql: """
+                CREATE INDEX IF NOT EXISTS messages_project ON messages (project_id, id);
+                """)
+        }
+
+        migrator.registerMigration("v36_tombstones_local_only") { db in
+            // R60: a deleted fact must not come back from a summary, a re-index or an
+            // old backup. The tombstone stores hashes, not the deleted text.
+            let columns = try db.columns(in: "memory").map(\.name)
+            if !columns.contains("local_only") {
+                try db.execute(sql: """
+                    ALTER TABLE memory ADD COLUMN local_only INTEGER NOT NULL DEFAULT 0;
+                    """)
+            }
+            try db.execute(sql: """
+                CREATE TABLE IF NOT EXISTS memory_tombstones (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    content_hash TEXT,
+                    source_client_id TEXT,
+                    quote_hash TEXT,
+                    scope TEXT,
+                    workspace_root TEXT,
+                    reason TEXT,
+                    created_at TEXT NOT NULL
+                );
+                """)
+            try db.execute(sql: """
+                CREATE INDEX IF NOT EXISTS memory_tombstones_hash
+                    ON memory_tombstones (content_hash);
+                """)
+            try db.execute(sql: """
+                CREATE INDEX IF NOT EXISTS memory_tombstones_source
+                    ON memory_tombstones (source_client_id, quote_hash);
+                """)
+        }
+
+        migrator.registerMigration("v37_memory_time_entities") { db in
+            // R60: creation time is not the time the fact became true, and similarity
+            // is not permission to rewrite meaning.
+            let columns = try db.columns(in: "memory").map(\.name)
+            if !columns.contains("observed_at") {
+                try db.execute(sql: "ALTER TABLE memory ADD COLUMN observed_at TEXT;")
+                try db.execute(sql: "ALTER TABLE memory ADD COLUMN valid_from TEXT;")
+                try db.execute(sql: "ALTER TABLE memory ADD COLUMN valid_to TEXT;")
+                try db.execute(sql: "ALTER TABLE memory ADD COLUMN claim_type TEXT NOT NULL DEFAULT 'fact';")
+                try db.execute(sql: "ALTER TABLE memory ADD COLUMN entity_id INTEGER;")
+                try db.execute(sql: "UPDATE memory SET observed_at = created_at;")
+            }
+            try db.execute(sql: """
+                CREATE TABLE IF NOT EXISTS entities (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    canonical TEXT NOT NULL,
+                    scope TEXT NOT NULL,
+                    workspace_root TEXT,
+                    created_at TEXT NOT NULL,
+                    UNIQUE (canonical, scope, workspace_root)
+                );
+                """)
+            try db.execute(sql: """
+                CREATE TABLE IF NOT EXISTS entity_aliases (
+                    alias TEXT NOT NULL,
+                    entity_id INTEGER NOT NULL,
+                    PRIMARY KEY (alias, entity_id)
+                );
+                """)
+            try db.execute(sql: """
+                CREATE INDEX IF NOT EXISTS memory_entity ON memory (entity_id);
+                """)
+        }
+
+        migrator.registerMigration("v38_memory_receipt") { db in
+            // R74: which records were sent to the model, and why some were not.
+            let columns = try db.columns(in: "messages").map(\.name)
+            if !columns.contains("memory_receipt") {
+                try db.execute(sql: "ALTER TABLE messages ADD COLUMN memory_receipt TEXT;")
+            }
+        }
+
+        migrator.registerMigration("v39_provider_capabilities") { db in
+            // R79: declared/manual/probed capabilities per endpoint+model.
+            let columns = try db.columns(in: "providers").map(\.name)
+            if !columns.contains("capabilities_json") {
+                try db.execute(sql: "ALTER TABLE providers ADD COLUMN capabilities_json TEXT;")
+            }
+        }
+
+        migrator.registerMigration("v40_tasks") { db in
+            // R66: durable task card inside the chat, not a new session.
+            try db.execute(sql: """
+                CREATE TABLE IF NOT EXISTS tasks (
+                    id TEXT PRIMARY KEY,
+                    goal TEXT NOT NULL,
+                    constraints_json TEXT NOT NULL DEFAULT '[]',
+                    workspace TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    last_step TEXT,
+                    waiting_for TEXT,
+                    next_step TEXT,
+                    checkpoint TEXT,
+                    run_id TEXT,
+                    evidence TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                """)
+        }
+
+        migrator.registerMigration("v41_index_chunk_provenance") { db in
+            // R71: a chunk knows its file range and ordinal, so an edit can be checked
+            // against the result it came from.
+            let columns = try db.columns(in: "memory").map(\.name)
+            if !columns.contains("line_start") {
+                try db.execute(sql: "ALTER TABLE memory ADD COLUMN line_start INTEGER;")
+                try db.execute(sql: "ALTER TABLE memory ADD COLUMN line_end INTEGER;")
+                try db.execute(sql: "ALTER TABLE memory ADD COLUMN chunk_ordinal INTEGER;")
+            }
+        }
+
+        migrator.registerMigration("v42_artifacts") { db in
+            // R73: attachments and large tool outputs are addressable sources, not a
+            // prefix pasted into the prompt.
+            try db.execute(sql: """
+                CREATE TABLE IF NOT EXISTS artifacts (
+                    id TEXT PRIMARY KEY,
+                    sha256 TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    mime TEXT NOT NULL,
+                    bytes INTEGER NOT NULL,
+                    scope TEXT NOT NULL,
+                    workspace_root TEXT,
+                    source TEXT NOT NULL,
+                    stored_path TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    deleted_at TEXT
+                );
+                """)
+            try db.execute(sql: "CREATE INDEX IF NOT EXISTS artifacts_hash ON artifacts (sha256);")
+            try db.execute(sql: """
+                CREATE TABLE IF NOT EXISTS artifact_chunks (
+                    artifact_id TEXT NOT NULL,
+                    ordinal INTEGER NOT NULL,
+                    page INTEGER,
+                    start_offset INTEGER NOT NULL,
+                    end_offset INTEGER NOT NULL,
+                    text TEXT NOT NULL,
+                    PRIMARY KEY (artifact_id, ordinal)
+                );
+                """)
+            try db.execute(sql: """
+                CREATE INDEX IF NOT EXISTS artifact_scope ON artifacts (scope, workspace_root);
+                """)
+        }
+
+        migrator.registerMigration("v43_task_criteria") { db in
+            // R68: completion is a list of checks with evidence, not the absence of tools.
+            let columns = try db.columns(in: "tasks").map(\.name)
+            if !columns.contains("criteria_json") {
+                try db.execute(sql: """
+                    ALTER TABLE tasks ADD COLUMN criteria_json TEXT NOT NULL DEFAULT '[]';
+                    """)
+            }
+        }
+
+        migrator.registerMigration("v44_schedule_occurrences") { db in
+            // R76: a due time is a durable occurrence, not a callback that may be lost.
+            let columns = try db.columns(in: "schedules").map(\.name)
+            if !columns.contains("kind") {
+                try db.execute(sql: "ALTER TABLE schedules ADD COLUMN kind TEXT NOT NULL DEFAULT 'action';")
+                try db.execute(sql: "ALTER TABLE schedules ADD COLUMN workspace TEXT;")
+                try db.execute(sql: "ALTER TABLE schedules ADD COLUMN missed_policy TEXT NOT NULL DEFAULT 'skip';")
+            }
+            try db.execute(sql: """
+                CREATE TABLE IF NOT EXISTS schedule_occurrences (
+                    id TEXT PRIMARY KEY,
+                    schedule_id INTEGER NOT NULL,
+                    due_at TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    prompt TEXT NOT NULL,
+                    workspace TEXT,
+                    task_id TEXT,
+                    result TEXT,
+                    claimed_at TEXT,
+                    finished_at TEXT,
+                    UNIQUE (schedule_id, due_at)
+                );
+                """)
+            try db.execute(sql: """
+                CREATE INDEX IF NOT EXISTS occurrence_status
+                    ON schedule_occurrences (status, due_at);
+                """)
+        }
+
+        migrator.registerMigration("v45_knowledge_observations") { db in
+            // R72: external knowledge is an observation with a source and a date, not a
+            // user rule and not an eternal fact.
+            try db.execute(sql: """
+                CREATE TABLE IF NOT EXISTS knowledge_observations (
+                    id TEXT PRIMARY KEY,
+                    query TEXT,
+                    kind TEXT NOT NULL,
+                    statement TEXT NOT NULL,
+                    url TEXT NOT NULL,
+                    final_url TEXT,
+                    title TEXT,
+                    retrieved_at TEXT NOT NULL,
+                    published_at TEXT,
+                    quote TEXT,
+                    text_hash TEXT NOT NULL,
+                    scope TEXT NOT NULL,
+                    workspace_root TEXT,
+                    ttl_seconds INTEGER NOT NULL,
+                    revision_of TEXT,
+                    created_at TEXT NOT NULL
+                );
+                """)
+            try db.execute(sql: """
+                CREATE INDEX IF NOT EXISTS knowledge_url ON knowledge_observations (url, created_at);
+                """)
         }
 
         return migrator

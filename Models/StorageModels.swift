@@ -57,6 +57,29 @@ struct ProviderModel: Identifiable, Sendable, Equatable {
     var lastCheckAt: String?
     var createdAt: String
     var updatedAt: String
+    /// R79: keyed by model name. Absent means "not probed and not declared".
+    var capabilities: [String: ProviderCapabilities] = [:]
+
+    func capability(for model: String) -> ProviderCapabilities? {
+        capabilities[model]
+    }
+
+    func supportsTools(model: String) -> Bool {
+        capability(for: model)?.tools ?? true
+    }
+
+    func supportsVision(model: String) -> Bool {
+        capability(for: model)?.vision ?? true
+    }
+
+    /// R79: a provider on this machine is allowed to see local-only records; a remote
+    /// one is not. This is a URL check, not a security boundary.
+    var isLocalEndpoint: Bool {
+        guard let host = URL(string: baseURL)?.host?.lowercased() else { return false }
+        return host == "localhost" || host == "127.0.0.1" || host == "::1"
+            || host.hasPrefix("192.168.") || host.hasPrefix("10.")
+            || host.hasSuffix(".local")
+    }
 
     init(
         id: String = UUID().uuidString,
@@ -75,7 +98,8 @@ struct ProviderModel: Identifiable, Sendable, Equatable {
         health: String = "unknown",
         lastCheckAt: String? = nil,
         createdAt: String = Timestamps.now(),
-        updatedAt: String = Timestamps.now()
+        updatedAt: String = Timestamps.now(),
+        capabilities: [String: ProviderCapabilities] = [:]
     ) {
         self.id = id
         self.name = name
@@ -94,6 +118,7 @@ struct ProviderModel: Identifiable, Sendable, Equatable {
         self.lastCheckAt = lastCheckAt
         self.createdAt = createdAt
         self.updatedAt = updatedAt
+        self.capabilities = capabilities
     }
 
     var host: String {
@@ -135,6 +160,29 @@ struct MemoryItem: Identifiable, Sendable, Equatable {
     var supersedesID: Int64?
     var mergedInto: Int64?
     var archived: Bool = false
+    /// R57: the project root for `scope == "project"`. Personal records carry nil.
+    var workspaceRoot: String? = nil
+    /// R61: confidence in the fact itself, separate from how important it is.
+    /// confirmed / extracted / unverified / incorrect / stale.
+    var trust: String = "unverified"
+    /// R59: where the fact came from and how it was obtained.
+    var sourceClientID: String? = nil
+    var quoteStart: Int? = nil
+    var quoteEnd: Int? = nil
+    var quoteHash: String? = nil
+    var subject: String? = nil
+    /// user | extraction | feedback | correction | legacy
+    var acquisition: String = "legacy"
+    /// The quote was found; the meaning was not judged by a person.
+    var meaningVerified: Bool = false
+    /// R60: this record must not be sent to an external provider.
+    var localOnly: Bool = false
+    /// R60: when the fact was observed, and when it was true. Nil means unknown.
+    var observedAt: String? = nil
+    var validFrom: String? = nil
+    var validTo: String? = nil
+    var claimType: String = "fact"
+    var entityID: Int64? = nil
     /// R33.3: 0 means "worthless, collect when untouched"; 1 is the default for every
     /// record and keeps it forever. 2–3 are reserved for a future manual ranking.
     var importance: Int = 1

@@ -5,9 +5,8 @@ import Foundation
 /// "Released", "deployed", "works", "checked" written in a chat is a claim about the
 /// world, and memory used to store it exactly like a user preference. Record #94
 /// ("the release is already published") passed as a fact while nothing had been
-/// published. Such a record is still saved — the user did say it — but with
-/// `importance = 0`, so the prompt skips it and garbage collection may collect it, and
-/// only an explicit command turns it into a fact.
+/// published. R61: such a record is still saved with normal priority but trust
+/// `unverified`; housekeeping no longer treats low trust as permission to delete it.
 enum MemoryClaim {
     /// Words that assert an outcome. Russian forms are matched as substrings, so
     /// "выложен", "выложенa", "выложено" all hit the same stem.
@@ -40,8 +39,8 @@ enum MemoryClaim {
             return "Записал как проверенное: `\(String(command.prefix(120)))`."
         }
         return "Записал, но с пометкой «не проверено»: это утверждение о результате без "
-            + "команды, которая его подтверждает. Такая запись не идёт в промпт и может "
-            + "быть собрана GC. Передай `verified_command`, когда проверишь."
+            + "команды, которая его подтверждает. Запись сохранена; передай "
+            + "`verified_command`, когда проверишь."
     }
 
     static let unverifiedTag = "unverified"

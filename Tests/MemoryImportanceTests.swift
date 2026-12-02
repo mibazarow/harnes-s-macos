@@ -54,7 +54,8 @@ final class MemoryImportanceTests: XCTestCase {
         XCTAssertFalse(result.isError, result.output)
 
         let saved = try await memory.list()
-        XCTAssertEqual(saved.first?.importance, 0, "непроверенный результат не становится правилом")
+        XCTAssertEqual(saved.first?.importance, 1, "непроверенный результат не становится правилом")
+        XCTAssertEqual(saved.first?.trust, "unverified")
     }
 
     func testCriticalRecordIsNotDemotedForBeingUnread() async throws {

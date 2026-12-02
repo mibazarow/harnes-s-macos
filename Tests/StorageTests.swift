@@ -68,7 +68,7 @@ final class StorageTests: XCTestCase {
         let pinned = try await memory.add("Соглашение проекта: тесты перед коммитом", pinned: true)
         let used = try await memory.add("Пользователь предпочитает короткие ответы")
         let stale = try await memory.add("Случайная заметка, к которой не возвращались")
-        try await memory.touch(ids: [used.id])
+        try await memory.touch(ids: [used.id], kind: .used)
 
         let pruned = try await memory.pruneUnused(olderThanDays: -1)
         XCTAssertEqual(pruned, 1)
@@ -363,9 +363,11 @@ final class StorageTests: XCTestCase {
         XCTAssertEqual(first.filesChanged, 1)
 
         let second = await indexer.index(root: root)
-        XCTAssertEqual(second.filesIndexed, 0)
+        // R71: unchanged content is still checked for missing vectors; it is not
+        // reported as changed.
+        XCTAssertEqual(second.filesIndexed, 1)
         XCTAssertEqual(second.skipped, 1)
-        XCTAssertEqual(second.chunksIndexed, 0)
+        XCTAssertGreaterThan(second.chunksIndexed, 0)
         XCTAssertEqual(second.filesChanged, 0)
         XCTAssertEqual(second.filesDeleted, 0)
 

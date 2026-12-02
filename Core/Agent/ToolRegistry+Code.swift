@@ -40,7 +40,7 @@ extension ToolRegistry {
             return .fail("Патч не применён: \(error.localizedDescription)")
         }
 
-        _ = try? await fileSafety?.snapshot(url)
+        if let refusal = await snapshotForMutation(url) { return refusal }
         try updated.write(to: url, atomically: true, encoding: .utf8)
 
         let before = original.components(separatedBy: "\n").count
@@ -131,6 +131,7 @@ extension ToolRegistry {
             let search = HybridSearch(
                 memory: memory,
                 embeddings: embeddings,
+                visibility: .current(projectRoot: workspace.path),
                 label: "search_code",
                 log: { line in ChatStore.logLatency(line) }
             )
@@ -146,7 +147,9 @@ extension ToolRegistry {
             }.joined(separator: "\n"))
         }
 
-        let hits = (try? await memory.search(query, limit: limit)) ?? []
+        let hits = (try? await memory.search(
+            query, limit: limit, visibility: .current(projectRoot: workspace.path)
+        )) ?? []
         guard !hits.isEmpty else { return try await literalSearch(query, limit: limit) }
         return .ok(hits.map { "#\($0.id) \($0.snippet)" }.joined(separator: "\n"))
     }

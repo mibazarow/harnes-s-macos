@@ -31,6 +31,22 @@ struct AppServices: Sendable {
     let operations: OperationLedger
     /// R30.6: the auditable trail of steps.
     let actions: ActionJournal
+    /// R69: user-issued, scoped approvals. The model's `confirm` flag is not one.
+    let grants: GrantStore
+    /// R69: denied actions waiting for a person's yes/no.
+    let approvals = ApprovalCenter()
+    /// R55: verified snapshots and staged restores.
+    let backups: BackupService
+    /// R59: failed extraction ranges, retried from the original messages.
+    let extractionJobs: ExtractionJobs
+    /// R65: last request envelope estimate for the UI.
+    let envelopes = EnvelopeStats()
+    /// R66: durable task card.
+    let tasks: TaskStore
+    /// R73: addressable attachments and large tool outputs.
+    let artifacts: ArtifactStore
+    /// R72: external observations with sources and dates.
+    let knowledge: KnowledgeStore
     /// Installs the embedding model into the data folder after a fresh install.
     let modelInstaller: EmbeddingModelInstaller?
 
@@ -38,6 +54,12 @@ struct AppServices: Sendable {
         self.database = database
         self.operations = OperationLedger(database: database)
         self.actions = ActionJournal(database: database)
+        self.grants = GrantStore(database: database)
+        self.backups = BackupService(database: database)
+        self.extractionJobs = ExtractionJobs(database: database)
+        self.tasks = TaskStore(database: database)
+        self.artifacts = ArtifactStore(database: database)
+        self.knowledge = KnowledgeStore(database: database)
         let providers = ProvidersService(database: database)
         self.providers = providers
         self.secrets = SecretsService(database: database)
@@ -80,6 +102,19 @@ struct AppServices: Sendable {
             let database = try AppDatabase(path: AppPaths.databaseURL)
             let services = AppServices(database: database, modelInstaller: EmbeddingModelInstaller())
             Task.detached(priority: .utility) {
+                // R67: a prepared/running row means the previous process died around a
+                // side effect. Its result is unknown, so mark it before anything can
+                // repeat it.
+                if let deleted = try? await services.memory.applyTombstones(),
+                   deleted > 0 {
+                    Logger(subsystem: "app.project-s.swift", category: "memory")
+                        .warning("Удалено записей по tombstone: \(deleted, privacy: .public)")
+                }
+                if let recovered = try? await services.operations.recoverInterrupted(),
+                   recovered > 0 {
+                    Logger(subsystem: "app.project-s.swift", category: "operations")
+                        .warning("Операций с неизвестным исходом после запуска: \(recovered, privacy: .public)")
+                }
                 // R30.8: records from before the hash column are invisible to the
                 // duplicate check; fill their hashes once at launch.
                 if let filled = try? await services.memory.backfillContentHashes(), filled > 0 {
@@ -137,6 +172,7 @@ final class AppModel {
         self.settings = settings
         self.services = services
         self.chat = ChatStore(services: services)
+        if services == nil { self.chat.recoveryMode = true }
         self.providerDirectory = ProviderDirectory(service: services?.providers)
 
         #if DEBUG
@@ -189,7 +225,9 @@ final class AppModel {
                 HotkeyPanelController.shared.show { text, context in
                     var message = text
                     if let selected = context.selectedText {
-                        message += "\n\nВыделенный текст из \(context.appName):\n\(selected)"
+                        message += "\n\n" + UntrustedContent.wrap(
+                            selected, source: "selection \(context.appName)"
+                        )
                     }
                     chat.send(message)
                 }

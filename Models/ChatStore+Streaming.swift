@@ -69,6 +69,8 @@ extension ChatStore {
                 + Int(elapsed.components.attoseconds / 1_000_000_000_000_000)
             ChatStore.logLatency("stream first paint \(millis) ms")
         }
+        // R78: prose checkpoint, gated to one every two seconds.
+        checkpointStreaming(messages[index].id)
     }
 
     private func flushReasoning() {

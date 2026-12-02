@@ -67,7 +67,7 @@ final class MemoryBudgetVisibilityTests: XCTestCase {
     func testFreshOrReadRecordStaysInThePrompt() async throws {
         let fresh = try await memory.add("Свежий факт", area: "fact")
         let read = try await memory.add("Читаный факт", area: "fact")
-        try await memory.touch(ids: [read.id])
+        try await memory.touch(ids: [read.id], kind: .used)
         let stamp = Self.aged(40)
         try await database.queue.write { db in
             try db.execute(

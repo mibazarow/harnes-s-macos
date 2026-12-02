@@ -81,8 +81,9 @@ final class MemoryMergeRuleTests: XCTestCase {
 
     // MARK: - What still merges
 
-    func testWordOrderAndPrepositionsDoNotMatter() async throws {
-        // Same content words, different order and preposition.
+    func testSimilarWordingIsNotPermissionToRewriteMeaning() async throws {
+        // Same content words, different order: similar enough to offer a merge, not
+        // enough to overwrite the old record automatically (R60).
         XCTAssertEqual(
             MemoryService.contentTokens("Сервер работает на Ubuntu"),
             MemoryService.contentTokens("На Ubuntu работает сервер")
@@ -90,7 +91,11 @@ final class MemoryMergeRuleTests: XCTestCase {
 
         let first = try await memory.add("Сервер работает на Ubuntu", area: "fact")
         let second = try await memory.add("На Ubuntu работает сервер", area: "fact")
-        XCTAssertEqual(first.id, second.id)
+        XCTAssertNotEqual(first.id, second.id)
+        let firstAfter = try await memory.item(id: first.id)
+        XCTAssertEqual(firstAfter?.content, "Сервер работает на Ubuntu")
+        let secondAfter = try await memory.item(id: second.id)
+        XCTAssertNotNil(secondAfter)
     }
 
     func testExplicitReplacementStillReplaces() async throws {

@@ -186,7 +186,9 @@ actor CompactionService {
     /// blur the summary.
     static func summarizable(_ messages: [ContextMessage]) -> [ContextMessage] {
         messages.filter { message in
-            if message.role == "assistant" { return !message.text.isEmpty }
+            if message.role == "assistant" {
+                return !message.text.isEmpty || !message.extra.isEmpty
+            }
             return true
         }
     }
@@ -220,7 +222,8 @@ actor CompactionService {
         messages: [ContextMessage],
         provider: ProviderModel,
         model: String,
-        previousSummary: String?
+        previousSummary: String?,
+        usage: UsageService? = nil
     ) async throws -> String {
         guard !messages.isEmpty else { return previousSummary ?? "" }
 
@@ -246,7 +249,8 @@ actor CompactionService {
                 batch: batch,
                 provider: provider,
                 model: model,
-                previousSummary: context.isEmpty ? nil : context
+                previousSummary: context.isEmpty ? nil : context,
+                usage: usage
             )
             delta = Self.merge(previous: delta, delta: fragment)
         }
@@ -260,24 +264,33 @@ actor CompactionService {
     static let summaryLimit = 24_000
 
     static func merge(previous: String, delta: String, limit: Int = summaryLimit) -> String {
-        // The old text is kept exactly as it was: trimming it would already be a
-        // rewrite, and the test for "the first summary survives" compares bytes.
-        let old = previous
-        let oldBody = old.trimmingCharacters(in: .whitespacesAndNewlines)
+        // R64: the new state is never silently dropped. Old text may be shortened, but
+        // the delta that justifies advancing the coverage boundary must be present.
+        let old = previous.trimmingCharacters(in: .whitespacesAndNewlines)
         let new = delta.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !oldBody.isEmpty else {
-            guard new.count > limit else { return new }
-            return String(new.prefix(limit)) + "\n…[саммари сокращено: было \(new.count) символов]"
-        }
-        guard !new.isEmpty else { return old }
-
+        guard !new.isEmpty else { return previous }
         let separator = "\n\n---\n\n"
-        let room = max(limit - old.count - separator.count, 0)
-        guard room > 0 else { return old }
-        let appended = new.count <= room
-            ? new
-            : String(new.prefix(room)) + "\n…[дописано частично: было \(new.count) символов]"
-        return old + separator + appended
+        guard !old.isEmpty else {
+            guard new.count > limit else { return new }
+            return String(new.suffix(limit)) + "\n…[старое начало сокращено: было \(new.count) символов]"
+        }
+        let roomForNew = max(1, limit - separator.count)
+        if new.count >= roomForNew {
+            return String(new.suffix(roomForNew))
+                + "\n…[прежнее саммари сокращено: было \(old.count), новое состояние сохранено]"
+        }
+        let roomForOld = max(0, limit - separator.count - new.count)
+        if old.count <= roomForOld {
+            return old + separator + new
+        }
+        // Keep the beginning (goal/requirements) and the end (latest state); the middle
+        // of an old summary is the safest part to drop.
+        let headCount = max(0, roomForOld / 4)
+        let tailCount = max(0, roomForOld - headCount)
+        let kept = String(old.prefix(headCount))
+            + "\n…[середина старого саммари сокращена]…\n"
+            + String(old.suffix(tailCount))
+        return String(kept.prefix(roomForOld)) + separator + new
     }
 
     /// Template the checkpoint must follow. Structure beats prose here: the next agent
@@ -377,10 +390,16 @@ actor CompactionService {
         batch: [ContextMessage],
         provider: ProviderModel,
         model: String,
-        previousSummary: String?
+        previousSummary: String?,
+        usage: UsageService? = nil
     ) async throws -> String {
         let transcript = batch.map { message in
-            "[\(message.role)] \(Self.clip(message.text))"
+            let prose = "[\(message.role)] \(Self.clip(message.text))"
+            guard !message.extra.isEmpty else { return prose }
+            return prose + "\n"
+                + UntrustedContent.wrap(
+                    Self.clip(message.extra, limit: 1_200), source: "tool trace"
+                )
         }.joined(separator: "\n\n")
 
         let prompt = Self.summaryPrompt(transcript: transcript, previous: previousSummary)
@@ -395,8 +414,29 @@ actor CompactionService {
             ]
         )
 
+        var promptTokens = 0
+        var completionTokens = 0
         for try await event in stream {
-            if case .delta(let chunk) = event { summary += chunk }
+            switch event {
+            case .delta(let chunk): summary += chunk
+            case .usage(let prompt, let completion, _, _):
+                promptTokens = prompt
+                completionTokens = completion
+            default: break
+            }
+        }
+        if let usage, promptTokens + completionTokens > 0 {
+            await usage.add(
+                promptTokens: promptTokens, completionTokens: completionTokens,
+                cachedTokens: 0,
+                cost: UsageService.cost(
+                    promptTokens: promptTokens, completionTokens: completionTokens,
+                    inputPrice: provider.inputPrice, outputPrice: provider.outputPrice
+                ),
+                basis: UsageService.basis(
+                    inputPrice: provider.inputPrice, outputPrice: provider.outputPrice
+                )
+            )
         }
 
         let trimmed = summary.trimmingCharacters(in: .whitespacesAndNewlines)

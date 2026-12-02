@@ -418,6 +418,7 @@ struct ProviderEditorView: View {
     @Environment(AppSettings.self) private var settings
 
     @State private var provider: ProviderModel
+    @State private var probeResult: String?
     @State private var testing = false
     @State private var saving = false
     @State private var message: String?
@@ -453,6 +454,30 @@ struct ProviderEditorView: View {
                             Text(message)
                                 .font(.caption)
                                 .foregroundStyle(isError ? .red : .green)
+                        }
+                    }
+                }
+
+                Section("Возможности модели") {
+                    let capModel = provider.defaultModel ?? provider.models.first ?? ""
+                    if capModel.isEmpty {
+                        Text("Сначала укажи модель.").font(.caption).foregroundStyle(.secondary)
+                    } else {
+                        Toggle("Tools", isOn: capabilityBinding(capModel, \.tools, default: true))
+                        Toggle("Vision", isOn: capabilityBinding(capModel, \.vision, default: true))
+                        let caps = provider.capability(for: capModel)
+                        Text(caps == nil
+                            ? "Не объявлено и не проверено: используется осторожный default."
+                            : "Источник: \(caps?.source.rawValue ?? "—")"
+                                + (caps?.probedAt.map { " · \($0.prefix(10))" } ?? ""))
+                            .font(.caption).foregroundStyle(.secondary)
+                        Button("Проверить пробным запросом") {
+                            Task { await probe(capModel) }
+                        }
+                        Text("Проба может стоить денег. Она не меняет ручное окно R45 и не пересылает личный контекст.")
+                            .font(.caption).foregroundStyle(.secondary)
+                        if let probeResult {
+                            Text(probeResult).font(.caption).foregroundStyle(.secondary)
                         }
                     }
                 }
@@ -628,6 +653,30 @@ struct ProviderEditorView: View {
             isError = true
             message = error.localizedDescription
         }
+    }
+
+    /// R79: manual override is explicitly marked manual; a probe can replace it.
+    private func capabilityBinding(
+        _ model: String, _ key: WritableKeyPath<ProviderCapabilities, Bool?>, default fallback: Bool
+    ) -> Binding<Bool> {
+        Binding(
+            get: { provider.capability(for: model)?[keyPath: key] ?? fallback },
+            set: { value in
+                var caps = provider.capability(for: model)
+                    ?? ProviderCapabilities(tools: nil, vision: nil, source: .manual)
+                caps[keyPath: key] = value
+                caps.source = .manual
+                provider.capabilities[model] = caps
+            }
+        )
+    }
+
+    private func probe(_ model: String) async {
+        probeResult = "Проверяю…"
+        let caps = await CapabilityProbe().probe(provider: provider, model: model)
+        provider.capabilities[model] = caps
+        probeResult = "tools=\(caps.tools.map(String.init) ?? "?") "
+            + "vision=\(caps.vision.map(String.init) ?? "?") usage=\(caps.usage ?? "?")"
     }
 
     private func save() async {

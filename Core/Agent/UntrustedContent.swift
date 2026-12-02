@@ -29,6 +29,15 @@ enum UntrustedContent {
                                   options: [.caseInsensitive])
     }
 
+    /// Everything between the envelope markers is data from somebody else. Used by the
+    /// extractor so a pasted document cannot become the user's permanent preference.
+    static func withoutUntrusted(_ text: String) -> String {
+        let pattern = "(?is)<untrusted_tool_result[^>]*>.*?</untrusted_tool_result>"
+        return text.replacingOccurrences(
+            of: pattern, with: " ", options: .regularExpression
+        )
+    }
+
     static func wrap(_ text: String, source: String) -> String {
         let name = neutralised(source)
         let body = text.replacingOccurrences(

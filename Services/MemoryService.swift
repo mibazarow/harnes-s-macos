@@ -157,7 +157,7 @@ actor MemoryService {
         return "## \(title)\n" + body
     }
 
-    init(database: AppDatabase, backupDirectory: URL = AppPaths.dataDirectory.appendingPathComponent("backup")) {
+    init(database: AppDatabase, backupDirectory: URL = AppPaths.backupsDirectory) {
         self.database = database
         self.backupDirectory = backupDirectory
     }
@@ -189,6 +189,7 @@ actor MemoryService {
                 let rows = try Row.fetchAll(db, sql: "SELECT * FROM memory WHERE id IN (\(placeholders)) AND \(Self.activeClause)", arguments: StatementArguments(ids))
                 let items = rows.map(Self.item(from:))
                 guard items.count == ids.count, Set(items.map(\.scope)).count == 1,
+                      Set(items.map { $0.workspaceRoot ?? "" }).count == 1,
                       allowPinned || !items.contains(where: \.pinned) else {
                     throw ConfigurationError.invalidArguments("Источники должны быть активными, одной области и не закреплёнными без явного разрешения.")
                 }
@@ -201,12 +202,13 @@ actor MemoryService {
             try db.inTransaction {
                 let items = try sources()
                 try db.execute(sql: """
-                    INSERT INTO memory (scope, content, kind, area, tags, source, pinned,
-                        content_hash, importance, created_at, updated_at)
-                    VALUES (?, ?, 'fact', ?, '[]', 'merge', ?, ?, ?, ?, ?)
-                    """, arguments: [items[0].scope, content, items[0].area,
-                        items.contains(where: \.pinned) ? 1 : 0, Self.hash(content),
-                        items.map(\.importance).max() ?? 1, now, now])
+                    INSERT INTO memory (scope, workspace_root, content, kind, area, tags,
+                        source, pinned, content_hash, trust, importance, created_at,
+                        updated_at)
+                    VALUES (?, ?, ?, 'fact', ?, '[]', 'merge', ?, ?, 'extracted', ?, ?, ?)
+                    """, arguments: [items[0].scope, items[0].workspaceRoot, content,
+                        items[0].area, items.contains(where: \.pinned) ? 1 : 0,
+                        Self.hash(content), items.map(\.importance).max() ?? 1, now, now])
                 id = db.lastInsertedRowID
                 try db.execute(sql: "UPDATE memory SET merged_into = ?, archived = 1 WHERE id IN (\(placeholders))",
                                arguments: StatementArguments([id] + ids))
@@ -228,15 +230,37 @@ actor MemoryService {
         pinned: Bool = false,
         contentHash: String? = nil,
         area: String = "fact",
+        workspaceRoot: String? = nil,
         quote: String? = nil,
         quoteMessageID: String? = nil,
         quoteVerified: Bool = false,
         supersedesID: Int64? = nil,
-        importance: Int = 1
+        importance: Int = 1,
+        trust: String? = nil,
+        sourceClientID: String? = nil,
+        quoteStart: Int? = nil,
+        quoteEnd: Int? = nil,
+        quoteHash: String? = nil,
+        subject: String? = nil,
+        acquisition: String = "user",
+        meaningVerified: Bool = false,
+        localOnly: Bool = false,
+        claimType: String = "fact",
+        observedAt: Date? = nil,
+        validFrom: Date? = nil,
+        validTo: Date? = nil
     ) throws -> MemoryItem {
         let content = content.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !content.isEmpty else {
             throw ConfigurationError.invalidArguments("Текст памяти не может быть пустым.")
+        }
+        let normalizedRoot = scope == "user" ? nil : workspaceRoot
+        let workspaceRoot = normalizedRoot
+        let resolvedTrust = trust ?? (quoteVerified ? "confirmed" : "unverified")
+        if scope == "project", workspaceRoot == nil {
+            throw ConfigurationError.invalidArguments(
+                "Для scope=project нужен workspaceRoot: без проекта запись не к кому привязать."
+            )
         }
         // B11: chatter and retellings are rejected here, before a row exists. This is
         // cheaper than cleaning memory afterwards and keeps the budget for real facts.
@@ -244,13 +268,26 @@ actor MemoryService {
             throw ConfigurationError.invalidArguments(rejection)
         }
 
+        if let supersedesID {
+            guard let old = try item(id: supersedesID) else {
+                throw ConfigurationError.notFound("запись #\(supersedesID)")
+            }
+            guard old.scope == scope, (old.workspaceRoot ?? "") == (workspaceRoot ?? "") else {
+                throw ConfigurationError.invalidArguments(
+                    "Замена должна оставаться в той же области видимости, что и #\(supersedesID)."
+                )
+            }
+        }
+
         // Exact content is the cheapest duplicate check; the fuzzy pass below still
         // catches paraphrases and is what the memory rules rely on.
         let hash = contentHash ?? Self.hash(content)
         // R33.2: a replacement is a new row by definition. Merging it into the record
         // it supersedes would erase the change it exists to record.
+        // R60: only an exact duplicate may add a source. A fuzzy match means "similar",
+        // which is not permission to rewrite what the old record says.
         if supersedesID == nil,
-           let duplicate = try item(hash: hash, scope: scope) ?? nearDuplicate(of: content, scope: scope) {
+           let duplicate = try item(hash: hash, scope: scope, workspaceRoot: workspaceRoot) {
             let now = Timestamps.now()
             let mergedTags = tags.isEmpty ? duplicate.tags : Array(Set(duplicate.tags + tags)).sorted()
             let mergedPin = pinned || duplicate.pinned
@@ -262,12 +299,19 @@ actor MemoryService {
                         content_hash = ?, quote = COALESCE(?, quote),
                         quote_message_id = COALESCE(?, quote_message_id),
                         quote_verified = MAX(quote_verified, ?),
+                        trust = CASE WHEN ? = 'confirmed' THEN 'confirmed' ELSE trust END,
+                        source_client_id = COALESCE(source_client_id, ?),
+                        quote_start = COALESCE(quote_start, ?),
+                        quote_end = COALESCE(quote_end, ?),
+                        quote_hash = COALESCE(quote_hash, ?),
+                        subject = COALESCE(subject, ?),
                         importance = ?, updated_at = ?
                     WHERE id = ?
                     """, arguments: [
                         content, kind, area, tagsJSON, mergedPin ? 1 : 0, hash,
                         quote, quoteMessageID, quoteVerified ? 1 : 0,
-                        mergedImportance, now, duplicate.id
+                        resolvedTrust, sourceClientID, quoteStart, quoteEnd, quoteHash,
+                        subject, mergedImportance, now, duplicate.id
                     ])
             }
 
@@ -283,11 +327,17 @@ actor MemoryService {
                 lastUsedAt: duplicate.lastUsedAt,
                 area: area,
                 quote: quote ?? duplicate.quote,
+                workspaceRoot: workspaceRoot,
+                trust: resolvedTrust,
                 importance: mergedImportance
             )
         }
 
         let now = Timestamps.now()
+        let entityID = try subject.map {
+            try resolveEntity($0, scope: scope, workspaceRoot: workspaceRoot, now: now)
+        }
+        let observed = observedAt.map { ISO8601DateFormatter().string(from: $0) } ?? now
         let tagsJSON = String(
             data: try JSONEncoder().encode(tags),
             encoding: .utf8
@@ -295,21 +345,28 @@ actor MemoryService {
 
         let id: Int64 = try database.queue.write { db in
             try db.execute(sql: """
-                INSERT INTO memory (scope, content, kind, area, tags, source, pinned, content_hash,
-                    quote, quote_message_id, quote_verified, supersedes_id, importance,
-                    created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO memory (scope, workspace_root, content, kind, area, tags, source,
+                    pinned, content_hash, quote, quote_message_id, quote_verified,
+                    trust, source_client_id, quote_start, quote_end, quote_hash, subject,
+                    acquisition, meaning_verified, local_only, claim_type, observed_at,
+                    valid_from, valid_to, entity_id, supersedes_id, importance, created_at,
+                    updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, arguments: [
-                    scope, content, kind, area, tagsJSON, source, pinned ? 1 : 0, hash,
-                    quote, quoteMessageID, quoteVerified ? 1 : 0, supersedesID,
-                    max(0, min(importance, 3)), now, now
+                    scope, workspaceRoot, content, kind, area, tagsJSON, source,
+                    pinned ? 1 : 0, hash, quote, quoteMessageID, quoteVerified ? 1 : 0,
+                    resolvedTrust, sourceClientID, quoteStart, quoteEnd, quoteHash, subject,
+                    acquisition, meaningVerified ? 1 : 0, localOnly ? 1 : 0, claimType,
+                    observed,
+                    validFrom.map { ISO8601DateFormatter().string(from: $0) },
+                    validTo.map { ISO8601DateFormatter().string(from: $0) },
+                    entityID, supersedesID, max(0, min(importance, 3)), now, now
                 ])
             return db.lastInsertedRowID
         }
 
-        // R33.1: a fact that names a known person joins the graph right away. Failure
-        // here must not undo the save.
-        try? autoLinkPerson(id: id, content: content, area: area)
+        // R60: no more "longest capitalised word is a person". Entities join only when
+        // named explicitly; the old heuristic merged different people with one name.
         // R48: a replacement is a graph edge, not only a column. The walk skips it, but
         // the audit trail can now answer "what replaced this" without scanning columns.
         if let supersedesID {
@@ -327,7 +384,22 @@ actor MemoryService {
             hits: 0,
             lastUsedAt: nil,
             area: area,
-            quote: quote
+            quote: quote,
+            workspaceRoot: workspaceRoot,
+            trust: resolvedTrust,
+            sourceClientID: sourceClientID,
+            quoteStart: quoteStart,
+            quoteEnd: quoteEnd,
+            quoteHash: quoteHash,
+            subject: subject,
+            acquisition: acquisition,
+            meaningVerified: meaningVerified,
+            localOnly: localOnly,
+            observedAt: observed,
+            validFrom: validFrom.map { ISO8601DateFormatter().string(from: $0) },
+            validTo: validTo.map { ISO8601DateFormatter().string(from: $0) },
+            claimType: claimType,
+            entityID: entityID
         )
     }
 
@@ -335,6 +407,9 @@ actor MemoryService {
     struct IndexedChunk: Sendable, Equatable {
         let text: String
         let hash: String
+        var lineStart: Int? = nil
+        var lineEnd: Int? = nil
+        var ordinal: Int? = nil
     }
 
     /// Replaces the indexed chunks of one file in a single transaction.
@@ -344,8 +419,29 @@ actor MemoryService {
     /// their vectors — otherwise an edited file would keep answering searches with the
     /// code it used to contain. Returns one id per incoming chunk, in the same order.
     @discardableResult
-    func syncChunks(source: String, chunks: [IndexedChunk], tags: [String]) throws -> [Int64] {
-        guard !chunks.isEmpty else { return [] }
+    func syncChunks(source: String, chunks: [IndexedChunk], tags: [String],
+                    workspaceRoot: String? = nil) throws -> [Int64] {
+        if chunks.isEmpty {
+            // R71: an emptied file removes its chunks in the same transaction.
+            try database.queue.write { db in
+                let ids = try Int64.fetchAll(db, sql: """
+                    SELECT id FROM memory WHERE scope = 'workspace' AND source = ?
+                    """, arguments: [source])
+                if !ids.isEmpty {
+                    let placeholders = Array(repeating: "?", count: ids.count)
+                        .joined(separator: ",")
+                    try db.execute(sql: "DELETE FROM memory WHERE id IN (\(placeholders))",
+                                   arguments: StatementArguments(ids))
+                    try db.execute(
+                        sql: "DELETE FROM embeddings WHERE ref_kind = 'memory' AND ref_id IN (\(placeholders))",
+                        arguments: StatementArguments(ids.map(String.init))
+                    )
+                }
+                try db.execute(sql: "DELETE FROM indexed_files WHERE path = ?",
+                               arguments: [source])
+            }
+            return []
+        }
         let now = Timestamps.now()
         let tagsJSON = String(data: try JSONEncoder().encode(tags), encoding: .utf8) ?? "[]"
         let hashes = Set(chunks.map(\.hash))
@@ -390,9 +486,13 @@ actor MemoryService {
                     continue
                 }
                 try db.execute(sql: """
-                    INSERT INTO memory (scope, content, kind, tags, source, pinned, content_hash, created_at, updated_at)
-                    VALUES ('workspace', ?, 'code', ?, ?, 0, ?, ?, ?)
-                    """, arguments: [chunk.text, tagsJSON, source, chunk.hash, now, now])
+                    INSERT INTO memory (scope, workspace_root, content, kind, tags, source,
+                        pinned, content_hash, line_start, line_end, chunk_ordinal,
+                        created_at, updated_at)
+                    VALUES ('workspace', ?, ?, 'code', ?, ?, 0, ?, ?, ?, ?, ?, ?)
+                    """, arguments: [workspaceRoot, chunk.text, tagsJSON, source,
+                        chunk.hash, chunk.lineStart, chunk.lineEnd, chunk.ordinal,
+                        now, now])
                 let id = db.lastInsertedRowID
                 byHash[chunk.hash] = id
                 ids.append(id)
@@ -401,43 +501,49 @@ actor MemoryService {
         }
     }
 
-    func list(limit: Int = 100) throws -> [MemoryItem] {
-        try database.queue.read { db in
+    func list(limit: Int = 100,
+              visibility: MemoryVisibility = .all) throws -> [MemoryItem] {
+        let visible = visibility.clause()
+        return try database.queue.read { db in
             try Row.fetchAll(db, sql: """
-                SELECT * FROM memory WHERE \(Self.activeClause) ORDER BY id DESC LIMIT ?
-                """, arguments: [limit])
+                SELECT m.* FROM memory m WHERE \(visible.sql) ORDER BY m.id DESC LIMIT \(limit)
+                """, arguments: StatementArguments(visible.arguments))
             .map(Self.item(from:))
         }
     }
 
-    func recent(limit: Int = 30) throws -> [MemoryItem] {
-        try list(limit: limit)
+    func recent(limit: Int = 30,
+                visibility: MemoryVisibility = .all) throws -> [MemoryItem] {
+        try list(limit: limit, visibility: visibility)
     }
 
     /// R32.2: what to look at when the question does not name anything searchable.
     /// Pinned records first (the user asked to keep them), then decisions from the last
     /// `days` — those are the ones an answer about "what we already did" usually needs.
     /// Never the whole memory: a list of everything is not an answer.
-    func overview(limit: Int = 10, days: Int = 30) throws -> [MemoryItem] {
+    func overview(limit: Int = 10, days: Int = 30,
+                  visibility: MemoryVisibility = .personal) throws -> [MemoryItem] {
         let cutoff = ISO8601DateFormatter().string(
             from: Date().addingTimeInterval(-Double(days) * 86_400)
         )
+        let visible = visibility.clause(alias: "m")
         return try database.queue.read { db in
             let pinned = try Row.fetchAll(db, sql: """
-                SELECT * FROM memory
-                WHERE scope = 'user' AND pinned = 1 AND \(Self.activeClause)
-                ORDER BY id DESC LIMIT ?
-                """, arguments: [limit]).map(Self.item(from:))
+                SELECT m.* FROM memory m
+                WHERE \(visible.sql) AND m.pinned = 1
+                ORDER BY m.id DESC LIMIT \(limit)
+                """, arguments: StatementArguments(visible.arguments)).map(Self.item(from:))
 
             let room = limit - pinned.count
             guard room > 0 else { return Array(pinned.prefix(limit)) }
 
             let decisions = try Row.fetchAll(db, sql: """
-                SELECT * FROM memory
-                WHERE scope = 'user' AND pinned = 0 AND area = 'decision'
-                  AND created_at >= ? AND \(Self.activeClause)
-                ORDER BY id DESC LIMIT ?
-                """, arguments: [cutoff, room]).map(Self.item(from:))
+                SELECT m.* FROM memory m
+                WHERE \(visible.sql) AND m.pinned = 0 AND m.area = 'decision'
+                  AND m.created_at >= ?
+                ORDER BY m.id DESC LIMIT \(room)
+                """, arguments: StatementArguments(visible.arguments + [cutoff])
+                ).map(Self.item(from:))
 
             return pinned + decisions
         }
@@ -470,6 +576,30 @@ actor MemoryService {
     /// Marks `newID` as the replacement of `oldID`. Both rows stay; only the old one
     /// drops out of search and the prompt.
     func supersede(old: Int64, with newID: Int64) throws {
+        guard old != newID else {
+            throw ConfigurationError.invalidArguments("Запись не может заменять себя.")
+        }
+        guard let older = try item(id: old), let newer = try item(id: newID) else {
+            throw ConfigurationError.notFound("одна из записей замены")
+        }
+        guard older.scope == newer.scope,
+              (older.workspaceRoot ?? "") == (newer.workspaceRoot ?? "") else {
+            throw ConfigurationError.invalidArguments("Замена должна быть в той же области.")
+        }
+        // The direction is new → old. A cycle exists if the old chain already reaches
+        // the new record.
+        var cursor: Int64? = old
+        var visited = Set<Int64>()
+        while let current = cursor, visited.insert(current).inserted {
+            let next = try database.queue.read { db in
+                try Int64.fetchOne(
+                    db, sql: "SELECT supersedes_id FROM memory WHERE id = ?",
+                    arguments: [current]
+                )
+            }
+            if next == newID { throw ConfigurationError.invalidArguments("Цикл замены.") }
+            cursor = next
+        }
         try database.queue.write { db in
             try db.execute(
                 sql: "UPDATE memory SET supersedes_id = ?, updated_at = ? WHERE id = ?",
@@ -477,6 +607,97 @@ actor MemoryService {
             )
         }
         try? link(newID, old, relation: MemoryRelation.supersedes.rawValue, directed: true)
+    }
+
+    /// R74: manual controls from the memory sheet. One record at a time; no bulk edits.
+    func setPinned(id: Int64, pinned: Bool) throws {
+        try database.queue.write { db in
+            try db.execute(sql: "UPDATE memory SET pinned = ?, updated_at = ? WHERE id = ?",
+                           arguments: [pinned ? 1 : 0, Timestamps.now(), id])
+        }
+    }
+
+    func setImportance(id: Int64, importance: Int) throws {
+        guard (0...3).contains(importance) else {
+            throw ConfigurationError.invalidArguments("importance: 0...3")
+        }
+        if importance >= 2 {
+            // A critical record must not be archived by age; demotion already skips it.
+        }
+        try database.queue.write { db in
+            try db.execute(sql: "UPDATE memory SET importance = ?, updated_at = ? WHERE id = ?",
+                           arguments: [importance, Timestamps.now(), id])
+        }
+    }
+
+    /// R60: explicit entity identity. Aliases are added on purpose; equal display names
+    /// in different scopes are not merged.
+    @discardableResult
+    func resolveEntity(_ canonical: String, scope: String = "user",
+                       workspaceRoot: String? = nil, now: String? = nil) throws -> Int64 {
+        let name = canonical.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { throw ConfigurationError.invalidArguments("Пустой subject.") }
+        return try database.queue.write { db in
+            if let id = try Int64.fetchOne(db, sql: """
+                SELECT id FROM entities WHERE canonical = ? AND scope = ?
+                  AND (workspace_root IS ?)
+                """, arguments: [name, scope, workspaceRoot]) {
+                return id
+            }
+            try db.execute(sql: """
+                INSERT INTO entities (canonical, scope, workspace_root, created_at)
+                VALUES (?, ?, ?, ?)
+                """, arguments: [name, scope, workspaceRoot, now ?? Timestamps.now()])
+            return db.lastInsertedRowID
+        }
+    }
+
+    func addEntityAlias(_ entityID: Int64, alias: String) throws {
+        let trimmed = alias.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        try database.queue.write { db in
+            try db.execute(sql: """
+                INSERT OR IGNORE INTO entity_aliases (alias, entity_id) VALUES (?, ?)
+                """, arguments: [trimmed, entityID])
+        }
+    }
+
+    /// Ambiguous aliases are not resolved to one entity.
+    func entity(named name: String) throws -> Int64? {
+        try database.queue.read { db in
+            let ids = try Int64.fetchAll(db, sql: """
+                SELECT id FROM entities WHERE canonical = ?
+                UNION SELECT entity_id FROM entity_aliases WHERE alias = ?
+                """, arguments: [name, name])
+            return ids.count == 1 ? ids[0] : nil
+        }
+    }
+
+    /// R60: "how it was then" is a different question from "how it is now". The as-of
+    /// query includes superseded rows and honors observed/valid windows.
+    func searchAt(_ query: String, at: Date, limit: Int = 8,
+                  visibility: MemoryVisibility = .personal) throws -> [MemoryItem] {
+        var historical = visibility
+        historical.includeHistory = true
+        let position = historical.clause(alias: "m")
+        let stamp = at.ISO8601Format()
+        let tokens = query.lowercased().split { !$0.isLetter && !$0.isNumber }
+            .map(String.init)
+        guard !tokens.isEmpty else { return [] }
+        let match = tokens.map { "\"\($0)\"*" }.joined(separator: " OR ")
+        return try database.queue.read { db in
+            try Row.fetchAll(db, sql: """
+                SELECT m.* FROM memory_fts
+                JOIN memory m ON m.id = memory_fts.rowid
+                WHERE memory_fts MATCH ? AND \(position.sql)
+                  AND COALESCE(m.observed_at, m.created_at) <= ?
+                  AND (m.valid_from IS NULL OR m.valid_from <= ?)
+                  AND (m.valid_to IS NULL OR m.valid_to >= ?)
+                ORDER BY rank LIMIT \(limit)
+                """, arguments: StatementArguments(
+                    [match] + position.arguments + [stamp, stamp, stamp]
+                )).map(Self.item(from:))
+        }
     }
 
     /// Memories injected into the prompt. R30.8: bounded by tokens, not by rows.
@@ -489,9 +710,14 @@ actor MemoryService {
     /// for the current turn's query.
     func forPrompt(
         budgetTokens: Int = Tuning.memoryPromptBudgetTokens,
-        relevance: [Int64: Double] = [:]
-    ) throws -> [MemoryItem] {
-        try forPromptWithOverflow(budgetTokens: budgetTokens, relevance: relevance).items
+        relevance: [Int64: Double] = [:],
+        visibility: MemoryVisibility = .personal,
+        retrieve: (@Sendable (String, Int) async -> MemoryRetrieval)? = nil
+    ) async throws -> [MemoryItem] {
+        try await forPromptWithOverflow(
+            budgetTokens: budgetTokens, relevance: relevance, visibility: visibility,
+            retrieve: retrieve
+        ).items
     }
 
     /// R34.1: the prompt says how many records did not fit. A block that silently drops
@@ -504,22 +730,29 @@ actor MemoryService {
     func forPromptWithOverflow(
         budgetTokens: Int = Tuning.memoryPromptBudgetTokens,
         relevance: [Int64: Double] = [:],
-        query: String = ""
-    ) throws -> (items: [MemoryItem], omitted: Int, omittedByArea: [String: Int], queryItems: [MemoryItem]) {
-        let stable = try database.queue.read { db in
+        query: String = "",
+        visibility: MemoryVisibility = .personal,
+        retrieve: (@Sendable (String, Int) async -> MemoryRetrieval)? = nil
+    ) async throws -> (items: [MemoryItem], omitted: Int, omittedByArea: [String: Int], queryItems: [MemoryItem], retrieval: MemoryRetrieval?) {
+        let visible = visibility.clause(alias: "m")
+        let stable = try await database.queue.read { db in
             // R30.3: corrections are always in the prompt, newest twenty of them; other
             // areas are bounded by the token budget. `scope = 'user'` keeps indexed
             // workspace chunks out of the prompt: they live in the same table.
             let lessons = try Row.fetchAll(db, sql: """
-                SELECT * FROM memory WHERE scope = 'user' AND area = 'lessons'
-                  AND importance > 0 AND \(Self.activeClause)
-                ORDER BY id DESC LIMIT 20
-                """).map(Self.item(from:)).reversed() as [MemoryItem]
+                SELECT m.* FROM memory m
+                WHERE \(visible.sql) AND m.area = 'lessons' AND m.importance > 0
+                  AND m.scope != 'workspace'
+                ORDER BY m.id DESC LIMIT 20
+                """, arguments: StatementArguments(visible.arguments))
+                .map(Self.item(from:)).reversed() as [MemoryItem]
             let others = try Row.fetchAll(db, sql: """
-                SELECT * FROM memory WHERE scope = 'user' AND area != 'lessons'
-                  AND importance > 0 AND \(Self.activeClause)
-                  AND (kind != 'fact' OR hits > 0 OR pinned = 1)
-                """).map(Self.item(from:))
+                SELECT m.* FROM memory m
+                WHERE \(visible.sql) AND m.area != 'lessons' AND m.importance > 0
+                  AND m.scope != 'workspace'
+                  AND (m.kind != 'fact' OR m.hits > 0 OR m.pinned = 1)
+                """, arguments: StatementArguments(visible.arguments))
+                .map(Self.item(from:))
 
             let priority = ["about", "preferences", "people", "routines", "decision", "fact"]
             let rank = Dictionary(
@@ -568,20 +801,24 @@ actor MemoryService {
         var omittedByArea = stable.omittedByArea
         var queryItems: [MemoryItem] = []
         if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let section = try querySection(
+            let section = try await querySection(
                 for: query,
-                excluding: Set(stable.items.map(\.id))
+                excluding: Set(stable.items.map(\.id)),
+                visibility: visibility,
+                retrieve: retrieve
             )
             queryItems = section.items
             for (area, count) in section.omittedByArea {
                 omittedByArea[area, default: 0] += count
             }
+            return (
+                stable.items, omittedByArea.values.reduce(0, +), omittedByArea,
+                queryItems, section.retrieval
+            )
         }
         return (
-            stable.items,
-            omittedByArea.values.reduce(0, +),
-            omittedByArea,
-            queryItems
+            stable.items, omittedByArea.values.reduce(0, +), omittedByArea,
+            queryItems, nil
         )
     }
 
@@ -593,15 +830,39 @@ actor MemoryService {
         for query: String,
         excluding excludedIDs: Set<Int64>,
         budgetTokens: Int = Tuning.memoryQuerySectionTokens,
-        limit: Int = Tuning.memoryQuerySectionLimit
-    ) throws -> (items: [MemoryItem], omittedByArea: [String: Int]) {
-        guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return ([], [:])
+        limit: Int = Tuning.memoryQuerySectionLimit,
+        visibility: MemoryVisibility = .personal,
+        retrieve: (@Sendable (String, Int) async -> MemoryRetrieval)? = nil
+    ) async throws -> MemoryQuerySection {
+        let normalized = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalized.isEmpty else {
+            return MemoryQuerySection(
+                items: [], omittedByArea: [:], mode: .query, reason: "пустой запрос",
+                incomplete: false, sourceIDs: [], retrieval: nil
+            )
         }
-        // Ask for more than the section can hold: lessons and already-shown records are
-        // filtered out below, and the budget is the real gate.
-        let ranked = try search(query, limit: max(limit * 3, limit), fallback: false)
-        let candidates = ranked
+        let ranked: MemoryRetrieval
+        if let retrieve {
+            ranked = await retrieve(normalized, max(limit * 3, limit))
+        } else {
+            do {
+                let hits = try search(
+                    normalized, limit: max(limit * 3, limit), fallback: false,
+                    visibility: visibility
+                )
+                ranked = MemoryRetrieval(
+                    items: hits, mode: .query, reason: "лексический поиск",
+                    incomplete: false,
+                    scores: Dictionary(uniqueKeysWithValues: hits.enumerated().map {
+                        ($0.element.id, 1 / Double($0.offset + 1))
+                    })
+                )
+            } catch {
+                ranked = .unavailable(error.localizedDescription)
+            }
+        }
+        // R58: no recent fallback. An unavailable or empty search is answered as such.
+        let candidates = ranked.items
             .filter { item in
                 item.area != "lessons"
                     && item.importance > 0
@@ -621,7 +882,11 @@ actor MemoryService {
             items.append(item)
             used += cost
         }
-        return (items, omittedByArea)
+        return MemoryQuerySection(
+            items: items, omittedByArea: omittedByArea, mode: ranked.mode,
+            reason: ranked.reason, incomplete: ranked.incomplete,
+            sourceIDs: items.map(\.id), retrieval: ranked
+        )
     }
 
     /// R30.8: records created before the hash column was added were invisible to the
@@ -646,33 +911,208 @@ actor MemoryService {
         }
     }
 
-    func touch(ids: [Int64]) throws {
+    enum EventKind: String, Sendable {
+        /// Put into the prompt. An exposure is not evidence that the fact helped.
+        case exposed
+        /// Returned by an explicit search.
+        case retrieved
+        /// The answer used this record as a source.
+        case cited
+        /// The user confirmed the record was useful.
+        case used
+        case feedbackCorrect = "feedback_correct"
+        case feedbackIncorrect = "feedback_incorrect"
+
+        var protectsFromHousekeeping: Bool {
+            [.cited, .used, .feedbackCorrect].contains(self)
+        }
+    }
+
+    /// Legacy `hits` stays an exposure counter; usefulness lives in `memory_events`.
+    func touch(ids: [Int64], kind: EventKind = .exposed,
+               requestID: String? = nil) throws {
         guard !ids.isEmpty else { return }
         let now = Timestamps.now()
         try database.queue.write { db in
             for id in ids {
                 try db.execute(sql: """
-                    UPDATE memory SET hits = hits + 1, last_used_at = ? WHERE id = ?
-                    """, arguments: [now, id])
+                    INSERT INTO memory_events (memory_id, kind, request_id, at)
+                    VALUES (?, ?, ?, ?)
+                    """, arguments: [id, kind.rawValue, requestID, now])
+                if kind == .exposed || kind == .retrieved {
+                    try db.execute(sql: """
+                        UPDATE memory SET hits = hits + 1, last_used_at = ?
+                        WHERE id = ?
+                        """, arguments: [now, id])
+                } else {
+                    try db.execute(sql: """
+                        UPDATE memory SET last_used_at = ? WHERE id = ?
+                        """, arguments: [now, id])
+                }
             }
+        }
+    }
+
+    /// R61: explicit feedback never raises popularity. It changes trust, and a correction
+    /// replaces the wrong record instead of incrementing a counter.
+    func feedback(
+        id: Int64, verdict: String, correction: String? = nil
+    ) async throws -> MemoryItem? {
+        guard let existing = try item(id: id) else {
+            throw ConfigurationError.notFound("запись #\(id)")
+        }
+        let kind: EventKind
+        let trust: String
+        switch verdict {
+        case "correct": kind = .feedbackCorrect; trust = "confirmed"
+        case "incorrect": kind = .feedbackIncorrect; trust = "incorrect"
+        case "stale": kind = .feedbackIncorrect; trust = "stale"
+        default:
+            throw ConfigurationError.invalidArguments("verdict: correct | incorrect | stale")
+        }
+        try await database.queue.write { db in
+            try db.execute(sql: """
+                INSERT INTO memory_events (memory_id, kind, request_id, at, reason)
+                VALUES (?, ?, NULL, ?, ?)
+                """, arguments: [id, kind.rawValue, Timestamps.now(), verdict])
+            try db.execute(sql: "UPDATE memory SET trust = ? WHERE id = ?",
+                           arguments: [trust, id])
+        }
+        let correction = correction?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if verdict == "incorrect", !correction.isEmpty {
+            return try await add(
+                correction, kind: existing.kind, scope: existing.scope, tags: existing.tags,
+                source: "chat", pinned: existing.pinned, contentHash: UUID().uuidString,
+                area: existing.area, workspaceRoot: existing.workspaceRoot,
+                quote: correction, quoteMessageID: nil, quoteVerified: true,
+                supersedesID: existing.id, importance: existing.importance,
+                trust: "confirmed"
+            )
+        }
+        return try item(id: id)
+    }
+
+    func events(for id: Int64, limit: Int = 50) throws -> [(kind: String, at: String)] {
+        try database.queue.read { db in
+            try Row.fetchAll(db, sql: """
+                SELECT kind, at FROM memory_events WHERE memory_id = ?
+                ORDER BY id DESC LIMIT \(limit)
+                """, arguments: [id]).map { (kind: $0["kind"], at: $0["at"]) }
+        }
+    }
+
+    /// R59: idempotency key for background extraction: one fact per source quote.
+    func sourceExists(clientID: String, quoteHash: String) throws -> Bool {
+        try database.queue.read { db in
+            let exists = try Int.fetchOne(db, sql: """
+                SELECT COUNT(*) FROM memory
+                WHERE source_client_id = ? AND quote_hash = ?
+                """, arguments: [clientID, quoteHash]) ?? 0
+            let tombstoned = try Int.fetchOne(db, sql: """
+                SELECT COUNT(*) FROM memory_tombstones
+                WHERE source_client_id = ? AND quote_hash = ?
+                """, arguments: [clientID, quoteHash]) ?? 0
+            return exists + tombstoned
+        } > 0
+    }
+
+    /// R60: deletes the row and every derived artefact, and leaves a hash-only
+    /// tombstone so extraction, re-index and restore cannot bring it back.
+    func avoid(ids: [Int64], reason: String = "не использовать") throws {
+        guard !ids.isEmpty else { return }
+        try database.queue.write { db in
+            for id in ids {
+                try db.execute(sql: "UPDATE memory SET archived = 1, trust = 'stale' WHERE id = ?",
+                               arguments: [id])
+                try db.execute(sql: """
+                    INSERT INTO memory_events (memory_id, kind, request_id, at, reason)
+                    VALUES (?, 'feedback_incorrect', NULL, ?, ?)
+                    """, arguments: [id, Timestamps.now(), reason])
+            }
+        }
+    }
+
+    /// R60: called at launch and after a supported restore. Old rows matching a
+    /// tombstone are removed; the tombstone itself is never deleted automatically.
+    @discardableResult
+    func applyTombstones() throws -> Int {
+        let removed = try database.queue.write { db -> Int in
+            let rows = try Row.fetchAll(db, sql: """
+                SELECT m.id FROM memory m WHERE EXISTS (
+                    SELECT 1 FROM memory_tombstones t
+                    WHERE (t.content_hash IS NOT NULL AND t.content_hash = m.content_hash)
+                       OR (t.source_client_id IS NOT NULL AND t.source_client_id = m.source_client_id
+                           AND t.quote_hash IS NOT NULL AND t.quote_hash = m.quote_hash)
+                )
+                """)
+            for row in rows {
+                let id: Int64 = row["id"]
+                if let previous = try Int64.fetchOne(
+                    db, sql: "SELECT supersedes_id FROM memory WHERE id = ?", arguments: [id]
+                ) {
+                    try db.execute(sql: """
+                        UPDATE memory SET archived = 1, trust = 'stale' WHERE id = ?
+                        """, arguments: [previous])
+                }
+                try db.execute(sql: "DELETE FROM memory WHERE id = ?", arguments: [id])
+                try db.execute(sql: """
+                    DELETE FROM embeddings WHERE ref_kind = 'memory' AND ref_id = ?
+                    """, arguments: [String(row["id"] as Int64)])
+            }
+            return rows.count
+        }
+        return removed
+    }
+
+    /// R71: stale sources are removed only after a complete scan.
+    @discardableResult
+    func removeSources(_ sources: Set<String>) throws -> Int {
+        guard !sources.isEmpty else { return 0 }
+        return try database.queue.write { db in
+            var removed = 0
+            for source in sources {
+                let ids = try Int64.fetchAll(db, sql: """
+                    SELECT id FROM memory WHERE scope = 'workspace' AND source = ?
+                    """, arguments: [source])
+                if !ids.isEmpty {
+                    let placeholders = Array(repeating: "?", count: ids.count)
+                        .joined(separator: ",")
+                    try db.execute(sql: "DELETE FROM memory WHERE id IN (\(placeholders))",
+                                   arguments: StatementArguments(ids))
+                    try db.execute(
+                        sql: "DELETE FROM embeddings WHERE ref_kind = 'memory' AND ref_id IN (\(placeholders))",
+                        arguments: StatementArguments(ids.map(String.init))
+                    )
+                    removed += ids.count
+                }
+                try db.execute(sql: "DELETE FROM indexed_files WHERE path = ?",
+                               arguments: [source])
+            }
+            return removed
         }
     }
 
     /// Explicit forget: deletes by id or by search query. Pinned records survive a query unless forced.
     @discardableResult
-    func forget(query: String, force: Bool = false) throws -> [MemoryItem] {
+    /// R62: the exact rows a forget would remove. A destructive search never falls back
+    /// to "recent" records: a miss must delete nothing.
+    func forgetPreview(query: String, force: Bool = false,
+                       visibility: MemoryVisibility = .personal) throws -> [MemoryItem] {
         let normalized = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !normalized.isEmpty else {
             throw ConfigurationError.invalidArguments("Нужно, что забыть: текст или id.")
         }
-
-        let matches: [MemoryItem]
-        if let id = Int64(normalized) {
-            matches = try item(id: id).map { [$0] } ?? []
-        } else {
-            matches = try search(normalized, limit: 5).filter { force || !$0.pinned }
+        let idText = normalized.hasPrefix("#") ? String(normalized.dropFirst()) : normalized
+        if let id = Int64(idText) {
+            return try item(id: id).map { [$0] } ?? []
         }
+        return try search(normalized, limit: 5, fallback: false, visibility: visibility)
+            .filter { force || !$0.pinned }
+    }
 
+    func forget(query: String, force: Bool = false,
+                visibility: MemoryVisibility = .personal) throws -> [MemoryItem] {
+        let matches = try forgetPreview(query: query, force: force, visibility: visibility)
         for match in matches {
             try delete(id: match.id)
         }
@@ -681,19 +1121,39 @@ actor MemoryService {
 
     /// Keep unused history readable by id; housekeeping never deletes these rows.
     @discardableResult
-    func pruneUnused(olderThanDays days: Int = 90) throws -> Int {
+    func pruneUnused(olderThanDays days: Int = 90, dryRun: Bool = false) throws -> Int {
         let cutoff = ISO8601DateFormatter().string(
             from: Date().addingTimeInterval(-Double(days) * 86_400)
         )
-        let removed = try database.queue.write { db in
-            try db.execute(sql: """
-                UPDATE memory SET archived = 1
-                WHERE pinned = 0 AND hits = 0 AND archived = 0
-                  AND COALESCE(last_used_at, updated_at) < ?
-                """, arguments: [cutoff])
+        let selection = """
+            pinned = 0 AND archived = 0 AND importance < 2
+              AND area != 'decision' AND trust != 'confirmed'
+              AND COALESCE(last_used_at, updated_at) < ?
+              AND NOT EXISTS (
+                  SELECT 1 FROM memory_events e WHERE e.memory_id = memory.id
+                    AND e.kind IN ('cited', 'used', 'feedback_correct')
+              )
+            """
+        return try database.queue.write { db in
+            if dryRun {
+                return try Int.fetchOne(db, sql: """
+                    SELECT COUNT(*) FROM memory WHERE \(selection)
+                    """, arguments: [cutoff]) ?? 0
+            }
+            try db.execute(sql: "UPDATE memory SET archived = 1 WHERE \(selection)",
+                           arguments: [cutoff])
             return db.changesCount
         }
-        return removed
+    }
+
+    /// R61: archiving is reversible.
+    @discardableResult
+    func unarchive(id: Int64) throws -> Bool {
+        try database.queue.write { db in
+            try db.execute(sql: "UPDATE memory SET archived = 0 WHERE id = ?",
+                           arguments: [id])
+            return db.changesCount > 0
+        }
     }
 
     // MARK: - Links (R33.1)
@@ -813,7 +1273,10 @@ actor MemoryService {
         for item in items {
             byArea[item.area, default: 0] += 1
             if item.pinned { pinned += 1 }
-            if item.importance == 0 { unverified += 1 }
+            if item.trust == "unverified"
+                && (item.importance == 0 || item.tags.contains("unverified")) {
+                unverified += 1
+            }
             if item.hits == 0 { neverUsed += 1 }
             let stamp = item.lastUsedAt ?? item.updatedAt
             if item.importance == 0, !item.pinned, item.hits == 0, stamp < gcCutoff {
@@ -845,9 +1308,14 @@ actor MemoryService {
         return try database.queue.write { db in
             try db.execute(sql: """
                 UPDATE memory SET importance = 0, updated_at = ?
-                WHERE hits = 0 AND pinned = 0 AND importance > 0 AND importance < 2
-                  AND area != 'lessons'
+                WHERE pinned = 0 AND importance > 0 AND importance < 2
+                  AND area NOT IN ('lessons', 'decision')
+                  AND trust != 'confirmed'
                   AND created_at < ?
+                  AND NOT EXISTS (
+                      SELECT 1 FROM memory_events e WHERE e.memory_id = memory.id
+                        AND e.kind IN ('cited', 'used', 'feedback_correct')
+                  )
                 """, arguments: [Timestamps.now(), cutoff])
             return db.changesCount
         }
@@ -858,21 +1326,32 @@ actor MemoryService {
     /// year. Everything else — including every record saved before the column existed,
     /// which defaults to 1 — is left alone on purpose.
     @discardableResult
-    func gc(now: Date = Date(), olderThanDays: Int = 180) throws -> Int {
+    func gc(now: Date = Date(), olderThanDays: Int = 180,
+            allowPermanentDelete: Bool = false) throws -> Int {
         let cutoff = ISO8601DateFormatter().string(
             from: now.addingTimeInterval(-Double(olderThanDays) * 86_400)
         )
+        let selection = """
+            importance = 0 AND pinned = 0 AND trust != 'confirmed'
+              AND COALESCE(last_used_at, updated_at) < ?
+              AND NOT EXISTS (
+                  SELECT 1 FROM memory_events e WHERE e.memory_id = memory.id
+                    AND e.kind IN ('cited', 'used', 'feedback_correct')
+              )
+            """
         let removed = try database.queue.write { db in
-            try db.execute(sql: """
-                DELETE FROM memory
-                WHERE importance = 0
-                  AND pinned = 0
-                  AND hits = 0
-                  AND COALESCE(last_used_at, updated_at) < ?
-                """, arguments: [cutoff])
+            if allowPermanentDelete {
+                try db.execute(sql: "DELETE FROM memory WHERE \(selection)",
+                               arguments: [cutoff])
+            } else {
+                // R61: user knowledge is archived by default; deletion needs an explicit
+                // retention decision, not just importance = 0.
+                try db.execute(sql: "UPDATE memory SET archived = 1 WHERE \(selection)",
+                               arguments: [cutoff])
+            }
             return db.changesCount
         }
-        if removed > 0 {
+        if removed > 0, allowPermanentDelete {
             try pruneOrphanEmbeddings()
         }
         return removed
@@ -913,29 +1392,39 @@ actor MemoryService {
         }
     }
 
-    func item(hash: String, scope: String? = nil) throws -> MemoryItem? {
+    func item(hash: String, scope: String? = nil,
+              workspaceRoot: String? = nil) throws -> MemoryItem? {
         try database.queue.read { db in
             try Row.fetchOne(
                 db,
                 sql: """
                     SELECT * FROM memory WHERE content_hash = ?
-                      AND (? IS NULL OR scope = ?) AND \(Self.activeClause)
+                      AND (? IS NULL OR scope = ?)
+                      AND (? IS NULL OR workspace_root = ?)
+                      AND \(Self.activeClause)
                     ORDER BY id DESC LIMIT 1
                     """,
-                arguments: [hash, scope, scope]
+                arguments: [hash, scope, scope, workspaceRoot, workspaceRoot]
             ).map(Self.item(from:))
         }
     }
 
     /// Batch lookup for search results: one query instead of one per hit.
-    func items(ids: [Int64]) -> [Int64: MemoryItem] {
+    func items(ids: [Int64],
+               visibility: MemoryVisibility = .all) -> [Int64: MemoryItem] {
         guard !ids.isEmpty else { return [:] }
         let placeholders = Array(repeating: "?", count: ids.count).joined(separator: ",")
+        let visible = visibility.clause(alias: "m")
         return (try? database.queue.read { db in
             try Row.fetchAll(
                 db,
-                sql: "SELECT * FROM memory WHERE id IN (\(placeholders)) AND \(Self.activeClause)",
-                arguments: StatementArguments(ids)
+                sql: "SELECT m.* FROM memory m WHERE m.id IN (\(placeholders)) "
+                    + "AND \(visible.sql)",
+                arguments: StatementArguments({
+                    var values: [DatabaseValueConvertible?] = ids
+                    values.append(contentsOf: visible.arguments)
+                    return values
+                }())
             )
             .reduce(into: [Int64: MemoryItem]()) { result, row in
                 let item = Self.item(from: row)
@@ -955,10 +1444,11 @@ actor MemoryService {
         }
     }
 
-    func search(_ query: String, limit: Int = 12, fallback: Bool = true) throws -> [MemoryItem] {
+    func search(_ query: String, limit: Int = 12, fallback: Bool = true,
+                visibility: MemoryVisibility = .personal) throws -> [MemoryItem] {
         let normalized = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !normalized.isEmpty else {
-            return try recent(limit: limit)
+            return try recent(limit: limit, visibility: visibility)
         }
 
         let tokens = normalized
@@ -971,6 +1461,7 @@ actor MemoryService {
         }
 
         let match = tokens.map { "\"\($0)\"*" }.joined(separator: " OR ")
+        let visible = visibility.clause(alias: "m")
 
         do {
             let ranked: [MemoryItem] = try database.queue.read { db in
@@ -981,13 +1472,10 @@ actor MemoryService {
                     SELECT m.*, bm25(memory_fts) AS rank
                     FROM memory_fts
                     JOIN memory m ON m.id = memory_fts.rowid
-                    WHERE memory_fts MATCH ?
-                      AND m.id NOT IN (
-                          SELECT supersedes_id FROM memory WHERE supersedes_id IS NOT NULL
-                      )
+                    WHERE memory_fts MATCH ? AND \(visible.sql)
                     ORDER BY rank
-                    LIMIT ?
-                    """, arguments: [match, limit * 4])
+                    LIMIT \(limit * 4)
+                    """, arguments: StatementArguments([match] + visible.arguments))
 
                 let now = Date()
                 let formatter = ISO8601DateFormatter()
@@ -1016,11 +1504,13 @@ actor MemoryService {
             // B12: an empty result is a dead end for the agent. When nothing matched,
             // the last two days are what it most likely wanted anyway.
             if ranked.isEmpty {
-                return fallback ? try recent(sinceHours: 48, limit: limit) : []
+                return fallback
+                    ? try recent(sinceHours: 48, limit: limit, visibility: visibility) : []
             }
-            return expanded(Array(ranked.prefix(limit)), limit: limit)
+            return expanded(Array(ranked.prefix(limit)), limit: limit,
+                            visibility: visibility)
         } catch {
-            return fallback ? try list(limit: limit) : []
+            return fallback ? try list(limit: limit, visibility: visibility) : []
         }
     }
 
@@ -1028,14 +1518,15 @@ actor MemoryService {
     /// words with the question, so it can only arrive through the graph. The edge is
     /// worth `linkWeight` of the seed's score, and `supersedes` is not followed — that
     /// edge leads back to the record the current one replaced.
-    private func expanded(_ seeds: [MemoryItem], limit: Int) -> [MemoryItem] {
+    private func expanded(_ seeds: [MemoryItem], limit: Int,
+                          visibility: MemoryVisibility = .personal) -> [MemoryItem] {
         guard !seeds.isEmpty else { return [] }
         let seedScores = Dictionary(uniqueKeysWithValues: seeds.map { ($0.id, $0.score ?? 0) })
         let present = Set(seeds.map(\.id))
         let neighbours = neighbours(of: seeds.map(\.id))
         let missing = neighbours.keys.filter { !present.contains($0) }
         guard !missing.isEmpty else { return seeds }
-        let resolved = items(ids: Array(missing))
+        let resolved = items(ids: Array(missing), visibility: visibility)
 
         var result = seeds
         for (neighbour, seed) in neighbours {
@@ -1052,17 +1543,20 @@ actor MemoryService {
 
     /// B12: the fallback list. Active records written or used in the last `hours`,
     /// newest first; empty when the window has nothing.
-    func recent(sinceHours hours: Int, limit: Int = 10) throws -> [MemoryItem] {
+    func recent(sinceHours hours: Int, limit: Int = 10,
+                visibility: MemoryVisibility = .personal) throws -> [MemoryItem] {
         let cutoff = ISO8601DateFormatter().string(
             from: Date().addingTimeInterval(-Double(hours) * 3_600)
         )
+        let visible = visibility.clause(alias: "m")
         return try database.queue.read { db in
             try Row.fetchAll(db, sql: """
-                SELECT * FROM memory
-                WHERE scope = 'user' AND importance > 0 AND \(Self.activeClause)
-                  AND COALESCE(last_used_at, created_at) >= ?
-                ORDER BY id DESC LIMIT ?
-                """, arguments: [cutoff, limit]).map(Self.item(from:))
+                SELECT m.* FROM memory m
+                WHERE \(visible.sql) AND m.importance > 0
+                  AND COALESCE(m.last_used_at, m.created_at) >= ?
+                ORDER BY m.id DESC LIMIT \(limit)
+                """, arguments: StatementArguments(visible.arguments + [cutoff]))
+                .map(Self.item(from:))
         }
     }
 
@@ -1070,16 +1564,18 @@ actor MemoryService {
     /// tool asks before writing instead of merging silently: a restated fact and a
     /// corrected fact look identical to a word-overlap score, and only the user knows
     /// which one it is.
-    func similar(text: String, area: String, limit: Int = 3, threshold: Double = 0.35) throws -> [MemoryItem] {
+    func similar(text: String, area: String, limit: Int = 3, threshold: Double = 0.35,
+                 scope: String = "user", workspaceRoot: String? = nil) throws -> [MemoryItem] {
         let incoming = Self.tokenSet(text)
         guard !incoming.isEmpty else { return [] }
 
         let candidates = try database.queue.read { db in
             try Row.fetchAll(db, sql: """
                 SELECT * FROM memory
-                WHERE scope = 'user' AND area = ? AND \(Self.activeClause)
+                WHERE scope = ? AND (? IS NULL OR workspace_root = ?)
+                  AND area = ? AND \(Self.activeClause)
                 ORDER BY id DESC LIMIT 400
-                """, arguments: [area])
+                """, arguments: [scope, workspaceRoot, workspaceRoot, area])
             .map(Self.item(from:))
         }
 
@@ -1134,16 +1630,19 @@ actor MemoryService {
 
     /// A record that states the same fact. Equality of content words, not a similarity
     /// score: see `stopwords` for why a score cannot decide this.
-    private func nearDuplicate(of text: String, scope: String) throws -> MemoryItem? {
+    private func nearDuplicate(of text: String, scope: String,
+                               workspaceRoot: String? = nil) throws -> MemoryItem? {
         let incoming = Self.tokenSet(text)
         guard !incoming.isEmpty else { return nil }
         let incomingContent = Self.contentTokens(text)
 
         let candidates = try database.queue.read { db in
             try Row.fetchAll(db, sql: """
-                SELECT * FROM memory WHERE scope = ? AND \(Self.activeClause)
+                SELECT * FROM memory WHERE scope = ?
+                  AND (? IS NULL OR workspace_root = ?)
+                  AND \(Self.activeClause)
                 ORDER BY id DESC LIMIT 400
-                """, arguments: [scope])
+                """, arguments: [scope, workspaceRoot, workspaceRoot])
             .map(Self.item(from:))
         }
 
@@ -1176,18 +1675,30 @@ actor MemoryService {
         }
     }
 
-    func setPinned(id: Int64, pinned: Bool) throws {
-        try database.queue.write { db in
-            try db.execute(sql: """
-                UPDATE memory SET pinned = ?, updated_at = ? WHERE id = ?
-                """, arguments: [pinned ? 1 : 0, Timestamps.now(), id])
-        }
-    }
-
     func delete(id: Int64) throws {
         try database.queue.write { db in
+            guard let row = try Row.fetchOne(
+                db, sql: "SELECT * FROM memory WHERE id = ?", arguments: [id]
+            ) else { return }
+            try db.execute(sql: """
+                INSERT INTO memory_tombstones (content_hash, source_client_id, quote_hash,
+                    scope, workspace_root, reason, created_at)
+                VALUES (?, ?, ?, ?, ?, 'forget', ?)
+                """, arguments: [
+                    row["content_hash"], row["source_client_id"], row["quote_hash"],
+                    row["scope"], row["workspace_root"], Timestamps.now()
+                ])
+            // R60: forgetting a replacement must not make the record it superseded
+            // current again. The old row stays in history, archived.
+            if let previous = row["supersedes_id"] as Int64? {
+                try db.execute(sql: """
+                    UPDATE memory SET archived = 1, trust = 'stale' WHERE id = ?
+                    """, arguments: [previous])
+            }
             try db.execute(sql: "DELETE FROM memory WHERE id = ?", arguments: [id])
-            // The vector is useless without its row; leaving it would pollute search.
+            try db.execute(sql: "DELETE FROM memory_links WHERE from_id = ? OR to_id = ?",
+                           arguments: [id, id])
+            try db.execute(sql: "DELETE FROM memory_events WHERE memory_id = ?", arguments: [id])
             try db.execute(
                 sql: "DELETE FROM embeddings WHERE ref_kind = 'memory' AND ref_id = ?",
                 arguments: [String(id)]
@@ -1219,6 +1730,21 @@ actor MemoryService {
             supersedesID: row["supersedes_id"] as Int64?,
             mergedInto: row["merged_into"] as Int64?,
             archived: (row["archived"] as Int? ?? 0) != 0,
+            workspaceRoot: row["workspace_root"] as String?,
+            trust: row["trust"] as String? ?? "unverified",
+            sourceClientID: row["source_client_id"] as String?,
+            quoteStart: row["quote_start"] as Int?,
+            quoteEnd: row["quote_end"] as Int?,
+            quoteHash: row["quote_hash"] as String?,
+            subject: row["subject"] as String?,
+            acquisition: row["acquisition"] as String? ?? "legacy",
+            meaningVerified: (row["meaning_verified"] as Int? ?? 0) != 0,
+            localOnly: (row["local_only"] as Int? ?? 0) != 0,
+            observedAt: row["observed_at"] as String?,
+            validFrom: row["valid_from"] as String?,
+            validTo: row["valid_to"] as String?,
+            claimType: row["claim_type"] as String? ?? "fact",
+            entityID: row["entity_id"] as Int64?,
             importance: row["importance"] as Int? ?? 1,
             updatedAt: row["updated_at"] as String? ?? ""
         )

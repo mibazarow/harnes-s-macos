@@ -58,6 +58,29 @@ extension ToolRegistry {
                 return .fail("Запись не прочитана: \(error.localizedDescription)")
             }
 
+        case "preview":
+            let now = Date()
+            let from = (args["from"] as? String).flatMap(CalendarDates.parse)
+                ?? now.addingTimeInterval(-30 * 86_400)
+            let to = (args["to"] as? String).flatMap(CalendarDates.parse) ?? now
+            do {
+                return .ok(try await actions.preview(from: from, to: to))
+            } catch {
+                return .fail("Предпросмотр не удался: \(error.localizedDescription)")
+            }
+
+        case "scrub":
+            guard Self.bool(args, "confirm") ?? false else {
+                return .fail("activity scrub требует confirm: true: старые журналы будут "
+                    + "очищены от известных секретов. Копии в CSV и бэкапах не меняются.")
+            }
+            do {
+                let changed = try await actions.scrubStoredSecrets()
+                return .ok("Очищено строк: \(changed). CSV-копии и бэкапы нужно чистить отдельно.")
+            } catch {
+                return .fail("Очистка не выполнена: \(error.localizedDescription)")
+            }
+
         case "export":
             let now = Date()
             let from = (args["from"] as? String).flatMap(CalendarDates.parse)
@@ -65,7 +88,8 @@ extension ToolRegistry {
             let to = (args["to"] as? String).flatMap(CalendarDates.parse) ?? now
             do {
                 let url = try await actions.export(from: from, to: to)
-                return .ok("CSV: \(url.path)")
+                return .ok("CSV: \(url.path). Перед отправкой проверь preview: старые "
+                    + "строки могли содержать секреты.")
             } catch {
                 return .fail("Экспорт не удался: \(error.localizedDescription)")
             }
@@ -83,7 +107,7 @@ extension ToolRegistry {
             }
 
         default:
-            return .fail("action: list | show | export | prune")
+            return .fail("action: list | show | preview | scrub | export | prune")
         }
     }
 }

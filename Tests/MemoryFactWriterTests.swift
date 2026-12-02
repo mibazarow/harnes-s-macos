@@ -19,6 +19,30 @@ final class MemoryFactWriterTests: XCTestCase {
         FactExtraction.Candidate(content: content, quote: quote, area: area)
     }
 
+    func testSameSourceQuoteIsWrittenOnce() async throws {
+        let quote = "сервер на убунту"
+        let candidate = FactExtraction.Candidate(
+            content: "Сервер на Ubuntu", quote: quote, area: "fact",
+            sourceClientID: "m1", quoteStart: 0, quoteEnd: quote.count,
+            quoteHash: FactExtraction.hash(quote)
+        )
+        let first = await MemoryFactWriter().write(
+            [candidate], memory: memory, embeddings: nil
+        )
+        let second = await MemoryFactWriter().write(
+            [candidate], memory: memory, embeddings: nil
+        )
+        XCTAssertEqual(first.added, 1)
+        XCTAssertEqual(second.added, 0)
+        XCTAssertEqual(second.skipped, 1)
+        let count = try await memory.count()
+        XCTAssertEqual(count, 1)
+        let stored = try await memory.list().first
+        XCTAssertEqual(stored?.sourceClientID, "m1")
+        XCTAssertEqual(stored?.trust, "extracted")
+        XCTAssertEqual(stored?.meaningVerified, false)
+    }
+
     func testNewFactIsAdded() async throws {
         let outcome = await MemoryFactWriter().write(
             [candidate("Сервер на Ubuntu 24.04", quote: "сервер на убунту 24.04")],

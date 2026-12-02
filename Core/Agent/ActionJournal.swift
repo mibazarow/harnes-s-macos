@@ -38,7 +38,7 @@ actor ActionJournal {
         let completionTokens: Int
         let costUSD: Double
         let becauseKind: String
-        let becauseQuote: String
+        var becauseQuote: String
         /// B8: why the call failed, in the tool's own words.
         var error: String? = nil
         /// B10: "tool" by default; the model call passes "model".
@@ -54,19 +54,103 @@ actor ActionJournal {
         self.database = database
     }
 
-    /// Secrets never reach the journal: the pattern list is deliberately narrow, so an
-    /// ordinary argument is not mangled.
+    /// R53: keys whose values never belong in the journal. Compared lowercased.
+    static let sensitiveKeys: Set<String> = [
+        "value", "token", "password", "passwd", "secret", "api_key", "apikey", "api-key",
+        "authorization", "cookie", "set-cookie", "x-api-key", "access_token",
+        "refresh_token", "client_secret", "private_key", "session_token"
+    ]
+
+    /// Secrets never reach the journal. Structural fields are redacted by name; free
+    /// text (shell commands, error bodies) gets a conservative pattern pass. This is a
+    /// contract for known fields and test canaries, not a promise to find every secret
+    /// in arbitrary prose.
     static func summary(_ args: String) -> String {
-        var text = args
-        text = text.replacingOccurrences(
-            of: #"(?i)(api[_-]?key|token|password|secret|authorization)\s*[:=]\s*"?[^",}\s]+"#,
-            with: "$1=<redacted>", options: .regularExpression
-        )
-        text = text.replacingOccurrences(
-            of: #"\b[A-Fa-f0-9]{32,}\b"#, with: "<redacted>", options: .regularExpression
-        )
+        summary(tool: "", args: args)
+    }
+
+    static func summary(tool: String, args: String) -> String {
+        let structured = redactJSON(args, tool: tool)
+        var text = redactFreeText(structured)
+        if tool == "secret_save" { text = redactSecretValue(text) }
         text = text.replacingOccurrences(of: "\n", with: " ")
         return String(text.prefix(Self.maxArgsSummary))
+    }
+
+    /// Error bodies and quotes can repeat a secret even when the arguments were clean.
+    static func scrub(_ text: String, tool: String? = nil, limit: Int = 500) -> String {
+        var value = redactFreeText(text)
+        if tool == "secret_save" { value = redactSecretValue(value) }
+        return String(value.prefix(limit))
+    }
+
+    /// `{"value":"..."}` has no sensitive key name of its own: it is sensitive because
+    /// of the tool that sent it. Legacy/truncated JSON still gets this pass.
+    private static func redactSecretValue(_ text: String) -> String {
+        text.replacingOccurrences(
+            of: #"(?i)(["']?value["']?\s*[:=]\s*["']?)[^"',}\s]+"#,
+            with: "$1<redacted>", options: .regularExpression
+        )
+    }
+
+    private static func redactJSON(_ text: String, tool: String) -> String {
+        guard let data = text.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data),
+              JSONSerialization.isValidJSONObject(object),
+              let redacted = redactJSONObject(object, tool: tool),
+              let encoded = try? JSONSerialization.data(withJSONObject: redacted,
+                                                        options: [.sortedKeys]),
+              let string = String(data: encoded, encoding: .utf8)
+        else { return text }
+        return string
+    }
+
+    private static func redactJSONObject(_ object: Any, tool: String) -> Any? {
+        if let dictionary = object as? [String: Any] {
+            var result: [String: Any] = [:]
+            for (key, value) in dictionary {
+                let lower = key.lowercased()
+                let isSecret = sensitiveKeys.contains(lower)
+                    || (tool == "secret_save" && lower == "value")
+                if isSecret {
+                    result[key] = "<redacted>"
+                } else if let nested = redactJSONObject(value, tool: tool) {
+                    result[key] = nested
+                } else {
+                    result[key] = value
+                }
+            }
+            return result
+        }
+        if let array = object as? [Any] {
+            return array.map { redactJSONObject($0, tool: tool) ?? $0 }
+        }
+        return object
+    }
+
+    static func redactFreeText(_ text: String) -> String {
+        var value = text
+        let rules: [(String, String)] = [
+            (#"(?i)(authorization|cookie|set-cookie|x-api-key)\s*[:=]\s*[^\n,}]+"#,
+             "$1=<redacted>"),
+            (#"(?i)(api[_-]?key|access_token|refresh_token|client_secret|private_key|password|passwd|secret|token)\s*["']?\s*[:=]\s*["']?[^"',}\s]+"#,
+             "$1=<redacted>"),
+            (#"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}"#, "Bearer <redacted>"),
+            (#"\bsk-[A-Za-z0-9_-]{8,}"#, "<redacted>"),
+            (#"\b[A-Fa-f0-9]{32,}\b"#, "<redacted>"),
+            (#"(?i)\b(password|passwd|token|secret|api[_-]?key|пароль|токен|секрет)\b\s*[:=]?\s+[^\s,;]+"#,
+             "$1 <redacted>"),
+            (#"(?i)(--password[= ]|--token[= ])\S+"#, "$1<redacted>"),
+            (#"(?i)\b([A-Z0-9_]*(?:PASSWORD|TOKEN|SECRET|API_KEY)[A-Z0-9_]*)=\S+"#,
+             "$1=<redacted>"),
+            (#"://[^/\s:@]+:[^/\s@]+@"#, "://<redacted>@")
+        ]
+        for (pattern, replacement) in rules {
+            value = value.replacingOccurrences(
+                of: pattern, with: replacement, options: .regularExpression
+            )
+        }
+        return value
     }
 
     func record(_ draft: Draft, now: Date = Date()) throws -> Int64 {
@@ -78,10 +162,11 @@ actor ActionJournal {
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, arguments: [
                     draft.sessionID, draft.messageID, draft.step, now.ISO8601Format(),
-                    draft.tool, Self.summary(draft.args), draft.outcome, draft.model,
+                    draft.tool, Self.summary(tool: draft.tool, args: draft.args),
+                    draft.outcome, draft.model,
                     draft.promptTokens, draft.completionTokens, draft.costUSD,
-                    draft.becauseKind, String(draft.becauseQuote.prefix(300)),
-                    draft.error.map { String($0.prefix(500)) }, draft.kind
+                    draft.becauseKind, Self.scrub(draft.becauseQuote, limit: 300),
+                    draft.error.map { Self.scrub($0) }, draft.kind
                 ])
             return db.lastInsertedRowID
         }
@@ -139,14 +224,19 @@ actor ActionJournal {
                 """, arguments: [from.ISO8601Format(), to.ISO8601Format()])
                 .map(Self.entry(from:))
         }
+        // Legacy rows were written before structural redaction, so scrub every field
+        // again on export instead of trusting the stored copy.
         var csv = "id,session,message,step,at,tool,args,outcome,model,prompt_tokens,"
-            + "completion_tokens,cost_usd,because_kind,because_quote\n"
+            + "completion_tokens,cost_usd,because_kind,because_quote,kind,error,csv_version\n"
         for row in rows {
             let fields = [
                 String(row.id), row.sessionID, row.messageID, String(row.step), row.at,
-                row.tool, row.argsSummary, row.outcome, row.model,
+                row.tool, Self.summary(tool: row.tool, args: row.argsSummary),
+                row.outcome, row.model,
                 String(row.promptTokens), String(row.completionTokens),
-                String(format: "%.6f", row.costUSD), row.becauseKind, row.becauseQuote
+                String(format: "%.6f", row.costUSD), row.becauseKind,
+                Self.scrub(row.becauseQuote, limit: 300),
+                row.kind, Self.scrub(row.error), "2"
             ]
             csv += fields.map(Self.csvField).joined(separator: ",") + "\n"
         }
@@ -155,6 +245,57 @@ actor ActionJournal {
             .appendingPathComponent("actions-\(Int(Date().timeIntervalSince1970)).csv")
         try csv.write(to: url, atomically: true, encoding: .utf8)
         return url
+    }
+
+    /// R53: preview before an export leaves the app. The warning is deliberate: rows
+    /// written before structural redaction can still contain a secret, and a preview is
+    /// the last point where the user can notice it.
+    func preview(from: Date, to: Date, limit: Int = 15) throws -> String {
+        let rows = try database.queue.read { db in
+            try Row.fetchAll(db, sql: """
+                SELECT * FROM actions WHERE at >= ? AND at <= ? ORDER BY id ASC LIMIT ?
+                """, arguments: [from.ISO8601Format(), to.ISO8601Format(), limit])
+                .map(Self.entry(from:))
+        }
+        var text = "Предпросмотр CSV (первые \(min(limit, rows.count)) строк). "
+            + "Старые журналы могли быть записаны до очистки: проверь данные перед отправкой.\n"
+            + "id,tool,args,because_quote,kind,error\n"
+        for row in rows {
+            let fields = [
+                String(row.id), row.tool,
+                Self.summary(tool: row.tool, args: row.argsSummary),
+                Self.scrub(row.becauseQuote, limit: 300),
+                row.kind, Self.scrub(row.error), "2"
+            ]
+            text += fields.map(Self.csvField).joined(separator: ",") + "\n"
+        }
+        return text
+    }
+
+    /// R53: explicit, confirmed cleanup of rows written before structural redaction.
+    /// It never restores a value and never touches ordinary fields.
+    @discardableResult
+    func scrubStoredSecrets(now: Date = Date()) throws -> Int {
+        let rows = try database.queue.read { db in
+            try Row.fetchAll(db, sql: "SELECT * FROM actions ORDER BY id")
+                .map(Self.entry(from:))
+        }
+        var changed = 0
+        for row in rows {
+            let args = Self.summary(tool: row.tool, args: row.argsSummary)
+            let quote = Self.scrub(row.becauseQuote, limit: 300)
+            let error = Self.scrub(row.error)
+            guard args != row.argsSummary || quote != row.becauseQuote || error != row.error
+            else { continue }
+            try database.queue.write { db in
+                try db.execute(sql: """
+                    UPDATE actions SET args_summary = ?, because_quote = ?, error = ?
+                    WHERE id = ?
+                    """, arguments: [args, quote, error, row.id])
+            }
+            changed += 1
+        }
+        return changed
     }
 
     /// Older than the retention window leaves the database; the CSV is the archive.
@@ -181,10 +322,18 @@ actor ActionJournal {
     }
 
     private static func csvField(_ value: String) -> String {
-        guard value.contains(",") || value.contains("\"") || value.contains("\n") else {
-            return value
+        // R56: a cell that starts with =, +, -, @ or a control prefix is executed as a
+        // formula by spreadsheet apps. A leading apostrophe keeps the text visible and
+        // stops execution.
+        var text = value
+        if let first = text.first,
+           ["=", "+", "-", "@", "\t", "\r"].contains(String(first)) {
+            text = "'" + text
         }
-        return "\"" + value.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+        guard text.contains(",") || text.contains("\"") || text.contains("\n") else {
+            return text
+        }
+        return "\"" + text.replacingOccurrences(of: "\"", with: "\"\"") + "\""
     }
 
     private static func entry(from row: Row) -> Entry {

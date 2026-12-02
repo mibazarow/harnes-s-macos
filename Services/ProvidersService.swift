@@ -34,6 +34,13 @@ actor ProvidersService {
         let modelsJSON = try Self.encodeModels(provider.models)
 
         try database.queue.write { db in
+            // R79: a new endpoint invalidates every probe for that provider.
+            if let old = try Row.fetchOne(
+                db, sql: "SELECT base_url FROM providers WHERE id = ?", arguments: [provider.id]
+            ), (old["base_url"] as String?) != provider.baseURL {
+                provider.capabilities = [:]
+            }
+            let capabilitiesJSON = try Self.encodeCapabilities(provider.capabilities)
             let exists = try Row.fetchOne(
                 db,
                 sql: "SELECT 1 FROM providers WHERE id = ?",
@@ -56,7 +63,8 @@ actor ProvidersService {
                     UPDATE providers SET
                         name = ?, base_url = ?, api_key = ?, models_json = ?,
                         default_model = ?, cheap_model = ?, context_window = ?, reasoning_level = ?,
-                        temperature = ?, input_price = ?, output_price = ?, is_default = ?, health = ?, last_check_at = ?, updated_at = ?
+                        temperature = ?, input_price = ?, output_price = ?, is_default = ?, health = ?, last_check_at = ?, updated_at = ?,
+                        capabilities_json = ?
                     WHERE id = ?
                     """, arguments: [
                     provider.name, provider.baseURL, provider.apiKey, modelsJSON,
@@ -64,7 +72,8 @@ actor ProvidersService {
                     provider.contextWindow, provider.reasoningLevel.rawValue,
                     provider.temperature, provider.inputPrice, provider.outputPrice,
                     provider.isDefault ? 1 : 0,
-                    provider.health, provider.lastCheckAt, provider.updatedAt, provider.id
+                    provider.health, provider.lastCheckAt, provider.updatedAt,
+                    capabilitiesJSON, provider.id
                 ])
             } else {
                 try db.execute(sql: """
@@ -72,15 +81,16 @@ actor ProvidersService {
                         id, name, base_url, api_key, models_json, default_model, cheap_model,
                         context_window, reasoning_level, temperature,
                         input_price, output_price, is_default, health, last_check_at,
-                        created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        created_at, updated_at, capabilities_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """, arguments: [
                     provider.id, provider.name, provider.baseURL, provider.apiKey, modelsJSON,
                     provider.defaultModel, provider.cheapModel,
                     provider.contextWindow, provider.reasoningLevel.rawValue,
                     provider.temperature, provider.inputPrice, provider.outputPrice,
                     provider.isDefault ? 1 : 0,
-                    provider.health, provider.lastCheckAt, provider.createdAt, provider.updatedAt
+                    provider.health, provider.lastCheckAt, provider.createdAt,
+                    provider.updatedAt, capabilitiesJSON
                 ])
             }
         }
@@ -174,6 +184,16 @@ actor ProvidersService {
         return models
     }
 
+    static func encodeCapabilities(_ caps: [String: ProviderCapabilities]) throws -> String? {
+        guard !caps.isEmpty else { return nil }
+        return String(data: try JSONEncoder().encode(caps), encoding: .utf8)
+    }
+
+    static func decodeCapabilities(_ raw: String?) -> [String: ProviderCapabilities] {
+        guard let raw, let data = raw.data(using: .utf8) else { return [:] }
+        return (try? JSONDecoder().decode([String: ProviderCapabilities].self, from: data)) ?? [:]
+    }
+
     private static func provider(from row: Row) -> ProviderModel {
         let modelsJSON: String? = row["models_json"]
         let models: [String]
@@ -200,7 +220,8 @@ actor ProvidersService {
             health: row["health"],
             lastCheckAt: row["last_check_at"],
             createdAt: row["created_at"],
-            updatedAt: row["updated_at"]
+            updatedAt: row["updated_at"],
+            capabilities: Self.decodeCapabilities(row["capabilities_json"])
         )
     }
 

@@ -41,24 +41,55 @@ struct StyleCardExtractor: Sendable {
     func extract(
         transcript: String,
         provider: ProviderModel,
-        model: String
+        model: String,
+        usage: UsageService? = nil
     ) async -> String? {
         var card = ""
-        let stream = client.stream(
-            provider: provider,
-            model: model,
-            messages: [
-                ProviderMessage(role: .system, content: Self.systemPrompt),
-                ProviderMessage(role: .user, content: "Сообщения пользователя (только его реплики):\n\n\(transcript)")
-            ]
-        )
+        var promptTokens = 0
+        var completionTokens = 0
+        let messages = [
+            ProviderMessage(role: .system, content: Self.systemPrompt),
+            ProviderMessage(
+                role: .user,
+                content: "Сообщения пользователя (только его реплики):\n\n\(transcript)"
+            )
+        ]
+        // R65: a background call can overflow too; skip it instead of sending a known bad
+        // request.
+        do {
+            try RequestBudget.check(
+                messages: messages, schemas: [], provider: provider, stage: "style"
+            )
+        } catch {
+            return nil
+        }
+        let stream = client.stream(provider: provider, model: model, messages: messages)
 
         do {
             for try await event in stream {
-                if case .delta(let chunk) = event { card += chunk }
+                switch event {
+                case .delta(let chunk): card += chunk
+                case .usage(let prompt, let completion, _, _):
+                    promptTokens = prompt
+                    completionTokens = completion
+                default: break
+                }
             }
         } catch {
             return nil
+        }
+        if let usage, promptTokens + completionTokens > 0 {
+            await usage.add(
+                promptTokens: promptTokens, completionTokens: completionTokens,
+                cachedTokens: 0,
+                cost: UsageService.cost(
+                    promptTokens: promptTokens, completionTokens: completionTokens,
+                    inputPrice: provider.inputPrice, outputPrice: provider.outputPrice
+                ),
+                basis: UsageService.basis(
+                    inputPrice: provider.inputPrice, outputPrice: provider.outputPrice
+                )
+            )
         }
 
         let clean = Self.normalizeCard(card)

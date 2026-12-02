@@ -51,8 +51,28 @@ final class MemoryGCTests: XCTestCase {
         }
         let collected = try await memory.gc()
         XCTAssertEqual(collected, 1)
-        let gone = try await memory.item(id: empty.id)
-        XCTAssertNil(gone)
+        let collectedItem = try await memory.item(id: empty.id)
+        XCTAssertEqual(collectedItem?.archived, true, "запись ушла в архив")
+    }
+
+    func testDefaultGcArchivesInsteadOfDeletingUserKnowledge() async throws {
+        let database = try AppDatabase(inMemory: true)
+        let memory = MemoryService(database: database)
+        let empty = try await memory.add("Разовая заметка на архив", importance: 0)
+        let old = Self.aged(400)
+        try await database.queue.write { db in
+            try db.execute(sql: "UPDATE memory SET updated_at = ? WHERE id = ?",
+                           arguments: [old, empty.id])
+        }
+        let archived = try await memory.gc()
+        XCTAssertEqual(archived, 1)
+        let stillStored = try await memory.item(id: empty.id)
+        XCTAssertEqual(stillStored?.archived, true, "архив не попадает в активные")
+        let restored = try await memory.unarchive(id: empty.id)
+        XCTAssertTrue(restored)
+        let back = try await memory.item(id: empty.id)
+        XCTAssertEqual(back?.archived, false)
+        XCTAssertEqual(back?.content, empty.content)
     }
 
     func testRecentWorthlessRecordIsKept() async throws {
@@ -71,7 +91,7 @@ final class MemoryGCTests: XCTestCase {
         let memory = MemoryService(database: database)
         let used = try await memory.add("Использованная заметка", importance: 0)
         let pinned = try await memory.add("Закреплённая заметка", pinned: true, importance: 0)
-        try await memory.touch(ids: [used.id])
+        try await memory.touch(ids: [used.id], kind: .used)
 
         let old = Self.aged(400)
         try await database.queue.write { db in
@@ -100,7 +120,7 @@ final class MemoryGCTests: XCTestCase {
             )
         }
 
-        let collected = try await memory.gc()
+        let collected = try await memory.gc(allowPermanentDelete: true)
         XCTAssertEqual(collected, 1)
         let vectors = try await database.queue.read { db in
             try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM embeddings WHERE ref_id = ?",

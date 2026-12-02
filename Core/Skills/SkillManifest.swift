@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 struct SkillManifest: Sendable, Equatable {
@@ -6,6 +7,11 @@ struct SkillManifest: Sendable, Equatable {
     var version: String?
     var triggers: [String]
     var allowedTools: [String]
+    /// R77 contract: where it came from, when it applies, what proves success, changes.
+    var source: String?
+    var applicability: String?
+    var resultCriterion: String?
+    var history: String?
     var body: String
 
     static func parse(_ text: String, fallbackName: String) throws -> SkillManifest {
@@ -42,6 +48,10 @@ struct SkillManifest: Sendable, Equatable {
             version: metadata["version"],
             triggers: listValues["triggers"] ?? [],
             allowedTools: listValues["allowed-tools"] ?? listValues["allowed_tools"] ?? [],
+            source: metadata["source"] ?? metadata["provenance"],
+            applicability: metadata["applicability"],
+            resultCriterion: metadata["result-criterion"] ?? metadata["result_criterion"],
+            history: metadata["history"],
             body: body
         )
     }
@@ -141,6 +151,14 @@ struct SkillRecord: Identifiable, Sendable, Equatable {
     let scope: SkillScope
     let directory: URL
     let enabled: Bool
+    /// R77: the version/hash is fixed for a run; an update applies to the next one.
+    var version: String? = nil
+    var contentHash: String? = nil
 
     var id: String { "\(scope.rawValue):\(name)" }
+}
+extension SkillManifest {
+    static func contentHash(_ text: String) -> String {
+        SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
 }

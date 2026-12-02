@@ -23,6 +23,13 @@ struct HarnessApp: App {
             CommandGroup(replacing: .newItem) {}
 
             CommandMenu("Агент") {
+                Button("Память…") {
+                    NotificationCenter.default.post(name: .openMemoryInspector, object: nil)
+                }
+                .keyboardShortcut("m", modifiers: [.command, .shift])
+
+                Divider()
+
                 Button("Остановить") {
                     model.chat.stop()
                 }

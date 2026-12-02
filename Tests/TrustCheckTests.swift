@@ -187,7 +187,7 @@ final class TrustCheckTests: XCTestCase {
             return XCTFail("выдуманная цитата должна быть отказом")
         }
         XCTAssertTrue(reason.contains("цитата не найдена"), reason)
-        XCTAssertTrue(reason.contains("confirm: true"), "это тот же случай «модель сказала нет»")
+        XCTAssertTrue(reason.contains("подтверждение модели"), "это тот же случай «модель сказала нет»")
     }
 
     func testMissingSourceIsSearchedOnTheServer() async throws {
@@ -216,14 +216,155 @@ final class TrustCheckTests: XCTestCase {
         }
     }
 
-    func testConfirmTurnsARefusalIntoAnApproval() async throws {
+    func testConfirmFromTheModelDoesNotBecomeAnApproval() async throws {
         let gate = interceptor(.no)
 
         let verdict = try await gate.beforeCall(
             call("power", #"{"action":"sleep","confirm":true}"#), context: context
         )
 
+        guard case .deny(let reason, _) = verdict else {
+            return XCTFail("confirm модели не должен открывать действие")
+        }
+        XCTAssertTrue(reason.contains("подтверждение модели"), reason)
+    }
+
+    // MARK: - R69: user grants
+
+    private func gate(
+        _ grants: GrantStore, task: String, asker: TrustAsking = StubAsker(.no)
+    ) -> TrustCheckInterceptor {
+        let session = TrustCheckSession()
+        session.beginTurn()
+        return TrustCheckInterceptor(
+            session: session, candidates: candidates, instructions: [],
+            asker: asker, grants: grants, taskID: task
+        )
+    }
+
+    func testAUserGrantPassesOnceAndLeavesAnApprovalID() async throws {
+        let database = try AppDatabase(inMemory: true)
+        let grants = GrantStore(database: database)
+        let args: [String: Any] = ["action": "sleep"]
+        let grant = try await grants.issue(
+            taskID: "task", tool: "power", action: "sleep", target: nil,
+            workspace: "/tmp/work", argsFingerprint: GrantStore.argsFingerprint(args)
+        )
+        let gate = gate(grants, task: "task")
+        let sleep = call("power", #"{"action":"sleep"}"#)
+
+        let verdict = try await gate.beforeCall(sleep, context: context)
         XCTAssertEqual(verdict, .pass)
+        let decision = gate.session.decision(tool: "power")
+        XCTAssertEqual(decision?.basis, .approved)
+        XCTAssertEqual(decision?.quote, "approval:\(grant.approvalID)")
+
+        guard case .deny = try await gate.beforeCall(sleep, context: context) else {
+            return XCTFail("одноразовый grant не должен разрешать второй вызов")
+        }
+    }
+
+    func testGrantDoesNotCrossWorkspaceOrTarget() async throws {
+        let database = try AppDatabase(inMemory: true)
+        let grants = GrantStore(database: database)
+        _ = try await grants.issue(
+            taskID: "task", tool: "share", action: "send", target: "project-A",
+            workspace: "/tmp/work", argsFingerprint: nil
+        )
+        let gate = gate(grants, task: "task")
+
+        let otherTarget = call("share", #"{"action":"send","target":"project-B"}"#)
+        guard case .deny = try await gate.beforeCall(otherTarget, context: context) else {
+            return XCTFail("grant для project-A не должен разрешать project-B")
+        }
+
+        // A read grant must not become a write/send permission.
+        _ = try await grants.issue(
+            taskID: "task", tool: "share", action: "list", target: nil,
+            workspace: "/tmp/work", argsFingerprint: nil
+        )
+        let send = call("share", #"{"action":"send","target":"project-C"}"#)
+        guard case .deny = try await gate.beforeCall(send, context: context) else {
+            return XCTFail("разрешение чтения не разрешает отправку")
+        }
+
+        // A different workspace is a different permission.
+        _ = try await grants.issue(
+            taskID: "task", tool: "share", action: "send", target: "project-A",
+            workspace: "/tmp/other", argsFingerprint: nil
+        )
+        let outside = ToolCallContext(
+            workspace: URL(fileURLWithPath: "/tmp/work"), readOnly: false
+        )
+        guard case .deny = try await gate.beforeCall(send, context: outside) else {
+            return XCTFail("grant другого workspace не действует")
+        }
+    }
+
+    func testDeniedActionBecomesARequestAndApprovalUnblocksIt() async throws {
+        let database = try AppDatabase(inMemory: true)
+        let grants = GrantStore(database: database)
+        let approvals = ApprovalCenter()
+        let session = TrustCheckSession()
+        session.beginTurn()
+        let gate = TrustCheckInterceptor(
+            session: session, candidates: candidates, instructions: [],
+            asker: StubAsker(.no), grants: grants, taskID: "task",
+            approvals: approvals
+        )
+        let sleep = call("power", #"{"action":"sleep"}"#)
+
+        guard case .deny = try await gate.beforeCall(sleep, context: context) else {
+            return XCTFail("модель сказала нет — нужен отказ")
+        }
+        let pending = approvals.pending()
+        XCTAssertEqual(pending.count, 1)
+        XCTAssertEqual(pending.first?.tool, "power")
+
+        let request = try XCTUnwrap(pending.first)
+        _ = try await grants.issue(
+            taskID: request.taskID, tool: request.tool, action: request.action,
+            target: request.target, workspace: request.workspace,
+            argsFingerprint: request.argsFingerprint, source: "user"
+        )
+        let verdict = try await gate.beforeCall(sleep, context: context)
+        XCTAssertEqual(verdict, .pass)
+        XCTAssertTrue(approvals.pending().isEmpty)
+    }
+
+    func testExpiredAndRevokedGrantsAreRefused() async throws {
+        let database = try AppDatabase(inMemory: true)
+        let grants = GrantStore(database: database)
+        let now = Date()
+        _ = try await grants.issue(
+            taskID: "task", tool: "power", action: "sleep", target: nil,
+            workspace: "/tmp/work", ttl: 5, now: now
+        )
+        let expired = try await grants.consume(
+            taskID: "task", tool: "power", action: "sleep", target: nil,
+            workspace: "/tmp/work", argsFingerprint: GrantStore.argsFingerprint(["action": "sleep"]),
+            now: now.addingTimeInterval(30)
+        )
+        XCTAssertNil(expired)
+
+        _ = try await grants.issue(
+            taskID: "task", tool: "power", action: "sleep", target: nil,
+            workspace: "/tmp/work"
+        )
+        try await grants.revoke(taskID: "task")
+        let revoked = try await grants.consume(
+            taskID: "task", tool: "power", action: "sleep", target: nil,
+            workspace: "/tmp/work", argsFingerprint: GrantStore.argsFingerprint(["action": "sleep"])
+        )
+        XCTAssertNil(revoked)
+    }
+
+    func testAutopilotDoesNotCoverQuoteLevelActions() async throws {
+        let audit = AutopilotAuditInterceptor(session: TrustCheckSession())
+        let sudo = call("bash", #"{"command":"sudo launchctl kickstart x"}"#)
+        guard case .deny = try await audit.beforeCall(sudo, context: context) else {
+            return XCTFail("autopilot не должен разрешать sudo")
+        }
     }
 
     func testAutopilotIsPolicyNotAGuard() async throws {
@@ -388,7 +529,7 @@ final class TrustCheckTests: XCTestCase {
             return XCTFail("молчание проверки — отказ")
         }
         XCTAssertTrue(timeoutReason.contains("не ответила"), timeoutReason)
-        XCTAssertFalse(timeoutReason.contains("confirm: true"), timeoutReason)
+        XCTAssertFalse(timeoutReason.contains("подтверждение модели"), timeoutReason)
 
         let session = TrustCheckSession()
         session.beginTurn()
@@ -407,7 +548,7 @@ final class TrustCheckTests: XCTestCase {
             return XCTFail("исчерпанная квота — отказ")
         }
         XCTAssertTrue(quotaReason.contains("уже не спрашивается"), quotaReason)
-        XCTAssertFalse(quotaReason.contains("confirm: true"), quotaReason)
+        XCTAssertFalse(quotaReason.contains("подтверждение модели"), quotaReason)
         XCTAssertNotEqual(timeoutReason, quotaReason)
     }
 

@@ -210,7 +210,29 @@ extension ToolRegistry {
                   let scheme = url.scheme, ["http", "https"].contains(scheme) else {
                 return .fail("Нужен url вида http(s)://host/path")
             }
-            return await Self.httpStatus(url, method: (args["method"] as? String)?.uppercased() ?? "GET")
+            var headers: [String: String] = [:]
+            if let alias = args["secret_alias"] as? String, !alias.isEmpty {
+                // R54: the value is substituted by the local executor for this one
+                // request. It is never returned, logged or put into the journal.
+                guard let secrets, let item = try? await secrets.get(alias: alias) else {
+                    return .fail("Секрет «\(alias)» не найден. Значение не запрашивалось у модели.")
+                }
+                let host = (args["secret_host"] as? String)?.lowercased()
+                guard host == url.host?.lowercased() else {
+                    return .fail("secret_host должен совпадать с хостом URL; "
+                        + "алиас не применяется к другому адресу.")
+                }
+                guard Self.bool(args, "confirm") == true else {
+                    return .fail("Использование секрета требует confirm: true для этого хоста.")
+                }
+                let header = (args["secret_header"] as? String) ?? "Authorization"
+                let prefix = (args["secret_prefix"] as? String) ?? ""
+                headers[header] = prefix + item.value
+            }
+            return await Self.httpStatus(
+                url, method: (args["method"] as? String)?.uppercased() ?? "GET",
+                headers: headers
+            )
 
         case "wifi":
             if let on = Self.bool(args, "value"), args["ssid"] == nil {
@@ -320,10 +342,12 @@ extension ToolRegistry {
 
     /// Status probe that never pulls the body into the context: the question is
     /// "does it answer", not "what does the page say".
-    static func httpStatus(_ url: URL, method: String) async -> ToolResult {
+    static func httpStatus(_ url: URL, method: String,
+                           headers: [String: String] = [:]) async -> ToolResult {
         var request = URLRequest(url: url, timeoutInterval: 15)
         request.httpMethod = method
         request.setValue("Harness/1.0", forHTTPHeaderField: "User-Agent")
+        for (name, value) in headers { request.setValue(value, forHTTPHeaderField: name) }
         let started = Date()
         do {
             let (data, response) = try await URLSession.shared.data(for: request)

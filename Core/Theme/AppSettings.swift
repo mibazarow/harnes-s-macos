@@ -10,6 +10,7 @@ final class AppSettings {
         static let showTimestamps = "showTimestamps"
         static let compactionThresholdPercent = "compactionThresholdPercent"
         static let autopilot = "autopilot"
+        static let answerLength = "answerLength"
     }
 
     private let defaults: UserDefaults
@@ -39,6 +40,11 @@ final class AppSettings {
         didSet { defaults.set(autopilot, forKey: Key.autopilot) }
     }
 
+    /// R75: brevity is a content instruction, not sampling temperature.
+    var answerLength: String {
+        didSet { defaults.set(answerLength, forKey: Key.answerLength) }
+    }
+
     /// Raw "provider id + model" from the Providers tab. Empty means "not chosen yet".
     var mainModel: String {
         didSet { defaults.set(mainModel, forKey: ModelSelection.mainModelKey) }
@@ -61,6 +67,7 @@ final class AppSettings {
         let storedThreshold = defaults.double(forKey: Key.compactionThresholdPercent)
         self.compactionThresholdPercent = storedThreshold > 0 ? storedThreshold : 80
         self.autopilot = defaults.bool(forKey: Key.autopilot)
+        self.answerLength = defaults.string(forKey: Key.answerLength) ?? "balanced"
         self.mainModel = defaults.string(forKey: ModelSelection.mainModelKey) ?? ""
     }
 }

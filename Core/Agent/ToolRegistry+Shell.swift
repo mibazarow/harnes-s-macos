@@ -24,14 +24,28 @@ extension ToolRegistry {
         // build keeps running until its own timeout.
         // R30.5: the claim goes in before the command is sent, so a lost answer can be
         // refused later instead of being repeated.
-        let argsHash = OperationLedger.argsHash(command, String(timeout))
+        let identity = OperationLedger.identity(
+            tool: "bash",
+            argsHash: OperationLedger.argsHash(command, String(timeout)),
+            workspace: workspace.path
+        )
         var claimID: Int64?
         if let operations {
-            switch try await operations.claim(tool: "bash", argsHash: argsHash) {
-            case .refused(let reason):
-                return .fail(reason)
-            case .allowed(let id):
-                claimID = id
+            do {
+                switch try await operations.claim(
+                    tool: "bash", argsHash: identity, workspace: workspace.path
+                ) {
+                case .refused(let reason):
+                    return .fail(reason)
+                case .allowed(let id):
+                    claimID = id
+                }
+                if let claimID { try await operations.markRunning(claimID) }
+            } catch {
+                // R67: the ledger is part of the safety contract. If it cannot be
+                // written, the side effect must not happen.
+                return .fail("Журнал операций недоступен, команда не запущена: "
+                    + error.localizedDescription)
             }
         }
 
@@ -59,9 +73,16 @@ extension ToolRegistry {
                 NSLocalizedDescriptionKey: error.localizedDescription + "\n" + (outcome.line ?? "")
             ])
         }
-        if let claimID {
+        if let claimID, let operations {
             let exitCode = Self.exitCode(of: output)
-            try? await operations?.finish(claimID, outcome: exitCode == 0 ? .done : .failed)
+            do {
+                try await operations.finish(
+                    claimID, outcome: exitCode == 0 ? .done : .failed
+                )
+            } catch {
+                output += "\n[журнал операций не обновлён: \(error.localizedDescription); "
+                    + "результат команды не отменён]"
+            }
         }
 
         // macOS tools treat bytes as multibyte characters in a UTF-8 locale and bail out

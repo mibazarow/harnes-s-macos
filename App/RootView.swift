@@ -12,6 +12,10 @@ struct RootView: View {
     @State private var attachments: [ChatAttachment] = []
     /// Set while the user drags a window edge; rows drop text selection for the drag.
     @State private var liveResize = LiveResizeState()
+    /// R74: the memory sheet is a small window, not a permanent sidebar.
+    @State private var showMemoryInspector = false
+    @AppStorage("onboarding.completed") private var onboardingCompleted = false
+    @State private var showOnboarding = false
 
     /// One theme: light Copper ("Пузыри"). There is no appearance setting to read here.
     private var tokens: ThemeTokens { .copper }
@@ -30,6 +34,10 @@ struct RootView: View {
                 fontSize: settings.fontSize,
                 showTimestamps: settings.showTimestamps
             )
+
+            if let task = chat.activeTask {
+                TaskBar(task: task)
+            }
 
             if let services, !services.todos.items.isEmpty {
                 PlanBar(todos: services.todos, fontSize: settings.fontSize)
@@ -75,6 +83,25 @@ struct RootView: View {
                 CommandPaletteOverlay(palette: chat.palette, actions: paletteActions)
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: .openMemoryInspector)) { _ in
+            showMemoryInspector = true
+        }
+        .sheet(isPresented: $showMemoryInspector) {
+            MemoryInspectorView(services: services)
+        }
+        .sheet(isPresented: $showOnboarding) {
+            OnboardingView(services: services)
+        }
+        .safeAreaInset(edge: .top) {
+            if services == nil {
+                Text("База данных не открыта. Восстанови данные в настройках; отправка отключена, чтобы не показать ложное «сохранено».")
+                    .font(.caption)
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity)
+                    .padding(Spacing.offGrid6)
+                    .background(tokens.warning)
+            }
+        }
         // The navigation layer is glass; the content layer stays solid.
         .toolbarBackground(.ultraThinMaterial, for: .windowToolbar)
         .task {
@@ -82,6 +109,8 @@ struct RootView: View {
             if DemoTranscript.scenario != nil { return }
             #endif
             chat.autopilot = settings.autopilot
+            chat.answerLength = settings.answerLength
+            if !onboardingCompleted { showOnboarding = true }
             chat.compactionThreshold = settings.compactionThresholdPercent
             services?.modelInstaller?.startIfNeeded()
             await chat.loadHistory()
@@ -113,6 +142,7 @@ struct RootView: View {
         .onChange(of: providerDirectory.resolvedWindow) { oldValue, newValue in
             guard let oldValue, let newValue, newValue < oldValue else {
                 if let newValue { chat.refreshContextUsage(contextWindow: newValue) }
+                chat.answerLength = settings.answerLength
                 return
             }
             let used = chat.contextUsage?.usedTokens ?? 0
@@ -192,9 +222,16 @@ struct RootView: View {
                 return false
             }
         }
-        services.scheduler.onFire = { task in
+        services.scheduler.onOccurrence = { occurrence in
             Task { @MainActor in
-                chat.send(task.prompt)
+                if occurrence.kind == "reminder" {
+                    chat.notice("Напоминание: " + occurrence.prompt)
+                    try? await services.scheduler.finishOccurrence(
+                        occurrence.id, status: .succeeded, result: "доставлено"
+                    )
+                    return
+                }
+                chat.sendScheduled(occurrence)
             }
         }
         services.scheduler.start()

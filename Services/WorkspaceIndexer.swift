@@ -18,6 +18,29 @@ actor WorkspaceIndexer {
         var current = ""
         var finished = false
         var error: String?
+        var complete = true
+        var limitHit = false
+        var ignored = 0
+        var generation = UUID().uuidString
+    }
+
+    struct Coverage: Codable, Sendable, Equatable {
+        struct Report: Codable, Sendable, Equatable {
+            var generation: String
+            var root: String
+            var scannedAt: String
+            var complete: Bool
+            var limitHit: Bool
+            var filesSeen: Int
+            var filesIndexed: Int
+            var chunksIndexed: Int
+            var filesDeleted: Int
+            var ignored: Int
+            var error: String?
+        }
+        static func key(root: String) -> String {
+            "workspace.index." + MemoryService.hash(root)
+        }
     }
 
     private let database: AppDatabase
@@ -40,18 +63,25 @@ actor WorkspaceIndexer {
     private let chunkSize = 1_200
     /// Overlap keeps a function or a sentence from being cut in half at the seam.
     private let chunkOverlap = 200
+    /// R71: the coverage report must say "incomplete", not "ready", when this is hit.
+    private let maxFiles: Int
 
-    init(database: AppDatabase, memory: MemoryService, embeddings: EmbeddingsService?) {
+    init(database: AppDatabase, memory: MemoryService, embeddings: EmbeddingsService?,
+         maxFiles: Int = 3_000) {
         self.database = database
         self.memory = memory
         self.embeddings = embeddings
+        self.maxFiles = maxFiles
     }
 
     func index(root: URL) async -> Progress {
         var progress = Progress()
 
-        let files = collectFiles(root: root)
+        let collection = collectFiles(root: root)
+        let files = collection.files
         progress.filesSeen = files.count
+        progress.limitHit = collection.limitHit
+        progress.ignored = collection.ignored
         let existing = existingSources(root: root)
         var seen = Set<String>()
 
@@ -82,20 +112,20 @@ actor WorkspaceIndexer {
             do {
                 let text = try String(contentsOf: file, encoding: .utf8)
                 let fileHash = MemoryService.hash(text)
+                let unchanged = (try? isUnchanged(path: file.path, hash: fileHash)) == true
 
-                // A file that did not change since the last run is skipped whole.
                 seen.insert(file.path)
-                if try isUnchanged(path: file.path, hash: fileHash) {
+                let pieces = Self.chunkRanges(text, size: chunkSize, overlap: chunkOverlap)
+                if pieces.isEmpty {
+                    // R71: an emptied file must not keep its old chunks.
+                    _ = try await memory.syncChunks(
+                        source: file.path, chunks: [], tags: [], workspaceRoot: root.path
+                    )
+                    try record(path: file.path, hash: fileHash)
                     progress.skipped += 1
                     continue
                 }
-
-                let chunks = Self.chunk(text, size: chunkSize, overlap: chunkOverlap)
-                guard !chunks.isEmpty else {
-                    progress.skipped += 1
-                    continue
-                }
-
+                let chunks = pieces.map(\.text)
                 let hashes = chunks.map(MemoryService.hash)
 
                 // One query for the whole file: which chunks already have a vector.
@@ -118,8 +148,15 @@ actor WorkspaceIndexer {
                 // vectors, vanished chunks are removed so search stops returning old code.
                 let ids = try await memory.syncChunks(
                     source: file.path,
-                    chunks: zip(chunks, hashes).map { MemoryService.IndexedChunk(text: $0.0, hash: $0.1) },
-                    tags: [file.lastPathComponent]
+                    chunks: zip(pieces, hashes).map {
+                        MemoryService.IndexedChunk(
+                            text: $0.0.text, hash: $0.1,
+                            lineStart: $0.0.startLine, lineEnd: $0.0.endLine,
+                            ordinal: $0.0.ordinal
+                        )
+                    },
+                    tags: [file.lastPathComponent],
+                    workspaceRoot: root.path
                 )
 
                 var stores: [(refID: String, vector: EmbeddingsService.Vector, textHash: String)] = []
@@ -134,13 +171,24 @@ actor WorkspaceIndexer {
 
                 try record(path: file.path, hash: fileHash)
                 progress.filesIndexed += 1
-                progress.filesChanged += 1
+                if unchanged { progress.skipped += 1 } else { progress.filesChanged += 1 }
             } catch {
                 progress.skipped += 1
             }
         }
 
-        progress.filesDeleted = existing.subtracting(seen).count
+        let cancelled = Task.isCancelled
+        let complete = !cancelled && progress.error == nil && !collection.limitHit
+        if complete {
+            let stale = existing.subtracting(seen)
+            progress.filesDeleted = stale.count
+            _ = try? await memory.removeSources(stale)
+        }
+        progress.complete = complete
+        if collection.limitHit {
+            progress.error = "лимит \(maxFiles) файлов: покрытие неполное"
+        }
+        await saveCoverage(progress, root: root)
         progress.finished = true
         progress.current = ""
         return progress
@@ -211,42 +259,130 @@ actor WorkspaceIndexer {
 
             seen.insert(file.path)
             let fileHash = MemoryService.hash(text)
-            if (try? isUnchanged(path: file.path, hash: fileHash)) == true {
-                progress.skipped += 1
-                continue
-            }
-
-            let chunks = Self.chunk(text, size: chunkSize, overlap: chunkOverlap)
-            let hashes = chunks.map(MemoryService.hash)
+            let unchanged = (try? isUnchanged(path: file.path, hash: fileHash)) == true
+            let pieces = Self.chunkRanges(text, size: chunkSize, overlap: chunkOverlap)
+            let hashes = pieces.map { MemoryService.hash($0.text) }
             if let ids = try? await memory.syncChunks(
                 source: file.path,
-                chunks: zip(chunks, hashes).map { MemoryService.IndexedChunk(text: $0.0, hash: $0.1) },
-                tags: [file.lastPathComponent]
+                chunks: zip(pieces, hashes).map {
+                    MemoryService.IndexedChunk(
+                        text: $0.0.text, hash: $0.1,
+                        lineStart: $0.0.startLine, lineEnd: $0.0.endLine,
+                        ordinal: $0.0.ordinal
+                    )
+                },
+                tags: [file.lastPathComponent],
+                workspaceRoot: root.path
             ) {
                 progress.chunksIndexed += ids.count
             }
             try? record(path: file.path, hash: fileHash)
             progress.filesIndexed += 1
-            progress.filesChanged += 1
+            if unchanged { progress.skipped += 1 } else { progress.filesChanged += 1 }
         }
-        progress.filesDeleted = existing.subtracting(seen).count
+        let complete = !Task.isCancelled && !progress.limitHit
+        if complete {
+            let stale = existing.subtracting(seen)
+            progress.filesDeleted = stale.count
+            _ = try? await memory.removeSources(stale)
+        }
+        progress.complete = complete
+        if progress.limitHit {
+            progress.error = "лимит \(maxFiles) файлов: покрытие неполное"
+        }
+        await saveCoverage(progress, root: root)
         progress.current = ""
     }
 
-    private func collectFiles(root: URL) -> [URL] {
+    private struct Collection {
+        var files: [URL]
+        var limitHit: Bool
+        var ignored: Int
+    }
+
+    private struct IgnoreRule {
+        var pattern: String
+        var directoryOnly: Bool
+        var anchored: Bool
+
+        func matches(relative path: String) -> Bool {
+            var pattern = pattern
+            if directoryOnly {
+                let components = path.split(separator: "/")
+                if pattern.hasPrefix("*.") {
+                    let suffix = String(pattern.dropFirst())
+                    return components.contains { $0.hasSuffix(suffix) }
+                }
+                return components.contains { $0 == pattern }
+            }
+            if anchored {
+                if pattern.hasPrefix("*.") {
+                    return path.hasSuffix(String(pattern.dropFirst()))
+                }
+                return path == pattern || path.hasPrefix(pattern + "/")
+            }
+            if pattern.hasPrefix("*.") {
+                return path.split(separator: "/").last?.hasSuffix(String(pattern.dropFirst())) == true
+            }
+            if pattern.contains("*") {
+                let parts = pattern.split(separator: "*", omittingEmptySubsequences: false)
+                if let first = parts.first, let last = parts.last {
+                    return path.hasPrefix(String(first)) && path.hasSuffix(String(last))
+                }
+            }
+            return path.split(separator: "/").contains { $0 == pattern }
+                || path.hasPrefix(pattern + "/")
+        }
+    }
+
+    private func ignoreRules(root: URL) -> [IgnoreRule] {
+        let file = root.appendingPathComponent(".gitignore")
+        guard let text = try? String(contentsOf: file, encoding: .utf8) else { return [] }
+        return text.split(separator: "\n").compactMap { raw -> IgnoreRule? in
+            var line = raw.trimmingCharacters(in: .whitespaces)
+            guard !line.isEmpty, !line.hasPrefix("#"), !line.hasPrefix("!") else { return nil }
+            let directoryOnly = line.hasSuffix("/")
+            if directoryOnly { line.removeLast() }
+            let anchored = line.hasPrefix("/")
+            if anchored { line.removeFirst() }
+            guard !line.isEmpty else { return nil }
+            return IgnoreRule(pattern: line, directoryOnly: directoryOnly, anchored: anchored)
+        }
+    }
+
+    /// R71: secrets are excluded before reading, not after indexing.
+    static func isSecretConfig(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        if lower == ".env" || lower.hasPrefix(".env.") || lower.hasSuffix(".env") { return true }
+        let needles = ["secret", "credential", "password", "passwd", "id_rsa",
+                       "id_ed25519", ".pem", ".p12", ".pfx", "token"]
+        return needles.contains { lower.contains($0) }
+    }
+
+    private func collectFiles(root: URL) -> Collection {
         var results: [URL] = []
         let keys: [URLResourceKey] = [.isDirectoryKey, .isRegularFileKey, .fileSizeKey]
+        let rules = ignoreRules(root: root)
+        var ignored = 0
+        var limitHit = false
 
         guard let enumerator = FileManager.default.enumerator(
             at: root,
             includingPropertiesForKeys: keys,
             options: [.skipsHiddenFiles, .skipsPackageDescendants]
         ) else {
-            return []
+            return Collection(files: [], limitHit: false, ignored: 0)
         }
 
         for case let url as URL in enumerator {
             guard let values = try? url.resourceValues(forKeys: Set(keys)) else { continue }
+            let relative = url.path.replacingOccurrences(of: root.path + "/", with: "")
+
+            if rules.contains(where: { $0.matches(relative: relative) }) {
+                ignored += 1
+                if values.isDirectory == true { enumerator.skipDescendants() }
+                continue
+            }
 
             if values.isDirectory == true {
                 if skipDirectories.contains(url.lastPathComponent) {
@@ -258,12 +394,76 @@ actor WorkspaceIndexer {
             guard values.isRegularFile == true else { continue }
             guard textExtensions.contains(url.pathExtension.lowercased()) else { continue }
             guard (values.fileSize ?? 0) <= maxFileSize else { continue }
+            guard !Self.isSecretConfig(url.lastPathComponent) else {
+                ignored += 1
+                continue
+            }
             results.append(url)
 
-            if results.count >= 3_000 { break }
+            if results.count >= maxFiles {
+                limitHit = true
+                break
+            }
         }
 
-        return results
+        return Collection(files: results, limitHit: limitHit, ignored: ignored)
+    }
+
+    private func saveCoverage(_ progress: Progress, root: URL) async {
+        let report = Coverage.Report(
+            generation: progress.generation, root: root.path,
+            scannedAt: Timestamps.now(), complete: progress.complete,
+            limitHit: progress.limitHit, filesSeen: progress.filesSeen,
+            filesIndexed: progress.filesIndexed, chunksIndexed: progress.chunksIndexed,
+            filesDeleted: progress.filesDeleted, ignored: progress.ignored,
+            error: progress.error
+        )
+        guard let data = try? JSONEncoder().encode(report),
+              let raw = String(data: data, encoding: .utf8) else { return }
+        try? await database.queue.write { db in
+            try AppStateStore.write(db, key: Coverage.key(root: root.path), value: raw)
+        }
+    }
+
+    func coverage(root: URL) async throws -> Coverage.Report? {
+        try await database.queue.read { db in
+            guard let raw = try AppStateStore.read(db, key: Coverage.key(root: root.path)),
+                  let data = raw.data(using: .utf8) else { return nil }
+            return try? JSONDecoder().decode(Coverage.Report.self, from: data)
+        }
+    }
+
+    struct Piece: Sendable, Equatable {
+        let text: String
+        let startLine: Int
+        let endLine: Int
+        let ordinal: Int
+    }
+
+    /// R71: the same split as `chunk`, with the line range of each piece.
+    static func chunkRanges(_ text: String, size: Int,
+                            overlap: Int = 0) -> [Piece] {
+        let source = text
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count > 20 else { return [] }
+        let leading = source.distance(from: source.startIndex,
+                                      to: source.firstIndex(of: trimmed.first!) ?? source.startIndex)
+        var pieces: [Piece] = []
+        var cursor = 0
+        var ordinal = 0
+        func line(_ offset: Int) -> Int {
+            let prefix = source.prefix(offset + leading)
+            return 1 + prefix.filter { $0 == "\n" }.count
+        }
+        for piece in chunk(trimmed, size: size, overlap: overlap) {
+            let start = line(cursor)
+            let end = line(cursor + piece.count)
+            pieces.append(Piece(text: piece, startLine: start, endLine: end,
+                                ordinal: ordinal))
+            cursor += max(1, piece.count - min(overlap, size / 2))
+            ordinal += 1
+        }
+        return pieces
     }
 
     static func chunk(_ text: String, size: Int, overlap: Int = 0) -> [String] {

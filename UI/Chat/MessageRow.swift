@@ -147,6 +147,42 @@ struct MessageRow: View, Equatable {
                 traces
             }
 
+            if let receipt = message.memoryReceipt {
+                DisclosureGroup("Источники ответа") {
+                    VStack(alignment: .leading, spacing: Spacing.offGrid2) {
+                        Text(receipt.allIDs.isEmpty
+                            ? "Память не передавалась."
+                            : "Передано модели: " + receipt.allIDs.map { "#\($0)" }.joined(separator: ", "))
+                        Text("Режим: \(receipt.mode) — \(receipt.reason)")
+                        if receipt.omitted > 0 {
+                            Text("Не поместилось записей: \(receipt.omitted)")
+                        }
+                        if receipt.incomplete {
+                            Text("Поиск неполный: часть источников недоступна.")
+                                .foregroundStyle(theme.warning)
+                        }
+                        Text("Подтверждено использовано: — (передача не доказывает использование)")
+                            .foregroundStyle(.secondary)
+                    }
+                    .font(AppFont.status())
+                    .textSelection(.enabled)
+                }
+                .font(AppFont.status())
+                .foregroundStyle(theme.labelSecondary)
+            }
+
+            if message.saveState == .failed {
+                HStack(alignment: .top, spacing: Spacing.offGrid6) {
+                    Image(systemName: "externaldrive.badge.exclamationmark")
+                        .imageScale(.small)
+                    Text("Не сохранено на диск. Текст останется в окне, повтор — при следующем сообщении.")
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .font(AppFont.status())
+                .foregroundStyle(theme.warning)
+                .padding(.top, Spacing.offGrid2)
+            }
+
             if let warning = message.warning, !warning.isEmpty {
                 HStack(alignment: .top, spacing: Spacing.offGrid6) {
                     Image(systemName: "exclamationmark.triangle")

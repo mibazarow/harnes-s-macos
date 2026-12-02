@@ -8,22 +8,37 @@ extension ToolRegistry {
             return .fail("paths обязателен")
         }
 
+        // R52: a batch delete reports what already happened instead of hiding the
+        // successful moves behind the first failure.
         var moved: [String] = []
+        var failed: [String] = []
         for path in raw {
             let url = resolve(path)
-            guard url.path != workspace.path else {
-                return .fail("Нельзя удалить саму рабочую папку.")
+            if url.path == workspace.path {
+                failed.append("\(path): нельзя удалить саму рабочую папку")
+                continue
             }
-            if let refusal = writeGuard(url) { return refusal }
+            if let refusal = writeGuard(url) {
+                failed.append("\(path): \(refusal.output)")
+                continue
+            }
             do {
                 let entry = try await fileSafety.trash(url)
                 await ledger.forget(url)
                 moved.append("#\(entry.id) \(entry.originalPath)")
             } catch {
-                return .fail("\(path): \(error.localizedDescription)")
+                failed.append("\(path): \(error.localizedDescription)")
             }
         }
-        return .ok("В корзину:\n" + moved.joined(separator: "\n"))
+        if failed.isEmpty {
+            return .ok("В корзину:\n" + moved.joined(separator: "\n"))
+        }
+        var text = ""
+        if !moved.isEmpty {
+            text += "Уже в корзине:\n" + moved.joined(separator: "\n") + "\n"
+        }
+        text += "Не удалось:\n" + failed.joined(separator: "\n")
+        return ToolResult(output: text, isError: true)
     }
 
     func undoList() async throws -> ToolResult {
@@ -38,6 +53,13 @@ extension ToolRegistry {
         guard let id = Self.int(args, "id").map(Int64.init) else {
             return .fail("Нужен id")
         }
+        // R52: check the destination before moving anything back. A row can name a
+        // protected path even if it was created when the rules differed.
+        guard let entry = try await fileSafety.entry(id) else {
+            return .fail("Записи корзины #\(id) нет.")
+        }
+        let target = resolve(entry.originalPath)
+        if let refusal = writeGuard(target) { return refusal }
         let path = try await fileSafety.restore(id)
         await ledger.forget(resolve(path))
         return .ok("Восстановлено: \(path)")
@@ -57,6 +79,7 @@ extension ToolRegistry {
             return .fail("Нужны path и version")
         }
         let target = resolve(path)
+        if let refusal = writeGuard(target) { return refusal }
         try await fileSafety.restoreVersion(version, to: target.path)
         await ledger.forget(target)
         return .ok("Восстановлено из версии: \(display(target))")

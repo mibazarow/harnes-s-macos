@@ -12,7 +12,7 @@ allowed-tools:
   - fs_read
   - fs_grep
   - fs_glob
-  - list_tree
+  - fs_tree
   - edit_file
   - apply_patch
   - bash

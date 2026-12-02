@@ -163,6 +163,12 @@ struct ToolRegistry: Sendable {
     let cancel: AgentAbortSignal
     /// R32.3: per-turn count of memory lookups, logged once at the end of the turn.
     let memoryUsage: MemoryUsageCounter?
+    /// R63: read-only full-history search.
+    let history: ChatHistoryService?
+    /// R73: addressable sources.
+    let artifacts: ArtifactStore?
+    /// R72: external observations.
+    let knowledge: KnowledgeStore?
 
     init(
         workspace: URL,
@@ -189,7 +195,10 @@ struct ToolRegistry: Sendable {
         processes: BackgroundProcessService? = nil,
         repeatGuard: ToolRepeatGuard = ToolRepeatGuard(),
         cancel: AgentAbortSignal = .shared,
-        memoryUsage: MemoryUsageCounter? = nil
+        memoryUsage: MemoryUsageCounter? = nil,
+        history: ChatHistoryService? = nil,
+        artifacts: ArtifactStore? = nil,
+        knowledge: KnowledgeStore? = nil
     ) {
         self.workspaceState = workspaceState ?? WorkspaceState(workspace)
         self.currentUserMessage = currentUserMessage
@@ -215,6 +224,9 @@ struct ToolRegistry: Sendable {
         self.repeatGuard = repeatGuard
         self.cancel = cancel
         self.memoryUsage = memoryUsage
+        self.history = history
+        self.artifacts = artifacts
+        self.knowledge = knowledge
     }
 
     static let mutatingTools: Set<String> = [
@@ -445,9 +457,9 @@ struct ToolRegistry: Sendable {
         do {
             switch call.name {
             case "fs_list": return try listFiles(args)
-            case "fs_copy": return try fileOperation("copy", args)
-            case "fs_move": return try fileOperation("move", args)
-            case "fs_mkdir": return try fileOperation("mkdir", args)
+            case "fs_copy": return try await fileOperation("copy", args)
+            case "fs_move": return try await fileOperation("move", args)
+            case "fs_mkdir": return try await fileOperation("mkdir", args)
             case "fs_read": return try await readFile(args)
             case "fs_write": return try await writeFile(args)
             case "edit_file": return try await editFile(args)
@@ -488,6 +500,10 @@ struct ToolRegistry: Sendable {
             case "memory_add": return try await memoryAdd(args)
             case "memory_search": return try await memorySearch(args)
             case "memory_forget": return try await memoryForget(args)
+            case "memory_feedback": return try await memoryFeedback(args)
+            case "history_search": return try await historySearch(args)
+            case "artifact_read": return try await artifactRead(args)
+            case "knowledge_lookup": return try await knowledgeLookup(args)
             case "memory_list": return try await memoryList(args)
             case "memory_stats": return try await memoryStats(args)
             case "secret_save": return try await secretSave(args)
@@ -562,26 +578,69 @@ struct ToolRegistry: Sendable {
         "/Library", "/Applications", "/cores", "/dev"
     ]
 
-    func writeGuard(_ url: URL) -> ToolResult? {
-        let path = url.standardizedFileURL.path
-        if path == "/" {
-            return .fail("Запись в корень файловой системы запрещена.")
+    /// R52: resolve the deepest existing ancestor, then append the part that does not
+    /// exist yet. `resolvingSymlinksInPath()` alone leaves a missing leaf untouched, so
+    /// `link-to-logs/new.txt` would pass the guard as a plain workspace path.
+    static func finalTarget(_ url: URL) -> URL {
+        let manager = FileManager.default
+        var existing = url.standardizedFileURL
+        var tail: [String] = []
+        while !manager.fileExists(atPath: existing.path) {
+            let parent = existing.deletingLastPathComponent()
+            if parent.path == existing.path { break }
+            tail.insert(existing.lastPathComponent, at: 0)
+            existing = parent
         }
-        for root in Self.forbiddenWriteRoots where path == root || path.hasPrefix(root + "/") {
-            return .fail("Запись в \(root) запрещена: это системный каталог.")
+        var resolved = existing.resolvingSymlinksInPath()
+        for component in tail { resolved.appendPathComponent(component) }
+        return resolved.standardizedFileURL
+    }
+
+    func writeGuard(_ url: URL) -> ToolResult? {
+        // R52: a symlink is not a permission. Check the path the model typed and the
+        // final target it points at; otherwise `link -> ~/HARNES_S_DATA/database` would
+        // pass as an ordinary workspace file.
+        var candidates = [url.standardizedFileURL]
+        let resolved = Self.finalTarget(url)
+        if resolved.path != candidates[0].path {
+            candidates.append(resolved)
         }
         let protected = [
             AppPaths.databaseDirectory, AppPaths.configDirectory, AppPaths.logsDirectory,
             AppPaths.modelsDirectory, AppPaths.versionsDirectory, AppPaths.trashDirectory,
             AppPaths.backupsDirectory
         ]
-        for directory in protected {
-            let base = directory.standardizedFileURL.path
-            if path == base || path.hasPrefix(base + "/") {
-                return .fail("Запись в \(display(directory)) запрещена: это служебные данные приложения.")
+        for candidate in candidates {
+            let path = candidate.path
+            if path == "/" {
+                return .fail("Запись в корень файловой системы запрещена.")
+            }
+            for root in Self.forbiddenWriteRoots
+            where path == root || path.hasPrefix(root + "/") {
+                return .fail("Запись в \(root) запрещена: это системный каталог.")
+            }
+            for directory in protected {
+                let base = directory.standardizedFileURL.path
+                if path == base || path.hasPrefix(base + "/") {
+                    return .fail("Запись в \(display(directory)) запрещена: "
+                        + "это служебные данные приложения.")
+                }
             }
         }
         return nil
+    }
+
+    /// R52: a mutation of an existing file must have a restore point. A failed
+    /// snapshot is a failed operation, not a warning that is swallowed.
+    func snapshotForMutation(_ url: URL) async -> ToolResult? {
+        guard let fileSafety else { return nil }
+        do {
+            _ = try await fileSafety.snapshot(url)
+            return nil
+        } catch {
+            return .fail("Версия для восстановления не сохранена, изменение отменено: "
+                + error.localizedDescription)
+        }
     }
 
     func resolve(_ path: String) -> URL {

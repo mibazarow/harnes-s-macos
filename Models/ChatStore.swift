@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import Foundation
 import Observation
 
@@ -12,9 +13,27 @@ final class ChatStore {
     /// transcript, never mixed into it: otherwise every new step of the running answer
     /// pushes them up the screen.
     private(set) var queuedMessages: [ChatMessage] = []
+    /// R66: a replacement request is started after the cancelled turn fully stops.
+    private var replacementMessage: ChatMessage?
+    /// R66: durable card for the current task, shown by the UI.
+    private(set) var activeTask: TaskCard?
+    /// R76: the occurrence this turn is fulfilling, if any.
+    private var scheduledOccurrence: ScheduleOccurrence?
 
     private var streamTask: Task<Void, Never>?
     var commandTask: Task<Void, Never>?
+    /// R78: one serial writer. Delayed writes cannot reorder the transcript because the
+    /// next write waits for the previous one, not for a detached task to happen to run
+    /// first.
+    private var writeTail: Task<Void, Never>?
+    /// Logical order assigned on the main actor before the row exists, so UI order and
+    /// storage order are the same fact.
+    private var nextSequence: Int64 = 1
+    private var runID = UUID().uuidString
+    private var lastCheckpointAt: Date?
+    /// R56: a failed journal write is degradation worth saying once per turn, not a
+    /// silent success.
+    private var journalWriteNoticed = false
     /// R39: when each running tool call started, keyed by trace id. Used once to fill
     /// `ToolTrace.duration` when the call finishes; nothing is persisted from here.
     private var toolStartedAt: [UUID: Date] = [:]
@@ -132,7 +151,8 @@ final class ChatStore {
                 mcp: $0.mcp,
                 secrets: $0.secrets,
                 memory: $0.memory,
-                embeddings: $0.embeddings
+                embeddings: $0.embeddings,
+                workspace: $0.workspaceState
             )
         }
         #if DEBUG
@@ -163,6 +183,17 @@ final class ChatStore {
         ]
     }
 
+    /// R76: actions carry their original workspace and finish the occurrence by result.
+    func sendScheduled(_ occurrence: ScheduleOccurrence) {
+        scheduledOccurrence = occurrence
+        if let workspace = occurrence.workspace {
+            let url = URL(fileURLWithPath: workspace)
+            services?.workspaceState.url = url
+            WorkspaceBookmarks.setCurrent(url)
+        }
+        send(occurrence.prompt)
+    }
+
     func send(_ text: String, attachments: [ChatAttachment] = []) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || !attachments.isEmpty else { return }
@@ -174,13 +205,27 @@ final class ChatStore {
         }
 
         if isStreaming {
-            queuedMessages.append(ChatMessage(
-                role: .user,
-                text: trimmed,
-                attachments: attachments,
-                state: .queued
-            ))
+            if Self.isReplacement(trimmed) {
+                // R66: "stop, do B instead" replaces the goal before another mutation.
+                // The old turn is cancelled, the queued old requests are dropped, and B
+                // starts only after cancellation settles.
+                let replacement = ChatMessage(
+                    role: .user, text: trimmed, attachments: attachments, state: .queued
+                )
+                queuedMessages.removeAll()
+                queuedCount = 0
+                replacementMessage = replacement
+                persistUser(replacement, status: "queued")
+                stop()
+                return
+            }
+            let queued = ChatMessage(
+                role: .user, text: trimmed, attachments: attachments, state: .queued
+            )
+            queuedMessages.append(queued)
             queuedCount = queuedMessages.count
+            // R66: queued text survives a crash; it is not "in flight".
+            persistUser(queued, status: "queued")
             return
         }
 
@@ -188,12 +233,16 @@ final class ChatStore {
         // checklist hanging under the transcript after the task was long done.
         services?.todos.clearIfFinished()
 
-        messages.append(ChatMessage(role: .user, text: trimmed, attachments: attachments))
-        persistUser(trimmed, attachments: attachments)
+        retryUnsavedMessages()
+        let userMessage = ChatMessage(role: .user, text: trimmed, attachments: attachments)
+        messages.append(userMessage)
+        persistUser(userMessage)
         start(trimmed, attachments: attachments)
     }
 
     private func start(_ text: String, attachments: [ChatAttachment]) {
+        runID = UUID().uuidString
+        journalWriteNoticed = false
         // R42: only a known command name in the first token runs a command. A path
         // like `/Users/mb/...` is ordinary text and goes to the model.
         if attachments.isEmpty, CommandCatalog.isCommand(text) {
@@ -204,10 +253,23 @@ final class ChatStore {
         announceEnvironmentIfNeeded()
 
         let assistantID = appendAssistant()
+        activeAnswerLength = effectiveAnswerLength(for: text)
 
         isStreaming = true
         streamTask = Task { [weak self] in
             guard let self else { return }
+            if let services = self.services {
+                let continuation = Self.isContinuation(text)
+                let goal = continuation ? (self.activeTask?.goal ?? text) : text
+                self.activeTask = try? await services.tasks.begin(
+                    goal: goal, workspace: services.workspaceState.url.path,
+                    constraints: self.promptMemoryBlock?.filter {
+                        $0.area == "preferences" || $0.area == "lessons"
+                    }.map(\.content) ?? [],
+                    criteria: Self.initialCriteria(for: text),
+                    runID: self.runID, continuation: continuation
+                )
+            }
             await self.runTurn(text: text, attachments: attachments, assistantID: assistantID)
         }
     }
@@ -268,8 +330,28 @@ final class ChatStore {
         await services?.skillScope.clear()
 
         guard let services else {
-            await mockReply(for: text, assistantID: assistantID)
+            if recoveryMode {
+                finish(assistantID, notice: "База данных не открыта. Отправка отключена: "
+                    + "открой восстановление данных в настройках.")
+            } else {
+                await mockReply(for: text, assistantID: assistantID)
+            }
             return
+        }
+
+        switch await services.usage.checkBudget() {
+        case .denied(let reason):
+            finish(assistantID, notice: "Ход не начат: " + reason)
+            return
+        case .unknownTariff(let callsLeft):
+            if let callsLeft {
+                notice("Тариф провайдеру не задан: денежный потолок не гарантируется, "
+                    + "действует лимит вызовов, осталось \(callsLeft).")
+            } else {
+                notice("Тариф провайдеру не задан: стоимость запросов считается неизвестной.")
+            }
+        case .allowed:
+            break
         }
 
         let provider: ProviderModel?
@@ -285,10 +367,26 @@ final class ChatStore {
             return
         }
 
+        // R59: retry failed extractions from the original messages before the new turn.
+        // Missing sources are abandoned; the queue is bounded.
+        _ = await ExtractionRetry.run(
+            services: services, provider: provider,
+            model: provider.defaultModel ?? provider.models.first ?? ""
+        )
+
         let model = (try? await resolvedMain(services))?.model
             ?? provider.defaultModel ?? provider.models.first ?? ""
         guard !model.isEmpty else {
             finish(assistantID, notice: "Не выбрана модель. Открой настройки → Провайдеры → Основная модель.")
+            return
+        }
+
+        // R79: check vision before a paid request. Silently dropping the image would be
+        // a different lie.
+        let images = attachments.filter { $0.kind == .image }
+        if !images.isEmpty, !provider.supportsVision(model: model) {
+            finish(assistantID, notice: "Модель \(model) не заявлена как vision. "
+                + "Убери изображения или выбери другую модель; запрос не отправлен.")
             return
         }
 
@@ -297,11 +395,25 @@ final class ChatStore {
         // extra source. R30.8: one memory read serves both the prompt and this list.
         trustSession.beginTurn()
         let trustCandidates = Self.trustCandidates(current: text, messages: messages)
-        let memorySelection = await Self.promptMemoriesWithOverflow(services: services, query: text)
+        let memorySelection = await Self.promptMemoriesWithOverflow(
+            services: services, query: text, messages: messages,
+            allowLocalOnly: provider.isLocalEndpoint
+        )
         promptMemoryBlock = memorySelection.items
         promptMemoryQueryBlock = memorySelection.queryItems
         promptMemoryOmitted = memorySelection.omitted
         promptMemoryOmittedByArea = memorySelection.omittedByArea
+        let receipt = MemoryReceipt(
+            included: memorySelection.items.map(\.id),
+            queryIncluded: memorySelection.queryItems.map(\.id),
+            omitted: memorySelection.omitted,
+            mode: memorySelection.mode,
+            reason: memorySelection.reason,
+            incomplete: memorySelection.incomplete
+        )
+        if let index = messages.firstIndex(where: { $0.id == assistantID }) {
+            messages[index].memoryReceipt = receipt
+        }
         let trustInstructions = (promptMemoryBlock ?? [])
             .filter { $0.area == "preferences" || $0.area == "lessons" }
             .map(\.content)
@@ -354,6 +466,9 @@ final class ChatStore {
         )
         let envelope = prefixHash
         let statusWindow = window(for: provider, model: model).window
+        loop.onEnvelope = { [services] estimated, limit in
+            services.envelopes.update(estimated: estimated, limit: limit, model: model)
+        }
         loop.onUsage = { measured, estimated in
             await calibration.record(
                 providerID: provider.id, model: model, measured: measured,
@@ -443,7 +558,7 @@ final class ChatStore {
                             summary: summary, originalLength: output.count,
                             isError: isError, imagePath: imagePath, in: assistantID
                         )
-                        recordExchange(
+                        await recordExchange(
                             callID: callID,
                             name: name,
                             arguments: arguments,
@@ -453,7 +568,7 @@ final class ChatStore {
                         )
                         // R30.6: one row per step, reads included. The quote is the
                         // user's own request — trust check (R30.7) is not enabled yet.
-                        try? await services.actions.record(ActionJournal.Draft(
+                        do { try await services.actions.record(ActionJournal.Draft(
                             sessionID: promptCacheKey,
                             messageID: assistantID.uuidString,
                             step: stepIndex,
@@ -470,7 +585,12 @@ final class ChatStore {
                                 .flatMap { $0.quote.isEmpty ? nil : $0.quote } ?? text,
                             // B8: a failed call without its reason cannot be diagnosed.
                             error: isError ? output : nil
-                        ))
+                        )) } catch {
+                            if !journalWriteNoticed {
+                                journalWriteNoticed = true
+                                notice("Журнал действий не записался: \(error.localizedDescription)")
+                            }
+                        }
                     case .usage(let promptTokens, let completionTokens, let cacheHit, let cacheMiss):
                         let ratio = promptTokens > 0 ? cacheHit * 100 / promptTokens : 0
                         Self.logLatency(
@@ -490,12 +610,19 @@ final class ChatStore {
                                 promptTokens: promptTokens,
                                 completionTokens: completionTokens,
                                 cachedTokens: cacheHit,
-                                cost: cost
+                                cost: cost,
+                                basis: UsageService.basis(
+                                    inputPrice: provider.inputPrice,
+                                    outputPrice: provider.outputPrice
+                                )
                             )
+                            if let error = await services.usage.persistenceError() {
+                                notice("Учёт стоимости не сохранился: " + error)
+                            }
                             spent = totals.cost
                             // R30.6: the model call itself, with its own cost. A local
                             // model has cost 0 and the journal says so instead of "—".
-                            try? await services.actions.record(ActionJournal.Draft(
+                            do { try await services.actions.record(ActionJournal.Draft(
                                 sessionID: promptCacheKey,
                                 messageID: assistantID.uuidString,
                                 step: stepIndex,
@@ -510,7 +637,13 @@ final class ChatStore {
                                 becauseQuote: text,
                                 // B10: this row is a model call, not a tool call.
                                 kind: "model"
-                            ))
+                            )) } catch {
+                                if !journalWriteNoticed {
+                                    journalWriteNoticed = true
+                                    notice("Журнал действий не записался: "
+                                        + error.localizedDescription)
+                                }
+                            }
                         }
                     case .truncated(let reason):
                         truncatedReason = reason
@@ -635,20 +768,59 @@ final class ChatStore {
         // M37: the stable block ignores the question on purpose. The query-specific
         // records live in a separate tail (`queryItems`), so this list stays identical
         // between two turns that ask different things.
-        await promptMemoriesWithOverflow(services: services, query: "").items
+        await promptMemoriesWithOverflow(
+            services: services, query: "", messages: []
+        ).items
     }
 
     static func promptMemoriesWithOverflow(
         services: AppServices,
-        query: String
+        query: String,
+        messages: [ChatMessage],
+        allowLocalOnly: Bool = false
     ) async -> (
         items: [MemoryItem],
         omitted: Int,
         omittedByArea: [String: Int],
-        queryItems: [MemoryItem]
+        queryItems: [MemoryItem],
+        mode: String,
+        reason: String,
+        incomplete: Bool
     ) {
-        (try? await services.memory.forPromptWithOverflow(query: query))
-            ?? ([], 0, [:], [])
+        var visibility = MemoryVisibility.current(
+            projectRoot: services.workspaceState.url.path
+        )
+        visibility.allowLocalOnly = allowLocalOnly
+        let hybrid = HybridSearch(
+            memory: services.memory, embeddings: services.embeddings,
+            visibility: visibility
+        )
+        let overflow = try? await services.memory.forPromptWithOverflow(
+            query: Self.expandedQuery(query, messages: messages),
+            visibility: visibility,
+            retrieve: { query, limit in
+                await hybrid.retrieve(query, limit: limit)
+            }
+        )
+        return (
+            overflow?.items ?? [], overflow?.omitted ?? 0,
+            overflow?.omittedByArea ?? [:], overflow?.queryItems ?? [],
+            overflow?.retrieval?.mode.rawValue ?? "unknown",
+            overflow?.retrieval?.reason ?? "память не запрашивалась",
+            overflow?.retrieval?.incomplete ?? false
+        )
+    }
+
+    /// R58: a follow-up like "а тот сервер?" carries meaning only with the last turn.
+    /// The expansion is bounded; it is not the whole dialogue.
+    static func expandedQuery(_ query: String, messages: [ChatMessage]) -> String {
+        guard query.count < 80 else { return query }
+        let recent = messages.suffix(3)
+            .filter { $0.role == .user && $0.state == .complete }
+            .map { String($0.text.prefix(120)) }
+            .joined(separator: " ")
+        guard !recent.isEmpty else { return query }
+        return query + " " + recent
     }
 
     /// R30.7: `current` is this turn's message; earlier user messages are the fallback
@@ -674,6 +846,10 @@ final class ChatStore {
         model: String,
         services: AppServices
     ) async {
+        if case .denied(let reason) = await services.usage.checkBudget() {
+            Self.logLatency("style extraction skipped: " + reason)
+            return
+        }
         guard await services.style.shouldExtractCard() else { return }
 
         let recent = messages
@@ -687,7 +863,8 @@ final class ChatStore {
         guard let card = await extractor.extract(
             transcript: sample.text,
             provider: provider,
-            model: provider.cheapModel ?? model
+            model: provider.cheapModel ?? model,
+            usage: services.usage
         ) else { return }
 
         await services.style.setCard(card)
@@ -789,7 +966,10 @@ final class ChatStore {
         if let promptMemoryBlock {
             memories = promptMemoryBlock
         } else if let services {
-            memories = (try? await services.memory.forPrompt()) ?? []
+            let visibility = MemoryVisibility.current(
+                projectRoot: services.workspaceState.url.path
+            )
+            memories = (try? await services.memory.forPrompt(visibility: visibility)) ?? []
         } else {
             memories = []
         }
@@ -828,7 +1008,10 @@ final class ChatStore {
             }.joined(separator: "\n")
             if !memoryTouchedThisTurn {
                 memoryTouchedThisTurn = true
-                try? await services.memory.touch(ids: (memories + queryMemories).map(\.id))
+                try? await services.memory.touch(
+                    ids: (memories + queryMemories).map(\.id),
+                    kind: .exposed, requestID: runID
+                )
             }
             // R34.1: say what did not fit instead of letting the block look complete.
             let omitted = promptMemoryOmitted
@@ -915,6 +1098,10 @@ final class ChatStore {
             parts.append(block)
         }
 
+        if let activeTask {
+            parts.append("# Текущая задача\n" + activeTask.summary)
+        }
+
         if autopilot {
             parts.append("# Autopilot\nThe user disabled tool confirmations. Execute tools immediately without asking for permission. Still refuse: disk formatting, rm -rf on system paths, credential exfiltration, disabling SIP or security settings. Everything else run directly and report the result.")
         }
@@ -928,6 +1115,10 @@ final class ChatStore {
                 ).text)
             }
         }
+
+        // R75: length is an explicit instruction, separate from learned style and from
+        // sampling temperature. The last line wins over a style card.
+        parts.append(Self.answerLengthInstruction(activeAnswerLength ?? answerLength))
 
         return parts.joined(separator: "\n\n")
     }
@@ -1091,7 +1282,10 @@ final class ChatStore {
                         session: trustSession,
                         candidates: trustCandidates,
                         instructions: trustInstructions,
-                        asker: TrustModelAsker(provider: provider, model: model)
+                        asker: TrustModelAsker(provider: provider, model: model),
+                        grants: services.grants,
+                        taskID: runID,
+                        approvals: services.approvals
                     ),
                     autopilot: autopilot,
                     auditSession: trustSession
@@ -1100,7 +1294,10 @@ final class ChatStore {
             ),
             catalog: toolCatalog,
             processes: backgroundProcesses,
-            memoryUsage: memoryUsage
+            memoryUsage: memoryUsage,
+            history: services.history,
+            artifacts: services.artifacts,
+            knowledge: services.knowledge
         )
     }
 
@@ -1175,8 +1372,27 @@ final class ChatStore {
         flush()
         // R18.11: a cancelled task cannot be asked between steps, so the GUI guard has
         // to see the stop too — otherwise a queued click still runs after Stop.
+        let cancelledStream = streamTask
         AgentAbortSignal.shared.abort("пользователь остановил ход")
         guiSession.abort("пользователь остановил ход")
+        if let services {
+            let run = runID
+            Task { [weak self] in
+                self?.activeTask = try? await services.tasks.pause(runID: run)
+            }
+        }
+        // R69: cancelling the task revokes every approval it held.
+        if let services {
+            let task = runID
+            services.approvals.clear(taskID: task)
+            Task { try? await services.grants.revoke(taskID: task) }
+            if let occurrence = scheduledOccurrence {
+                scheduledOccurrence = nil
+                Task { try? await services.scheduler.finishOccurrence(
+                    occurrence.id, status: .failed, result: "остановлено пользователем"
+                ) }
+            }
+        }
         streamTask?.cancel()
         commandTask?.cancel()
         streamTask = nil
@@ -1185,9 +1401,9 @@ final class ChatStore {
         for var message in queuedMessages {
             message.state = .cancelled
             messages.append(message)
-            // Kept in storage too: the text must survive a restart even though it was
-            // never sent to the model.
-            persistUser(message.text, attachments: message.attachments)
+            // Kept in storage with an explicit cancelled status: after a restart it must
+            // not read as a request that was executed.
+            persistUser(message, status: "cancelled")
         }
         queuedMessages.removeAll()
         queuedCount = 0
@@ -1200,12 +1416,30 @@ final class ChatStore {
         }
 
         for index in messages.indices where messages[index].state == .streaming {
-            messages[index].state = .complete
+            messages[index].state = .cancelled
             if messages[index].text.isEmpty {
                 messages[index].text = "_Остановлено._"
             }
             for toolIndex in messages[index].tools.indices where messages[index].tools[toolIndex].isRunning {
                 messages[index].tools[toolIndex].isRunning = false
+            }
+            persist(messages[index], status: "cancelled")
+        }
+        // R67: Stop does not cancel an external action that was already sent. Let the
+        // cancelled call settle into `unknown`, then name it instead of leaving the
+        // person with a silent gap.
+        if let services {
+            Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(300))
+                let unknown = (try? await services.operations.pendingUnknown()) ?? []
+                guard !unknown.isEmpty else { return }
+                let list = unknown.prefix(5)
+                    .map { "#\($0.id) \($0.tool)" }
+                    .joined(separator: ", ")
+                self?.notice(
+                    "Остановлено. Исход этих действий неизвестен: \(list). Проверь "
+                    + "файл, процесс или сервис и не повторяй вслепую."
+                )
             }
         }
     }
@@ -1216,7 +1450,7 @@ final class ChatStore {
         queuedCount = queuedMessages.count
         next.state = .complete
         messages.append(next)
-        persistUser(next.text, attachments: next.attachments)
+        persistUser(next)
         start(next.text, attachments: next.attachments)
     }
 
@@ -1238,10 +1472,22 @@ final class ChatStore {
         callID: String,
         name: String,
         arguments: String,
-        output: String,
+        output rawOutput: String,
         isError: Bool,
         in id: UUID
-    ) {
+    ) async {
+        var output = rawOutput
+        // R73: a large result is addressable instead of silently cut to a prefix.
+        if !isError, output.utf8.count > 20_000, let services {
+            if let artifact = try? await services.artifacts.ingest(
+                data: Data(output.utf8), name: "\(name).log", mime: "text/plain",
+                scope: "user", source: "tool:\(name)"
+            ) {
+                output = String(output.prefix(20_000))
+                    + "\n\n[artifact \(artifact.id): \(artifact.bytes) байт; "
+                    + "читай artifact_read с offset/limit]"
+            }
+        }
         guard let index = messages.firstIndex(where: { $0.id == id }) else { return }
         messages[index].exchanges.append(ToolExchange(
             callID: callID,
@@ -1250,6 +1496,43 @@ final class ChatStore {
             output: output,
             isError: isError
         ))
+        // R78: a finished tool exchange is durable immediately, without waiting for the
+        // next prose checkpoint or the end of the turn.
+        persist(messages[index], status: "streaming")
+        // R66: the last confirmed step is a tool result, not a sentence in the answer.
+        // R68: a mutation records a proof; a test records what revision it ran against.
+        if !isError, let services {
+            let run = runID
+            let args = ToolRegistry.decodeArguments(arguments) ?? [:]
+            let path = (args["path"] as? String) ?? (args["to"] as? String)
+            let command = args["command"] as? String
+            if ["fs_write", "edit_file", "apply_patch", "doc_write",
+                "fs_copy", "fs_move"].contains(name), let path {
+                let url = path.hasPrefix("/")
+                    ? URL(fileURLWithPath: path)
+                    : services.workspaceState.url.appendingPathComponent(path)
+                if let data = try? Data(contentsOf: url) {
+                    let digest = SHA256.hash(data: data)
+                        .map { String(format: "%02x", $0) }.joined()
+                    self.activeTask = try? await services.tasks.recordFileChange(
+                        runID: run, path: url.path, sha256: digest
+                    )
+                }
+            }
+            if name == "bash", let command,
+               command.lowercased().contains("test")
+                || command.lowercased().contains("xcodebuild") {
+                let revision = Self.workspaceRevision(services.workspaceState.url)
+                self.activeTask = try? await services.tasks.recordTest(
+                    runID: run, command: command, revision: revision
+                )
+            }
+            Task { [weak self] in
+                self?.activeTask = try? await services.tasks.update(
+                    runID: run, lastStep: "\(name): \(String(output.prefix(120)))"
+                )
+            }
+        }
     }
 
     private func finishTool(
@@ -1319,13 +1602,7 @@ final class ChatStore {
         for toolIndex in messages[index].tools.indices {
             messages[index].tools[toolIndex].isRunning = false
         }
-        persist(
-            .assistant,
-            text: messages[index].text,
-            reasoning: messages[index].reasoning,
-            exchanges: messages[index].exchanges,
-            tools: messages[index].tools
-        )
+        persist(messages[index])
         messages[index].attachments = messages[index].attachments.map { $0.released() }
         return true
     }
@@ -1354,6 +1631,45 @@ final class ChatStore {
 
         settle(id)
         releaseUserAttachments()
+        if let services {
+            let run = runID
+            let answer = messages[index].text
+            let question = answer.trimmingCharacters(in: .whitespacesAndNewlines)
+                .hasSuffix("?")
+            if question {
+                Task { [weak self] in
+                    self?.activeTask = try? await services.tasks.noteAnswer(
+                        question: true, runID: run, next: "ответить на уточнение"
+                    )
+                }
+            } else {
+                let hashes = Self.fileHashes(
+                    for: self.activeTask?.criteria ?? [], workspace: services.workspaceState.url
+                )
+                Task { [weak self] in
+                    let card = try? await services.tasks.evaluate(
+                        runID: run, fileHashes: hashes
+                    )
+                    self?.activeTask = card
+                    if let card, card.status == .partial, let waiting = card.waitingFor {
+                        self?.notice("Не подтверждено: " + waiting)
+                    }
+                    if let occurrence = self?.scheduledOccurrence {
+                        self?.scheduledOccurrence = nil
+                        let status: ScheduleOccurrence.Status
+                        switch card?.status {
+                        case .completed: status = .succeeded
+                        case .cancelled: status = .failed
+                        default: status = .failed
+                        }
+                        try? await services.scheduler.finishOccurrence(
+                            occurrence.id, status: status, taskID: card?.id,
+                            result: card?.evidence ?? card?.waitingFor
+                        )
+                    }
+                }
+            }
+        }
 
         // Keep the in-memory view bounded. Storage keeps everything; a restart restores
         // the tail, so nothing is actually lost. The cap counts what the user sees:
@@ -1478,11 +1794,20 @@ final class ChatStore {
             return
         }
         guard !stored.isEmpty else { return }
+        nextSequence = max(nextSequence, (stored.compactMap(\.sequence).max() ?? 0) + 1)
         guard messages.count <= 1 else { return }
 
         let restored = Self.restore(stored)
         guard !restored.isEmpty else { return }
-        messages = restored
+        queuedMessages = restored.filter { $0.state == .queued }
+        queuedCount = queuedMessages.count
+        messages = restored.filter { $0.state != .queued }
+        if let task = try? await services.tasks.current(), task.status.isActive {
+            activeTask = task
+            notice("Незавершённая задача: \(task.goal). "
+                + (task.nextStep.map { "Дальше: \($0)." } ?? "Скажи «продолжай».")
+                + (task.waitingFor.map { " Ждёт: \($0)." } ?? ""))
+        }
         oldestStoredID = stored.first?.id
         hasMoreHistory = (try? await services.history.hasOlder(than: stored[0].id)) ?? false
 
@@ -1524,14 +1849,22 @@ final class ChatStore {
             guard let role = ChatMessage.Role(rawValue: entry.role), role != .system else { return nil }
             let tools = entry.tools.isEmpty ? Self.syntheticTraces(entry.exchanges) : entry.tools
             if let date = ISO8601DateFormatter().date(from: entry.createdAt) {
+                let state: ChatMessage.State = switch entry.status {
+                case "cancelled", "streaming": .cancelled
+                case "queued": .queued
+                default: .complete
+                }
                 return ChatMessage(
                     role: role,
                     text: entry.text,
                     reasoning: entry.reasoning,
                     tools: tools,
                     exchanges: entry.exchanges,
-                    date: date
-                )
+                    date: date,
+                    state: state,
+                    clientID: entry.clientID,
+                    persistedID: entry.id
+                ).withLogicalSequence(entry.sequence).withReceipt(entry.receipt)
             }
             return ChatMessage(
                 role: role,
@@ -1564,28 +1897,142 @@ final class ChatStore {
         }
     }
 
-    private func persistUser(_ text: String, attachments: [ChatAttachment]) {
-        let files = attachments.map { "\n[файл: \($0.name)]" }.joined()
-        persist(.user, text: text + files, reasoning: nil)
+    private func persistUser(_ message: ChatMessage, status: String = "complete") {
+        let files = message.attachments.map { "\n[файл: \($0.name)]" }.joined()
+        persist(
+            ChatHistoryService.Draft(
+                clientID: message.clientID,
+                runID: runID,
+                role: .user,
+                text: message.text + files,
+                reasoning: nil,
+                status: status,
+                sequence: sequence(for: message.clientID),
+                projectID: self.services?.workspaceState.url.path,
+                receipt: message.memoryReceipt
+            ),
+            clientID: message.clientID
+        )
     }
 
-    private func persist(
-        _ role: ChatMessage.Role,
-        text: String,
-        reasoning: String?,
-        exchanges: [ToolExchange] = [],
-        tools: [ToolTrace] = []
-    ) {
-        guard let services else { return }
-        Task.detached(priority: .utility) {
-            try? await services.history.append(
-                role: role,
-                text: text,
-                reasoning: reasoning,
-                exchanges: exchanges,
-                tools: tools
-            )
+    func persist(_ message: ChatMessage, status: String = "complete") {
+        persist(
+            ChatHistoryService.Draft(
+                clientID: message.clientID,
+                runID: runID,
+                role: message.role,
+                text: message.text,
+                reasoning: message.reasoning,
+                exchanges: message.exchanges,
+                tools: message.tools,
+                status: status,
+                sequence: sequence(for: message.clientID),
+                projectID: self.services?.workspaceState.url.path,
+                receipt: message.memoryReceipt
+            ),
+            clientID: message.clientID
+        )
+    }
+
+    /// R78: the sequence belongs to the message, not to the write attempt. A retry keeps
+    /// its original place even if later rows were already saved.
+    private func sequence(for clientID: String) -> Int64 {
+        if let index = messages.firstIndex(where: { $0.clientID == clientID }),
+           let existing = messages[index].logicalSequence {
+            return existing
         }
+        let next = nextSequence
+        nextSequence += 1
+        if let index = messages.firstIndex(where: { $0.clientID == clientID }) {
+            messages[index].logicalSequence = next
+        }
+        return next
+    }
+
+    /// R78: append-style confirmation. The bubble is `pending` until SQLite returns an
+    /// id; a failure leaves `failed` and is retried on the next write or send.
+    private func persist(_ draft: ChatHistoryService.Draft, clientID: String) {
+        guard let services else { return }
+        markSaveState(clientID, .pending)
+        let previous = writeTail
+        writeTail = Task { [weak self] in
+            await previous?.value
+            do {
+                let id = try await services.history.upsert(draft)
+                self?.markPersisted(clientID, id: id)
+            } catch {
+                self?.markSaveFailed(clientID, error: error)
+            }
+        }
+    }
+
+    /// Awaits every queued write. Compaction uses this so its durable boundary never
+    /// points at a row that only exists in memory.
+    func flushPersistence() async {
+        await writeTail?.value
+    }
+
+    private func markSaveState(_ clientID: String, _ state: ChatMessage.SaveState) {
+        guard let index = messages.firstIndex(where: { $0.clientID == clientID }) else { return }
+        messages[index].saveState = state
+    }
+
+    private func markPersisted(_ clientID: String, id: Int64) {
+        guard let index = messages.firstIndex(where: { $0.clientID == clientID }) else { return }
+        messages[index].persistedID = id
+        messages[index].saveState = .saved
+    }
+
+    private func markSaveFailed(_ clientID: String, error: Error) {
+        guard let index = messages.firstIndex(where: { $0.clientID == clientID }) else { return }
+        messages[index].saveState = .failed
+        Self.logLatency("history write failed client=\(clientID): \(error.localizedDescription)")
+    }
+
+    /// Safe retry: the client UUID is stable, so re-sending the same row cannot duplicate
+    /// it. Called before a new message, not on a timer that would hammer a failing disk.
+    private func retryUnsavedMessages() {
+        for message in messages where message.saveState == .failed {
+            persist(message, status: message.state == .cancelled ? "cancelled" : "complete")
+        }
+    }
+
+    /// R78: a bounded checkpoint while the answer streams. Tool exchanges are saved as
+    /// soon as they complete; this covers prose between them, at most every two seconds.
+    func checkpointStreaming(_ id: UUID) {
+        guard let index = messages.firstIndex(where: { $0.id == id }),
+              messages[index].state == .streaming else { return }
+        let now = Date()
+        if let lastCheckpointAt, now.timeIntervalSince(lastCheckpointAt) < 2 { return }
+        lastCheckpointAt = now
+        persist(messages[index], status: "streaming")
+    }
+
+    /// R69: the only path from a denied call to a permission. The caller is the UI
+    /// handler for a person's click, not the model.
+    func pendingApprovals() -> [ApprovalRequest] {
+        services?.approvals.pending() ?? []
+    }
+
+    @discardableResult
+    func approve(_ requestID: String) async -> Bool {
+        guard let services, let request = services.approvals.take(requestID) else {
+            return false
+        }
+        do {
+            _ = try await services.grants.issue(
+                taskID: request.taskID, tool: request.tool, action: request.action,
+                target: request.target, workspace: request.workspace,
+                argsFingerprint: request.argsFingerprint, source: "user"
+            )
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    func deny(_ requestID: String) {
+        _ = services?.approvals.take(requestID)
     }
 
     func notice(_ text: String) {
@@ -1593,6 +2040,99 @@ final class ChatStore {
     }
 
     var autopilot = false
+    /// R75: short/balanced/detailed, set from settings; a direct request overrides it.
+    var answerLength = "balanced"
+    /// Per-turn override from the user's own words; storage keeps the setting.
+    var activeAnswerLength: String?
+    /// R75: when the database did not open, never pretend the app is ready.
+    var recoveryMode = false
+
+    static func answerLengthInstruction(_ mode: String) -> String {
+        switch mode {
+        case "short":
+            return "# Длина ответа\nОтвечай кратко: 2–5 предложений, без воды. Если задача требует полноты, полнота важнее краткости."
+        case "detailed":
+            return "# Длина ответа\nПользователь просит подробно: дай полное объяснение или ТЗ, не сокращай ради стиля."
+        default:
+            return "# Длина ответа\nОтвечай по делу; длина — по задаче, без искусственного укорачивания."
+        }
+    }
+
+    /// R68: criteria come from the request, not from what the model happens to do.
+    static func initialCriteria(for text: String) -> [TaskCriterion] {
+        let lower = text.lowercased()
+        var criteria: [TaskCriterion] = []
+        if lower.contains("тест") || lower.contains("test") {
+            criteria.append(TaskCriterion(
+                id: UUID().uuidString, kind: .test, description: "тест",
+                required: true, evidence: nil, verifiedAt: nil, unavailable: false
+            ))
+        }
+        let mutating = ["почини", "исправь", "измени", "добавь", "удали", "обнови",
+                        "переименуй", "создай"]
+        if mutating.contains(where: { lower.contains($0) }) {
+            criteria.append(TaskCriterion(
+                id: UUID().uuidString, kind: .fileChange, description: "изменение файла",
+                required: true, evidence: nil, verifiedAt: nil, unavailable: false
+            ))
+        }
+        let external = ["опубликуй", "оплати", "отправь", "задеплой", "запуши"]
+        if external.contains(where: { lower.contains($0) }) {
+            criteria.append(TaskCriterion(
+                id: UUID().uuidString, kind: .external, description: "внешнее действие",
+                required: true, evidence: nil, verifiedAt: nil, unavailable: false
+            ))
+        }
+        return criteria
+    }
+
+    static func workspaceRevision(_ workspace: URL) -> String {
+        // A cheap revision for test evidence: path+size of the top-level files. File
+        // mutations clear test evidence directly, so this is a second guard.
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: workspace.path))?
+            .sorted() ?? []
+        return SHA256.hash(data: Data(names.joined(separator: "|").utf8))
+            .map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func fileHashes(for criteria: [TaskCriterion], workspace: URL) -> [String: String] {
+        var hashes: [String: String] = [:]
+        for criterion in criteria where criterion.kind == .fileChange {
+            let path = criterion.description
+            let url = path.hasPrefix("/")
+                ? URL(fileURLWithPath: path)
+                : workspace.appendingPathComponent(path)
+            if let data = try? Data(contentsOf: url) {
+                hashes[url.path] = SHA256.hash(data: data)
+                    .map { String(format: "%02x", $0) }.joined()
+            }
+        }
+        return hashes
+    }
+
+    static func isReplacement(_ text: String) -> Bool {
+        let lower = text.lowercased().trimmingCharacters(in: .whitespaces)
+        return lower.hasPrefix("стоп") || lower.contains("вместо ")
+            || lower.hasPrefix("stop")
+    }
+
+    static func isContinuation(_ text: String) -> Bool {
+        let lower = text.lowercased().trimmingCharacters(in: .whitespaces)
+        return lower.hasPrefix("продолжай") || lower == "continue"
+            || lower.hasPrefix("продолжи")
+    }
+
+    /// A direct word beats the stored profile for this turn.
+    func effectiveAnswerLength(for text: String) -> String {
+        let lower = text.lowercased()
+        if lower.contains("подробно") || lower.contains("детально") || lower.contains("полное тз") {
+            return "detailed"
+        }
+        if lower.contains("кратко") || lower.contains("коротко") {
+            return "short"
+        }
+        return answerLength
+    }
     /// Money spent so far in the provider's currency. Zero when no prices are set.
     var spent: Double = 0
 

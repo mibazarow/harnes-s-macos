@@ -6,7 +6,7 @@ struct SettingsView: View {
     @State private var tab = Tab.general
 
     private enum Tab: Hashable {
-        case general, style, providers
+        case general, style, providers, data
     }
 
     var body: some View {
@@ -22,6 +22,10 @@ struct SettingsView: View {
             ProvidersSettingsView(services: services)
                 .tabItem { Label("Провайдеры", systemImage: "server.rack") }
                 .tag(Tab.providers)
+
+            DataSettingsView(services: services)
+                .tabItem { Label("Данные", systemImage: "externaldrive") }
+                .tag(Tab.data)
         }
         // The native settings window sizes itself; a fixed frame breaks it when the
         // system font changes.
@@ -75,6 +79,15 @@ struct GeneralSettingsView: View {
             }
 
             Section {
+                Picker("Длина ответов", selection: $settings.answerLength) {
+                    Text("Кратко").tag("short")
+                    Text("По задаче").tag("balanced")
+                    Text("Подробно").tag("detailed")
+                }
+                .pickerStyle(.segmented)
+                Text("Это инструкция к содержанию, а не sampling temperature. Прямая просьба «подробно» или «кратко» важнее профиля.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 Toggle("Работать без подтверждений", isOn: $settings.autopilot)
                 Text("Инструменты выполняются сразу. Аварийные команды, ломающие систему, блокируются всегда.")
                     .font(.caption)

@@ -106,6 +106,33 @@ final class MemorySupersedeTests: XCTestCase {
         XCTAssertTrue(first.contains("Никогда не читалось"))
     }
 
+    func testSearchDoesNotReturnArchivedOrMergedRecords() async throws {
+        let database = try AppDatabase(inMemory: true)
+        let memory = MemoryService(database: database)
+        let archived = try await memory.add("Зюйдвест хранится в кессоне", importance: 0)
+        let first = try await memory.add("Ксерофитный кактус поливают раз в месяц",
+                                         contentHash: UUID().uuidString)
+        let second = try await memory.add("Ксерофитный кактус поливают раз в два месяца",
+                                          contentHash: UUID().uuidString)
+        let summary = try await memory.merge(ids: [first.id, second.id],
+                                             into: "Кактусы поливают редко")
+
+        let stamp = ISO8601DateFormatter().string(
+            from: Date().addingTimeInterval(-400 * 86_400)
+        )
+        try await database.queue.write { db in
+            try db.execute(sql: "UPDATE memory SET updated_at = ? WHERE id = ?",
+                           arguments: [stamp, archived.id])
+        }
+        _ = try await memory.pruneUnused()
+
+        let archiveHits = try await memory.search("зюйдвест", fallback: false)
+        XCTAssertTrue(archiveHits.isEmpty, "архив не должен находиться поиском")
+        let mergedHits = try await memory.search("поливают", fallback: false)
+        XCTAssertEqual(Set(mergedHits.map(\.id)), [summary.id],
+                       "слитые источники не должны находиться поиском")
+    }
+
     func testSearchDisplayGroupsWithoutDiscardingFactsOrContradictions() {
         func item(_ id: Int64, _ text: String) -> MemoryItem {
             MemoryItem(id: id, scope: "user", content: text, kind: "fact", tags: [],

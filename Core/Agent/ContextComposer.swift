@@ -52,6 +52,9 @@ struct ContextMessage: Sendable, Identifiable {
     let id: Int
     let role: String
     let text: String
+    /// R64: compact structured tool results. They are part of the request but not of
+    /// the assistant's prose, and a summary that ignores them loses what was verified.
+    let extra: String
     let tokens: Int
 
     /// `extra` is content that will be sent but is not part of `text` — tool calls and
@@ -61,16 +64,18 @@ struct ContextMessage: Sendable, Identifiable {
         self.id = id
         self.role = role
         self.text = text
+        self.extra = extra
         self.tokens = TokenEstimator.tokens(in: text)
             + (extra.isEmpty ? 0 : TokenEstimator.tokens(in: extra))
     }
 
     /// Text plus an already measured tool-trace cost. `ChatStore` computes the trace
     /// cost on serialized JSON, which matches what the provider charges.
-    init(id: Int, role: String, text: String, extraTokens: Int) {
+    init(id: Int, role: String, text: String, extraTokens: Int, extra: String = "") {
         self.id = id
         self.role = role
         self.text = text
+        self.extra = extra
         self.tokens = TokenEstimator.jsonTokens(in: text) + extraTokens + 8
     }
 
@@ -80,6 +85,7 @@ struct ContextMessage: Sendable, Identifiable {
         self.id = id
         self.role = role
         self.text = text
+        self.extra = ""
         self.tokens = tokens
     }
 }

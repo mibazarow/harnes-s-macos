@@ -27,18 +27,28 @@ extension ToolRegistry {
             let cwd = resolve(args["cwd"] as? String ?? ".")
             // R30.5: the same guard as `bash` — a start whose answer was lost must not be
             // repeated by a model that never saw the id.
-            let argsHash = OperationLedger.argsHash(command, cwd.path)
+            let identity = OperationLedger.identity(
+                tool: "process_run",
+                argsHash: OperationLedger.argsHash(command),
+                workspace: cwd.path,
+                target: cwd.path
+            )
             var claimID: Int64?
             if let operations {
                 do {
-                    switch try await operations.claim(tool: "process_run", argsHash: argsHash) {
+                    switch try await operations.claim(
+                        tool: "process_run", argsHash: identity,
+                        workspace: cwd.path, target: cwd.path
+                    ) {
                     case .refused(let reason):
                         return .fail(reason)
                     case .allowed(let id):
                         claimID = id
                     }
+                    if let claimID { try await operations.markRunning(claimID) }
                 } catch {
-                    return .fail("Журнал операций недоступен: \(error.localizedDescription)")
+                    return .fail("Журнал операций недоступен, запуск отменён: "
+                        + error.localizedDescription)
                 }
             }
             do {

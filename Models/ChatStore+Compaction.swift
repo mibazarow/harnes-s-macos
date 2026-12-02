@@ -139,7 +139,9 @@ extension ChatStore {
                     )
                 }
                 items.append(ContextMessage(
-                    id: index, role: message.role.rawValue, text: message.text, extraTokens: extraTokens
+                    id: index, role: message.role.rawValue, text: message.text,
+                    extraTokens: extraTokens,
+                    extra: Self.toolTrace(message.exchanges)
                 ))
             }
             guard !items.isEmpty else { return }
@@ -181,9 +183,21 @@ extension ChatStore {
                 id: index,
                 role: message.role.rawValue,
                 text: message.text,
-                extraTokens: extraTokens
+                extraTokens: extraTokens,
+                extra: Self.toolTrace(message.exchanges)
             )
         }
+    }
+
+    /// R64: the summarizer needs the shape of a tool step — operation, status and the
+    /// first meaningful line — not the whole stdout.
+    static func toolTrace(_ exchanges: [ToolExchange]) -> String {
+        exchanges.map { exchange in
+            let status = exchange.isError ? "error" : "ok"
+            let first = exchange.output.split(separator: "\n").first.map(String.init) ?? ""
+            let line = first.count > 120 ? String(first.prefix(120)) + "…" : first
+            return "\(exchange.name) [\(status)] \(line)"
+        }.joined(separator: "\n")
     }
 
     /// The same request measured before tool output is stubbed. Logged as
@@ -245,6 +259,10 @@ extension ChatStore {
         services: AppServices
     ) async -> Bool {
         guard !contextMessages.isEmpty else { return false }
+        if case .denied(let reason) = await services.usage.checkBudget() {
+            notice("История не сжата: " + reason)
+            return false
+        }
         let beforeTokens = promptMessages.reduce(0) { $0 + $1.tokens }
         let summaryBefore = TokenEstimator.tokens(in: checkpointSummary)
 
@@ -263,7 +281,8 @@ extension ChatStore {
                 messages: CompactionService.summarizable(contextMessages),
                 provider: provider,
                 model: model,
-                previousSummary: checkpointSummary.isEmpty ? nil : checkpointSummary
+                previousSummary: checkpointSummary.isEmpty ? nil : checkpointSummary,
+                usage: services.usage
             )
             // User conditions stated mid-session are not always captured by a summary.
             // Keep the newest ones verbatim, within a small budget, before the checkpoint.
@@ -281,12 +300,26 @@ extension ChatStore {
                 item.id >= 0 && item.id < messages.count ? messages[item.id].id : nil
             }
 
-            // B1: the pointer is a message id, the count is a count. Writing the count
-            // into the id field is what let the boundary drift past the end of the
-            // history once the app restarted and rebuilt it from the wrong coordinate.
-            let boundary = try await services.compaction.boundaryID(
-                forCovered: coveredAfter, database: services.database
-            )
+            // R78: the boundary is the stored id of the last folded message, not an
+            // offset derived from UI elements. Save any complete message that is still
+            // only in memory, then wait for the serial writer: an unsaved row must not
+            // become durable coverage.
+            for item in contextMessages where item.id >= 0 && item.id < messages.count {
+                let message = messages[item.id]
+                if message.persistedID == nil, message.state == .complete {
+                    persist(message)
+                }
+            }
+            await flushPersistence()
+            let boundary = contextMessages.reversed().compactMap { item -> Int64? in
+                guard item.id >= 0, item.id < messages.count else { return nil }
+                return messages[item.id].persistedID
+            }.first.map(Int.init) ?? 0
+            guard boundary > 0 else {
+                throw ConfigurationError.invalidArguments(
+                    "Нечего сворачивать: в диапазоне нет сохранённых сообщений."
+                )
+            }
 
             try Task.checkCancellation()
             try await services.compaction.saveCheckpoint(
@@ -342,9 +375,18 @@ extension ChatStore {
         let sources = FactExtraction.userText(from: contextMessages)
         guard !sources.isEmpty else { return }
 
+        // R59: pass persisted message identities so every extracted fact can open
+        // the message it came from.
+        let sourceIDs = Dictionary(uniqueKeysWithValues: contextMessages.compactMap {
+            item -> (Int, String)? in
+            guard item.id >= 0, item.id < messages.count else { return nil }
+            let message = messages[item.id]
+            return (item.id, message.persistedID.map(String.init) ?? message.clientID)
+        })
         do {
             let candidates = try await FactExtractor().extract(
-                messages: contextMessages, provider: provider, model: model
+                messages: contextMessages, sourceIDs: sourceIDs, provider: provider,
+                model: model, usage: services.usage
             )
             guard !candidates.isEmpty else {
                 Self.logLatency("facts_extracted candidates=0")
@@ -361,6 +403,11 @@ extension ChatStore {
             )
         } catch {
             Self.logLatency("facts_extracted failed: \(error.localizedDescription)")
+            // R59: keep repeatable work; the text stays in history, the job keeps only
+            // stable source ids.
+            try? await services.extractionJobs.enqueue(
+                sourceIDs: Array(sourceIDs.values), error: error.localizedDescription
+            )
         }
     }
 
@@ -559,9 +606,14 @@ extension ChatStore {
                     }
                 ))
                 for exchange in message.exchanges {
+                    // R70: provenance is re-applied on replay from the stored result, so
+                    // a restart cannot turn a foreign document into an instruction.
+                    let raw = stubs[exchange.callID] ?? exchange.output
                     history.append(ProviderMessage(
                         role: .tool,
-                        content: stubs[exchange.callID] ?? exchange.output,
+                        content: AgentLoop.guardedToolContent(
+                            raw, tool: exchange.name, isError: exchange.isError
+                        ),
                         toolCallID: exchange.callID
                     ))
                 }
@@ -585,7 +637,12 @@ extension ChatStore {
                 images.append(attachment.data)
             case .text:
                 let body = String(decoding: attachment.data, as: UTF8.self)
-                userText += "\n\n<file name=\"\(attachment.name)\" path=\"\(attachment.path)\">\n\(body.prefix(20_000))\n</file>"
+                // R70: the document is data. Wrapping at ingest means replay and a
+                // restart keep the same provenance.
+                userText += "\n\n" + UntrustedContent.wrap(
+                    String(body.prefix(20_000)),
+                    source: "file \(attachment.name) \(attachment.path)"
+                )
             case .folder:
                 userText += "\n\n[папка: \(attachment.path)]"
             case .other:

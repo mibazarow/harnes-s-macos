@@ -74,6 +74,112 @@ final class FactExtractionTests: XCTestCase {
         XCTAssertEqual(FactExtraction.kind(for: "people"), "person")
     }
 
+    func testVerifiedQuoteCarriesServerProvenance() {
+        let source = FactExtraction.Source(
+            clientID: "message-42", text: "Я живу в Москве, работаю удалённо."
+        )
+        let kept = FactExtraction.verified(
+            [FactExtraction.Candidate(content: "Живёт в Москве",
+                                      quote: "живу в Москве", area: "fact")],
+            against: [source]
+        )
+        let fact = try? XCTUnwrap(kept.first)
+        XCTAssertEqual(fact?.sourceClientID, "message-42")
+        XCTAssertNotNil(fact?.quoteStart)
+        XCTAssertNotNil(fact?.quoteEnd)
+        XCTAssertEqual(fact?.quoteHash, FactExtraction.hash("живу в Москве"))
+        XCTAssertGreaterThan(fact?.quoteEnd ?? 0, fact?.quoteStart ?? 0)
+    }
+
+    func testUnanchoredParaphraseIsDropped() {
+        let source = FactExtraction.Source(clientID: "m", text: "Я не использую Docker.")
+        let kept = FactExtraction.verified(
+            [FactExtraction.Candidate(content: "Пользователь любит Docker",
+                                      quote: "пользователь любит docker", area: "preferences")],
+            against: [source]
+        )
+        XCTAssertTrue(kept.isEmpty, "цитаты, которой нет в источнике, не существует")
+    }
+
+    func testNegationConditionAndThirdPartyAreNotTurnedIntoPreferences() {
+        let sources = [
+            FactExtraction.Source(clientID: "m", text: "Я не использую Docker."),
+            FactExtraction.Source(clientID: "m", text: "Если перенесём на Ubuntu, будет проще."),
+            FactExtraction.Source(clientID: "m", text: "Клиент сказал, что любит короткие ответы.")
+        ]
+        let claims = [
+            FactExtraction.Candidate(content: "Использует Docker", quote: "не использую Docker", area: "preferences"),
+            FactExtraction.Candidate(content: "Перейдёт на Ubuntu", quote: "если перенесём на Ubuntu", area: "fact"),
+            FactExtraction.Candidate(content: "Любит короткие ответы", quote: "клиент сказал, что любит короткие ответы", area: "preferences")
+        ]
+        let kept = FactExtraction.verified(claims, against: sources)
+        XCTAssertTrue(kept.isEmpty, "отрицание/условие/чужая речь не становятся предпочтением")
+    }
+
+    func testMarkerKeptInTheFactIsAccepted() {
+        let source = FactExtraction.Source(clientID: "m", text: "Я не использую Docker.")
+        let kept = FactExtraction.verified(
+            [FactExtraction.Candidate(content: "Не использует Docker",
+                                      quote: "не использую Docker", area: "preferences")],
+            against: [source]
+        )
+        XCTAssertEqual(kept.count, 1)
+    }
+
+    func testLongSourceIsSplitIntoBatchesWithOffsets() {
+        let source = FactExtraction.Source(
+            clientID: "m", text: String(repeating: "а", count: 25_000)
+        )
+        let batches = FactExtraction.batches([source])
+        XCTAssertEqual(batches.count, 2)
+        XCTAssertEqual(batches[1].first?.offset, 20_000)
+    }
+
+    func testMoreThanEightFactsAndAFactAfterTwentyThousandCharacters() async throws {
+        func sse(_ content: String) -> String {
+            let payload: [String: Any] = [
+                "choices": [["delta": ["content": content]]]
+            ]
+            let data = try! JSONSerialization.data(withJSONObject: payload)
+            return String(decoding: data, as: UTF8.self)
+        }
+        func facts(_ prefix: String) -> String {
+            let list = (0..<8).map { index in
+                ["content": "\(prefix) факт \(index)",
+                 "quote": "\(prefix) факт \(index)", "area": "fact"]
+            }
+            let data = try! JSONSerialization.data(withJSONObject: list)
+            return String(decoding: data, as: UTF8.self)
+        }
+        let finish = #"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#
+        let server = try StubSSEServer(responses: [
+            [sse(facts("первый")), finish],
+            [sse(facts("хвостовой")), finish]
+        ])
+        try server.start()
+        defer { server.stop() }
+        let provider = ProviderModel(
+            id: "p", name: "stub", baseURL: server.baseURL, apiKey: "k",
+            models: ["m"], defaultModel: "m", contextWindow: 128_000, isDefault: true
+        )
+        let first = (0..<8).map { "первый факт \($0)" }.joined(separator: ". ")
+        let firstText = first + " " + String(repeating: "а", count: 18_500)
+        let second = String(repeating: "б", count: 1_500)
+            + (0..<8).map { ". хвостовой факт \($0)" }.joined()
+        let candidates = try await FactExtractor().extract(
+            messages: [
+                ContextMessage(id: 0, role: "user", text: firstText),
+                ContextMessage(id: 1, role: "user", text: second)
+            ],
+            sourceIDs: [0: "m1", 1: "m2"],
+            provider: provider,
+            model: "m"
+        )
+        XCTAssertEqual(candidates.count, 16, "больше восьми и хвост после 20k")
+        XCTAssertTrue(candidates.contains { $0.sourceClientID == "m2" })
+        XCTAssertTrue(candidates.contains { ($0.quoteStart ?? 0) >= 1_500 })
+    }
+
     func testExtractionEndToEndSavesVerifiedFacts() async throws {
         let server = try StubSSEServer(chunks: [
             #"{"choices":[{"delta":{"content":"[{\"content\":\"Сервер на Ubuntu\",\"quote\":\"сервер на убунту\",\"area\":\"fact\"}]"}}]}"#,

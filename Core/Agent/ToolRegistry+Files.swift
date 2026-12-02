@@ -106,7 +106,7 @@ extension ToolRegistry {
         // file the agent has not read is exactly the blind write this guard prevents.
         if exists, !appending, let refusal = await requireFreshRead(url) { return refusal }
         try AppPaths.ensureDirectory(url.deletingLastPathComponent())
-        _ = try? await fileSafety?.snapshot(url)
+        if let refusal = await snapshotForMutation(url) { return refusal }
 
         if appending {
             let existed = FileManager.default.fileExists(atPath: url.path)
@@ -296,7 +296,7 @@ extension ToolRegistry {
         }
 
         guard after != before else { return .ok("Изменений нет: \(display(url)) (\(summary))") }
-        _ = try? await fileSafety?.snapshot(url)
+        if let refusal = await snapshotForMutation(url) { return refusal }
         try after.write(to: url, atomically: true, encoding: .utf8)
         await ledger.note(url)
         return .ok("Изменено: \(display(url)) (\(summary))\n"

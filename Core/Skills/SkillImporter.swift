@@ -116,15 +116,23 @@ struct SkillImporter: Sendable {
         }
 
         let manifest = try SkillManifest.parse(text, fallbackName: source.lastPathComponent)
-        let destination = skillDirectory(for: manifest.name)
+        let existingDestination = skillDirectory(for: manifest.name)
 
-        guard source.standardizedFileURL != destination.standardizedFileURL else {
+        guard source.standardizedFileURL != existingDestination.standardizedFileURL else {
             throw ConfigurationError.invalidArguments("Источник совпадает с папкой установки.")
         }
 
-        let prepared = try prepareDestination(name: manifest.name, force: force)
-        try FileManager.default.copyItem(at: source, to: prepared)
-        return record(from: prepared, manifest: manifest, scope: .user)
+        let staging = try prepareStaging(name: manifest.name)
+        defer { try? FileManager.default.removeItem(at: staging) }
+        try FileManager.default.copyItem(at: source, to: staging)
+        // Verify the copy, not the source: a broken copy must not replace a working skill.
+        let stagedManifestURL = staging.appendingPathComponent("SKILL.md")
+        guard let stagedText = try? String(contentsOf: stagedManifestURL, encoding: .utf8) else {
+            throw ConfigurationError.invalidManifest("в staging нет читаемого SKILL.md")
+        }
+        _ = try SkillManifest.parse(stagedText, fallbackName: manifest.name)
+        let destination = try activate(staging, name: manifest.name, force: force)
+        return record(from: destination, manifest: manifest, scope: .user)
     }
 
     private func installFile(_ source: URL, force: Bool) throws -> SkillRecord {
@@ -144,9 +152,12 @@ struct SkillImporter: Sendable {
     /// exactly one SKILL.md in a freshly prepared directory.
     private func installText(_ text: String, fallback: String, force: Bool) throws -> SkillRecord {
         let manifest = try SkillManifest.parse(text, fallbackName: fallback)
-        let destination = try prepareDestination(name: manifest.name, force: force)
-        try AppPaths.ensureDirectory(destination)
-        try text.write(to: destination.appendingPathComponent("SKILL.md"), atomically: true, encoding: .utf8)
+        let staging = try prepareStaging(name: manifest.name)
+        defer { try? FileManager.default.removeItem(at: staging) }
+        try AppPaths.ensureDirectory(staging)
+        try text.write(to: staging.appendingPathComponent("SKILL.md"), atomically: true,
+                       encoding: .utf8)
+        let destination = try activate(staging, name: manifest.name, force: force)
         return record(from: destination, manifest: manifest, scope: .user)
     }
 
@@ -203,16 +214,41 @@ struct SkillImporter: Sendable {
         }
     }
 
-    private func prepareDestination(name: String, force: Bool) throws -> URL {
+    /// R77: build beside the destination, then swap atomically. The old folder is moved
+    /// aside and restored if the swap fails; a bad download cannot destroy a working skill.
+    private func prepareStaging(name: String) throws -> URL {
         try AppPaths.ensureDirectory(userDirectory)
+        let staging = userDirectory.appendingPathComponent(
+            ".staging-\(Self.folderName(for: name))-\(UUID().uuidString)", isDirectory: true
+        )
+        try? FileManager.default.removeItem(at: staging)
+        return staging
+    }
+
+    private func activate(_ staging: URL, name: String, force: Bool) throws -> URL {
         let destination = skillDirectory(for: name)
-        if FileManager.default.fileExists(atPath: destination.path) {
-            guard force else {
-                throw ConfigurationError.alreadyExists(name)
-            }
-            try FileManager.default.removeItem(at: destination)
+        guard !FileManager.default.fileExists(atPath: destination.path) || force else {
+            throw ConfigurationError.alreadyExists(name)
         }
-        return destination
+        let backup = userDirectory.appendingPathComponent(
+            ".backup-\(Self.folderName(for: name))-\(UUID().uuidString)", isDirectory: true
+        )
+        let hadDestination = FileManager.default.fileExists(atPath: destination.path)
+        do {
+            if hadDestination {
+                try FileManager.default.moveItem(at: destination, to: backup)
+            }
+            try FileManager.default.moveItem(at: staging, to: destination)
+            if hadDestination { try? FileManager.default.removeItem(at: backup) }
+            return destination
+        } catch {
+            if !FileManager.default.fileExists(atPath: destination.path),
+               hadDestination,
+               FileManager.default.fileExists(atPath: backup.path) {
+                try? FileManager.default.moveItem(at: backup, to: destination)
+            }
+            throw error
+        }
     }
 
     private func skillDirectory(for name: String) -> URL {
@@ -231,13 +267,17 @@ struct SkillImporter: Sendable {
     }
 
     private func record(from directory: URL, manifest: SkillManifest, scope: SkillScope) -> SkillRecord {
-        SkillRecord(
+        let text = (try? String(contentsOf: directory.appendingPathComponent("SKILL.md"),
+                                encoding: .utf8)) ?? manifest.body
+        return SkillRecord(
             name: manifest.name,
             summary: manifest.summary,
             triggers: manifest.triggers,
             scope: scope,
             directory: directory,
-            enabled: true
+            enabled: true,
+            version: manifest.version,
+            contentHash: SkillManifest.contentHash(text)
         )
     }
 }
