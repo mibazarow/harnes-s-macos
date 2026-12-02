@@ -124,14 +124,6 @@ enum CalendarControl {
         }
     }
 
-    static func requestAccess(_ entity: EKEntityType) async -> Bool {
-        let store = EKEventStore()
-        if entity == .event {
-            return (try? await store.requestFullAccessToEvents()) ?? false
-        }
-        return (try? await store.requestFullAccessToReminders()) ?? false
-    }
-
     static func eventLines(_ events: [EKEvent], limit: Int) -> [String] {
         events.prefix(limit).map { event in
             var line = "\(event.eventIdentifier ?? "-") \(CalendarDates.text(event.startDate))"

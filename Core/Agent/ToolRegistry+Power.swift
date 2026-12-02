@@ -68,7 +68,7 @@ extension ToolRegistry {
             guard index >= 0, index < displays.count else {
                 return .fail("Нет дисплея \(index); всего \(displays.count).")
             }
-            let id = Self.displayID(at: index)
+            let id = DisplayControl.displayID(at: index)
             guard DisplayBrightness.isAvailable, let id else {
                 return .fail("unsupported: DisplayServicesGetBrightness/SetBrightness не найдены. "
                     + "Яркость не изменена.")
@@ -186,15 +186,6 @@ extension ToolRegistry {
         } catch {
             return .fail(error.localizedDescription)
         }
-    }
-
-    static func displayID(at index: Int) -> CGDirectDisplayID? {
-        var count: UInt32 = 0
-        CGGetActiveDisplayList(0, nil, &count)
-        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
-        CGGetActiveDisplayList(count, &ids, &count)
-        guard index >= 0, index < Int(count) else { return nil }
-        return ids[index]
     }
 
     /// By id, by name substring, or the system default for that direction.

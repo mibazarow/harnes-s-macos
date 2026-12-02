@@ -370,14 +370,11 @@ struct TrustCheckInterceptor: ToolInterceptor {
                 argsFingerprint: GrantStore.argsFingerprint(args),
                 summary: Self.summary(tool: call.name, args: args)
             )
-            return Self.refuse(.notCovered)
+            return Self.refuse()
         case .yes(let sourceID, let quote):
             guard let source = Self.source(id: sourceID, quote: quote, in: candidates),
                   TrustCheck.verify(quote: quote, in: source.text) else {
-                return Self.refuse(
-                    .notCovered,
-                    detail: "цитата не найдена в словах пользователя"
-                )
+                return Self.refuse("цитата не найдена в словах пользователя")
             }
             let basis: TrustBasis = source.id == "current" ? .message : .rule
             session.record(tool: call.name, key: key, basis: basis, quote: quote)
@@ -385,41 +382,16 @@ struct TrustCheckInterceptor: ToolInterceptor {
         }
     }
 
-    /// Three different events used to share one sentence. Only "the user did not ask"
-    /// gets the `confirm` hint; a timeout says "try again", and an exhausted quota says
-    /// the check will not run again this turn.
-    enum Refusal {
-        case notCovered
-        case unanswered
-        case quota
-    }
-
     /// `confirm` is the last resort, not a bypass: without it the call is refused with a
     /// reason the model can act on.
-    static func refuse(_ kind: Refusal, detail: String? = nil) -> GuardVerdict {
-        switch kind {
-        case .notCovered:
-            let head = detail ?? "действие не покрыто тем, что пользователь просил"
-            return .deny(
-                reason: "\(head); подтверждение модели (confirm: true) не считается "
-                    + "разрешением — нужно решение пользователя",
-                guidance: "Не повторяй действие вслепую. Сформулируй, что именно собираешься "
-                    + "сделать, и попроси пользователя подтвердить это действие."
-            )
-        case .unanswered:
-            return .deny(
-                reason: "проверка не ответила за 10 с, повтори",
-                guidance: "Это не отказ по существу: повтори тот же вызов. Если проверка "
-                    + "молчит снова, остановись и спроси пользователя."
-            )
-        case .quota:
-            return .deny(
-                reason: "проверка на этот инструмент в этом ходу уже не спрашивается: "
-                    + "исчерпан лимит \(TrustCheckSession.maxCallsPerTurn) вердиктов",
-                guidance: "Останови действие и переформулируй задачу: новый ход начнёт "
-                    + "новый счёт проверок."
-            )
-        }
+    static func refuse(_ detail: String? = nil) -> GuardVerdict {
+        let head = detail ?? "действие не покрыто тем, что пользователь просил"
+        return .deny(
+            reason: "\(head); подтверждение модели (confirm: true) не считается "
+                + "разрешением — нужно решение пользователя",
+            guidance: "Не повторяй действие вслепую. Сформулируй, что именно собираешься "
+                + "сделать, и попроси пользователя подтвердить это действие."
+        )
     }
 
     /// No source id: the server searches every candidate itself, so a model that stays

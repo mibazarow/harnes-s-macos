@@ -127,23 +127,17 @@ struct ToolInterceptorChain: Sendable {
                 return first
             }
         } catch is InterceptorTimeout {
-            log("interceptor_failed name=\(interceptor.name) \(Self.millis(since: started))ms reason=timeout")
+            log("interceptor_failed name=\(interceptor.name) \(Elapsed.millis(since: started))ms reason=timeout")
             return .deny(reason: "перехватчик \(interceptor.name) не ответил за "
                 + "\(Self.plainMillis(interceptor.timeoutOverride ?? timeout)) мс", guidance: nil)
         } catch {
-            log("interceptor_failed name=\(interceptor.name) \(Self.millis(since: started))ms "
+            log("interceptor_failed name=\(interceptor.name) \(Elapsed.millis(since: started))ms "
                 + "reason=\(error)")
             return .deny(reason: "перехватчик \(interceptor.name) упал: \(error)", guidance: nil)
         }
     }
 
     private struct InterceptorTimeout: Error {}
-
-    private static func millis(since start: ContinuousClock.Instant) -> Int {
-        let elapsed = ContinuousClock.now - start
-        return Int(elapsed.components.seconds * 1_000)
-            + Int(elapsed.components.attoseconds / 1_000_000_000_000_000)
-    }
 
     private static func plainMillis(_ timeout: Duration) -> Int {
         let components = timeout.components

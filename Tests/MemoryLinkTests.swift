@@ -4,12 +4,6 @@ import XCTest
 /// R33.1: a query about a person surfaces facts linked to that person, even without a
 /// word in common, and a link never outranks a direct match.
 final class MemoryLinkTests: XCTestCase {
-    func testPersonNameIsTheLongestCapitalisedWord() {
-        XCTAssertEqual(MemoryService.personName("Миха — владелец этого мака"), "Миха")
-        XCTAssertEqual(MemoryService.personName("Сергей Иванов"), "Сергей")
-        XCTAssertNil(MemoryService.personName("просто заметка без имени"))
-    }
-
     func testFactNamingAPersonIsNotLinkedByAGuess() async throws {
         let database = try AppDatabase(inMemory: true)
         let memory = MemoryService(database: database)

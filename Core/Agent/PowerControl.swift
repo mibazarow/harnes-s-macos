@@ -138,11 +138,6 @@ enum AudioHAL {
         )
     }
 
-    private static func object(_ id: AudioObjectID, _ address: inout AudioObjectPropertyAddress,
-                               size: inout UInt32, data: UnsafeMutableRawPointer) -> OSStatus {
-        AudioObjectGetPropertyData(id, &address, 0, nil, &size, data)
-    }
-
     static func defaultDevice(_ selector: AudioObjectPropertySelector) -> AudioDeviceID? {
         var address = address(selector)
         var id = AudioDeviceID(0)

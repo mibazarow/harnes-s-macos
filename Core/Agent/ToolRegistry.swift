@@ -156,9 +156,6 @@ struct ToolRegistry: Sendable {
     let interceptors: ToolInterceptorChain
     /// Shared across turns so `tool_load` stays in effect until the session ends.
     let catalog: ToolCatalogState
-    /// I34: the same call returning the same result twice is a dead end; the third is
-    /// refused before it runs. Shared by value copies of this registry.
-    let repeatGuard: ToolRepeatGuard
     /// R32.3: the stop token, shared with the turn. Long tools subscribe to it.
     let cancel: AgentAbortSignal
     /// R32.3: per-turn count of memory lookups, logged once at the end of the turn.
@@ -193,7 +190,6 @@ struct ToolRegistry: Sendable {
         interceptors: ToolInterceptorChain = ToolInterceptorChain(),
         catalog: ToolCatalogState = ToolCatalogState(),
         processes: BackgroundProcessService? = nil,
-        repeatGuard: ToolRepeatGuard = ToolRepeatGuard(),
         cancel: AgentAbortSignal = .shared,
         memoryUsage: MemoryUsageCounter? = nil,
         history: ChatHistoryService? = nil,
@@ -221,7 +217,6 @@ struct ToolRegistry: Sendable {
         self.skillScope = skillScope
         self.interceptors = interceptors
         self.catalog = catalog
-        self.repeatGuard = repeatGuard
         self.cancel = cancel
         self.memoryUsage = memoryUsage
         self.history = history
@@ -238,19 +233,6 @@ struct ToolRegistry: Sendable {
         "fs_copy", "fs_move", "fs_mkdir", "keyboard", "clipboard", "ui", "mouse",
         "git", "apps", "files"
     ]
-
-    /// Refuses a blind write.
-    ///
-    /// The reference agents require a read before rewriting a file, and require a fresh
-    /// read when the file changed on disk since. Without this an `edit_file` by marker
-    /// is a guess: the agent has no idea what it is replacing.
-    func requireFreshRead(_ url: URL) async -> ToolResult? {
-        // "Read before write" is advice in the prompt now, not a hard refusal. The
-        // ledger still drives the "file changed" warning on fs_read, but a write is no
-        // longer blocked because the model did not read first or read an older version.
-        _ = await ledger.status(of: url)
-        return nil
-    }
 
     /// Unknown MCP servers count as mutating: the base list cannot describe them, and
     /// guessing "read" would let an unknown tool write in plan mode. A server whose
@@ -396,7 +378,6 @@ struct ToolRegistry: Sendable {
                     + "объявленную схему: \(problem). Это ошибка реализации инструмента, "
                     + "а не аргументов.")
             }
-            repeatGuard.record(name: allowed.name, arguments: allowed.arguments, output: result.output)
             catalog.recordUse(allowed.name)
             return await interceptors.after(allowed, result: result, context: context)
         }

@@ -450,7 +450,7 @@ final class ChatStore {
             model: model,
             services: services
         )
-        let prepMs = Self.millis(since: prepStart)
+        let prepMs = Elapsed.millis(since: prepStart)
         let promptChars = history.reduce(0) { $0 + $1.content.count }
         // The system prompt is final only after `buildHistory` has had its chance to
         // compact and rebuild it; hashing earlier would describe a request that was
@@ -518,7 +518,7 @@ final class ChatStore {
                     if Task.isCancelled { break }
                     if !firstTokenLogged {
                         firstTokenLogged = true
-                        Self.logLatency("first_token=\(Self.millis(since: requestStart))ms")
+                        Self.logLatency("first_token=\(Elapsed.millis(since: requestStart))ms")
                     }
                     switch event {
                     case .stepStarted:
@@ -575,7 +575,7 @@ final class ChatStore {
                         )
                         // R30.6: one row per step, reads included. The quote is the
                         // user's own request — trust check (R30.7) is not enabled yet.
-                        do { try await services.actions.record(ActionJournal.Draft(
+                        do { _ = try await services.actions.record(ActionJournal.Draft(
                             sessionID: promptCacheKey,
                             messageID: assistantID.uuidString,
                             step: stepIndex,
@@ -629,7 +629,7 @@ final class ChatStore {
                             spent = totals.cost
                             // R30.6: the model call itself, with its own cost. A local
                             // model has cost 0 and the journal says so instead of "—".
-                            do { try await services.actions.record(ActionJournal.Draft(
+                            do { _ = try await services.actions.record(ActionJournal.Draft(
                                 sessionID: promptCacheKey,
                                 messageID: assistantID.uuidString,
                                 step: stepIndex,
@@ -1331,12 +1331,6 @@ final class ChatStore {
         return guards
     }
 
-    private static func millis(since start: ContinuousClock.Instant) -> Int {
-        let elapsed = ContinuousClock.now - start
-        return Int(elapsed.components.seconds * 1_000)
-            + Int(elapsed.components.attoseconds / 1_000_000_000_000_000)
-    }
-
     /// Kept open between writes: open+seek+close per line was measurable on a long
     /// session. A stat per write keeps the handle honest if the file is rotated or
     /// deleted under us, which is cheaper than reopening every time.
@@ -1380,7 +1374,6 @@ final class ChatStore {
         flush()
         // R18.11: a cancelled task cannot be asked between steps, so the GUI guard has
         // to see the stop too — otherwise a queued click still runs after Stop.
-        let cancelledStream = streamTask
         AgentAbortSignal.shared.abort("пользователь остановил ход")
         guiSession.abort("пользователь остановил ход")
         if let services {
@@ -1396,7 +1389,7 @@ final class ChatStore {
             Task { try? await services.grants.revoke(taskID: task) }
             if let occurrence = scheduledOccurrence {
                 scheduledOccurrence = nil
-                Task { try? await services.scheduler.finishOccurrence(
+                Task { try? services.scheduler.finishOccurrence(
                     occurrence.id, status: .failed, result: "остановлено пользователем"
                 ) }
             }
@@ -1670,7 +1663,7 @@ final class ChatStore {
                         case .cancelled: status = .failed
                         default: status = .failed
                         }
-                        try? await services.scheduler.finishOccurrence(
+                        try? services.scheduler.finishOccurrence(
                             occurrence.id, status: status, taskID: card?.id,
                             result: card?.evidence ?? card?.waitingFor
                         )
@@ -2014,12 +2007,6 @@ final class ChatStore {
         if let lastCheckpointAt, now.timeIntervalSince(lastCheckpointAt) < 2 { return }
         lastCheckpointAt = now
         persist(messages[index], status: "streaming")
-    }
-
-    /// R69: the only path from a denied call to a permission. The caller is the UI
-    /// handler for a person's click, not the model.
-    func pendingApprovals() -> [ApprovalRequest] {
-        services?.approvals.pending() ?? []
     }
 
     @discardableResult

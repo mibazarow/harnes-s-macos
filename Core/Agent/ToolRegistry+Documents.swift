@@ -216,7 +216,6 @@ extension ToolRegistry {
         let output = resolve(path)
         if let refusal = writeGuard(output) { return refusal }
         let exists = FileManager.default.fileExists(atPath: output.path)
-        if exists, let refusal = await requireFreshRead(output) { return refusal }
         try AppPaths.ensureDirectory(output.deletingLastPathComponent())
         // R52: a generated document is a file mutation like any other. Keep a version
         // and build beside the destination, so a failed converter never truncates it.

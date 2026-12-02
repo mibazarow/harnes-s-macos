@@ -113,9 +113,7 @@ enum SpotlightSearch {
     static func line(for item: Item) -> String {
         var parts = [item.path]
         if let size = item.size {
-            parts.append(String(format: "%@", ByteCountFormatter.string(
-                fromByteCount: size, countStyle: .file
-            )))
+            parts.append(ByteCountFormatter.string(fromByteCount: size, countStyle: .file))
         }
         if let modified = item.modified {
             let formatter = DateFormatter()

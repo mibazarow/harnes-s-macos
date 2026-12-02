@@ -20,7 +20,7 @@ struct AppServices: Sendable {
     let skills: SkillsService
     let mcp: MCPService
     let mcpManager: MCPManager
-    /// Session-scoped "read before write" state shared by every turn.
+    /// Session-scoped read timestamps, used by `fs_read` to warn about external changes.
     let fileLedger = FileReadingLedger()
     /// Tool restriction from the last skill read in this session/turn.
     let skillScope = ActiveSkillScope()

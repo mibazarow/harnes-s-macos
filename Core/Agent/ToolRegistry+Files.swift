@@ -99,11 +99,7 @@ extension ToolRegistry {
             : nil
         let url = resolve(path)
         if let refusal = writeGuard(url) { return refusal }
-        let exists = FileManager.default.fileExists(atPath: url.path)
         let appending = Self.bool(args, "append") ?? false
-        // Append is exempt: it cannot destroy what is already there. Overwriting a
-        // file the agent has not read is exactly the blind write this guard prevents.
-        if exists, !appending, let refusal = await requireFreshRead(url) { return refusal }
         try AppPaths.ensureDirectory(url.deletingLastPathComponent())
         if let refusal = await snapshotForMutation(url) { return refusal }
 
@@ -228,7 +224,6 @@ extension ToolRegistry {
         guard FileManager.default.fileExists(atPath: url.path) else {
             return .fail("Файл не найден: \(display(url))")
         }
-        if let refusal = await requireFreshRead(url) { return refusal }
         let before = try String(contentsOf: url, encoding: .utf8)
         let replaceAll = Self.bool(args, "replace_all") ?? false
 

@@ -71,16 +71,6 @@ actor OperationLedger {
             .joined()
     }
 
-    /// Canonical JSON when possible: key order must not change the operation identity.
-    static func canonicalArguments(_ args: [String: Any]) -> String {
-        guard JSONSerialization.isValidJSONObject(args),
-              let data = try? JSONSerialization.data(withJSONObject: args,
-                                                     options: [.sortedKeys]),
-              let text = String(data: data, encoding: .utf8)
-        else { return String(describing: args) }
-        return text
-    }
-
     static func argsHash(_ parts: String...) -> String {
         let material = parts.joined(separator: "\u{1F}")
         return SHA256.hash(data: Data(material.utf8))

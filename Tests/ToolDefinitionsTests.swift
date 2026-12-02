@@ -7,8 +7,21 @@ import XCTest
 /// names no tool, so this test names it instead.
 final class ToolDefinitionsTests: XCTestCase {
     func testNoDuplicateSchemaKeys() {
-        let duplicates = ToolRegistry.duplicateSchemaKeys()
+        let duplicates = Self.duplicateSchemaKeys()
         XCTAssertTrue(duplicates.isEmpty, "Повтор ключа в схеме: \(duplicates.joined(separator: "; "))")
+    }
+
+    /// Names the tool that carries a duplicated schema key: the runtime trap only shows
+    /// `Dictionary.init(dictionaryLiteral:)` and no tool.
+    private static func duplicateSchemaKeys() -> [String] {
+        ToolRegistry.definitions.compactMap { definition in
+            var seen = Set<String>()
+            var duplicated: [String] = []
+            for key in definition.parameters.keys.sorted() where !seen.insert(key).inserted {
+                duplicated.append(key)
+            }
+            return duplicated.isEmpty ? nil : "\(definition.name): \(duplicated.joined(separator: ", "))"
+        }
     }
 
     func testEveryDefinitionHasANameAndSchema() {

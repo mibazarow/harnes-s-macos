@@ -88,13 +88,6 @@ enum AppFont {
         return .custom(family, size: size).weight(weight)
     }
 
-    static func nsMono(_ size: CGFloat, weight: NSFont.Weight = .regular) -> NSFont {
-        if let font = NSFont(name: family, size: size) {
-            return font
-        }
-        return NSFont.monospacedSystemFont(ofSize: size, weight: weight)
-    }
-
     /// The composer's text view follows the interface face.
     static func nsUI(_ size: CGFloat, weight: NSFont.Weight = .regular) -> NSFont {
         if usesMonoInterface, let font = NSFont(name: family, size: size) {

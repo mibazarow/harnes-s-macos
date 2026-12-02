@@ -97,8 +97,8 @@ enum AXBridge {
         var size = CGSize.zero
         var hasPoint = false
         var hasSize = false
-        // Без force-cast: приложение вправе вернуть на месте AXValue что угодно,
-        // и `as!` на этом — падение всего агента из-за одного чужого окна.
+        // Каст только после проверки типа: приложение вправе вернуть на месте AXValue
+        // что угодно, и слепой `as!` — падение всего агента из-за одного чужого окна.
         if let raw = attribute(element, kAXPositionAttribute),
            CFGetTypeID(raw) == AXValueGetTypeID() {
             hasPoint = AXValueGetValue(raw as! AXValue, .cgPoint, &point)

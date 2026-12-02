@@ -30,7 +30,6 @@ extension ToolRegistry {
         guard FileManager.default.fileExists(atPath: url.path) else {
             return .fail("Файл не найден: \(display(url))")
         }
-        if let refusal = await requireFreshRead(url) { return refusal }
 
         let original = try String(contentsOf: url, encoding: .utf8)
         let updated: String

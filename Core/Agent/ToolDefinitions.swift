@@ -205,7 +205,7 @@ extension ToolRegistry {
         ToolDefinition(
             name: "ui",
             exposure: .deferred,
-            description: "AX tree, search, press or focus by path; pixel fallback for canvas and games. Needs Accessibility; System Settings clicks need confirm.",
+            description: "AX tree, search, press or focus by path; pixel fallback for canvas and games. Needs Accessibility; irreversible menu items (erase, format, disable SIP) need confirm.",
             parameters: schema([
                 "action": ["type": "string", "enum": ["tree", "find", "click", "set_value", "focus", "menu_list", "menu_click"]],
                 "app": ["type": "string", "description": "App name or bundle id; default frontmost"],
@@ -221,7 +221,7 @@ extension ToolRegistry {
                 "image": ["type": "string", "description": "find/click: fragment PNG, template match in the window; ambiguous hits are refused"],
                 "window_id": ["type": "integer", "description": "image: window to search, default the app's largest"],
                 "threshold": ["type": "number", "description": "image: match threshold, default 0.85"],
-                "confirm": ["type": "boolean", "description": "Required for System Settings actions"],
+                "confirm": ["type": "boolean", "description": "Required for irreversible menu items (erase, format, disable SIP)"],
                 "verify": ["type": "boolean", "description": "click: compare the element area before/after"],
                 "expect_frontmost": ["type": "string", "description": "Abort if this app is not frontmost; nothing is sent"]
             ], required: ["action"])
@@ -1021,20 +1021,6 @@ extension ToolRegistry {
         )
     ]
 
-
-    /// Fails the first schema literal with a duplicated key instead of trapping inside
-    /// `Dictionary.init(dictionaryLiteral:)`, where the crash log only shows Swift runtime
-    /// internals and names no tool. Run in tests; the check is linear and costs nothing.
-    static func duplicateSchemaKeys() -> [String] {
-        definitions.compactMap { definition in
-            var seen = Set<String>()
-            var duplicated: [String] = []
-            for key in definition.parameters.keys.sorted() where !seen.insert(key).inserted {
-                duplicated.append(key)
-            }
-            return duplicated.isEmpty ? nil : "\(definition.name): \(duplicated.joined(separator: ", "))"
-        }
-    }
 
     private static func schema(_ properties: [String: [String: Any]], required: [String]) -> [String: AnySendable] {
         [

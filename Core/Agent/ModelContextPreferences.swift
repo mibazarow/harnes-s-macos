@@ -81,20 +81,6 @@ enum ModelContextPreferences {
         return value > 0 ? value : nil
     }
 
-    static func setManualWindow(
-        _ value: Int?,
-        providerID: String,
-        model: String,
-        defaults: UserDefaults = .standard
-    ) {
-        let key = manualKey(providerID: providerID, model: model)
-        if let value, value > 0 {
-            defaults.set(value, forKey: key)
-        } else {
-            defaults.removeObject(forKey: key)
-        }
-    }
-
     static func isManual(providerID: String, defaults: UserDefaults = .standard) -> Bool {
         defaults.bool(forKey: manualPrefix + providerID)
     }

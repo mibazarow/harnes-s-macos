@@ -109,6 +109,18 @@ final class MemoryProvenanceTests: XCTestCase {
         XCTAssertEqual(count, 1)
     }
 
+    func testShortDeadlineIsSavedWithoutAFullDate() async throws {
+        let tools = registry(userMessage: "Сертификат действует до 19.10")
+        let result = try await tools.memoryAdd([
+            "text": "Сертификат действует до 19.10",
+            "quote": "сертификат действует до 19.10",
+            "area": "fact"
+        ])
+        XCTAssertFalse(result.isError, result.output)
+        let count = try await memory.count()
+        XCTAssertEqual(count, 1)
+    }
+
     func testUnknownAreaIsRefused() async throws {
         let tools = registry(userMessage: "Запомни это")
         let result = try await tools.memoryAdd([

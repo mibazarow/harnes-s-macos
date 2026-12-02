@@ -2,11 +2,8 @@ import Foundation
 
 /// Remembers which files the agent has actually read, and when.
 ///
-/// Mirrors the file contract of the reference agents: a file must be read before it is
-/// rewritten, and a file that changed on disk after that read must be read again.
-/// Without this, `edit_file` by marker is a blind write — the exact failure mode that
-/// silently corrupts files — and two agents editing the same workspace overwrite each
-/// other. `fs_write append` is exempt: appending cannot destroy content.
+/// A write is no longer refused for an unread or stale file; the ledger exists so
+/// `fs_read` can warn that line numbers may have moved since the last read.
 actor FileReadingLedger {
     struct Stamp: Sendable, Equatable {
         let modified: Date

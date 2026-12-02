@@ -1222,38 +1222,6 @@ actor MemoryService {
         return result
     }
 
-    /// R33.1: after a fact is saved, link it to the people it names. A person record's
-    /// name is the longest capitalised word in its content; the check is deliberately
-    /// simple and local, so it never invents a link the text does not support.
-    func autoLinkPerson(id: Int64, content: String, area: String) throws {
-        guard area != "people" else { return }
-        let people = try database.queue.read { db in
-            try Row.fetchAll(db, sql: """
-                SELECT id, content FROM memory
-                WHERE scope = 'user' AND area = 'people' AND id != ?
-                """, arguments: [id])
-        }
-        let lowercased = content.lowercased()
-        for row in people {
-            let personID: Int64 = row["id"]
-            let personContent: String = row["content"]
-            guard let name = Self.personName(personContent), name.count >= 3 else { continue }
-            if lowercased.contains(name.lowercased()) {
-                try link(id, personID, relation: "about")
-            }
-        }
-    }
-
-    /// The longest word that starts with a capital letter. Good enough for a name in a
-    /// one-line record, and it never matches a pronoun or a lowercase verb.
-    static func personName(_ text: String) -> String? {
-        let words = text.split { !$0.isLetter && $0 != "-" }
-        return words
-            .filter { $0.count >= 3 && $0.first?.isUppercase == true }
-            .max { $0.count < $1.count }
-            .map(String.init)
-    }
-
     /// R34.2: the numbers behind `memory_stats`. Counted from the active records only:
     /// a superseded row is history, not memory.
     func stats(now: Date = Date()) throws -> MemoryStats {
@@ -1626,29 +1594,6 @@ actor MemoryService {
     /// state the same thing, whatever their word order and prepositions.
     static func contentTokens(_ text: String) -> Set<String> {
         tokenSet(text).subtracting(stopwords)
-    }
-
-    /// A record that states the same fact. Equality of content words, not a similarity
-    /// score: see `stopwords` for why a score cannot decide this.
-    private func nearDuplicate(of text: String, scope: String,
-                               workspaceRoot: String? = nil) throws -> MemoryItem? {
-        let incoming = Self.tokenSet(text)
-        guard !incoming.isEmpty else { return nil }
-        let incomingContent = Self.contentTokens(text)
-
-        let candidates = try database.queue.read { db in
-            try Row.fetchAll(db, sql: """
-                SELECT * FROM memory WHERE scope = ?
-                  AND (? IS NULL OR workspace_root = ?)
-                  AND \(Self.activeClause)
-                ORDER BY id DESC LIMIT 400
-                """, arguments: [scope, workspaceRoot, workspaceRoot])
-            .map(Self.item(from:))
-        }
-
-        // Newest first: when several records say the same thing, the merge lands on the
-        // most recent one, so `created_at` does not move backwards.
-        return candidates.first { Self.contentTokens($0.content) == incomingContent }
     }
 
     private static let tokenRegex = try! NSRegularExpression(pattern: "[\\p{L}\\p{N}]+")

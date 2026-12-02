@@ -64,10 +64,7 @@ extension ChatStore {
         messages[index].text += chunk
         if wasEmpty, let started = firstChunkAt {
             firstChunkAt = nil
-            let elapsed = ContinuousClock.now - started
-            let millis = Int(elapsed.components.seconds * 1_000)
-                + Int(elapsed.components.attoseconds / 1_000_000_000_000_000)
-            ChatStore.logLatency("stream first paint \(millis) ms")
+            ChatStore.logLatency("stream first paint \(Elapsed.millis(since: started)) ms")
         }
         // R78: prose checkpoint, gated to one every two seconds.
         checkpointStreaming(messages[index].id)

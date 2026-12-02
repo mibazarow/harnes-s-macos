@@ -151,17 +151,6 @@ actor CompactionService {
         }
     }
 
-    func saveCoveredCount(_ count: Int, database: AppDatabase) throws {
-        try database.queue.write { db in
-            try db.execute(sql: """
-                INSERT INTO chat_state (id, covered_message_count, updated_at) VALUES (1, ?, ?)
-                ON CONFLICT(id) DO UPDATE SET
-                    covered_message_count = excluded.covered_message_count,
-                    updated_at = excluded.updated_at
-                """, arguments: [count, Timestamps.now()])
-        }
-    }
-
     /// B1: the stored id of the `covered`-th message in insertion order — the same
     /// boundary the old count described, expressed as an id. Clamped to the newest id,
     /// so it can never point past the end of the history.
