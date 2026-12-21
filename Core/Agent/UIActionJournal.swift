@@ -44,12 +44,24 @@ final class UIActionJournalInterceptor: ToolInterceptor, @unchecked Sendable {
         _ call: ToolCall, result: ToolResult, context: ToolCallContext
     ) async -> ToolResult {
         guard ["ui", "mouse", "keyboard", "clipboard"].contains(call.name) else { return result }
+        let args = ToolRegistry.decodeArguments(call.arguments) ?? [:]
+        let action = (args["action"] as? String)?.lowercased() ?? ""
+        // F8: the same length-only rule as the action journal; clipboard content that is
+        // read back is described by length too, never copied into the log.
+        let summary = ActionJournal.summary(tool: call.name, args: call.arguments)
+        var head = String(result.output.prefix(200))
+        if call.name == "clipboard" {
+            head = "буфер: \(result.output.count) символов (текст не журналируется)"
+        } else if call.name == "keyboard" || call.name == "ui",
+                  ["type", "set_value", "press"].contains(action) {
+            head = result.isError ? String(result.output.prefix(200)) : "ok"
+        }
         let entry: [String: String] = [
             "at": ISO8601DateFormatter().string(from: Date()),
             "tool": call.name,
-            "args": String(call.arguments.prefix(400)),
+            "args": summary,
             "result": result.isError ? "error" : "ok",
-            "head": String(result.output.prefix(200))
+            "head": head
         ]
         UIActionJournal.append(entry, directory: directory)
         return result

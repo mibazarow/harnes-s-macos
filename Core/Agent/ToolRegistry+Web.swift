@@ -432,6 +432,10 @@ extension ToolRegistry {
     """
 
     func screenshot(_ args: [String: Any]) async throws -> ToolResult {
+        // F5: never capture our own annotation overlay.
+        if AnnotationOverlay.isActiveOverlay {
+            await MainActor.run { AnnotationOverlay.shared.hide(reason: "screenshot") }
+        }
         try AppPaths.ensureDirectory(AppPaths.artifactsDirectory)
         let path: URL
         if let saveTo = args["save_to"] as? String, !saveTo.isEmpty {
@@ -451,6 +455,9 @@ extension ToolRegistry {
         let windowID = Self.screenshotWindowID(args)
 
         // R25.7: a short watch instead of screenshot → sleep → screenshot.
+        func maskAndNote(_ url: URL, windowID: Int?) -> (ok: Bool, warning: String?) {
+            Self.applySecureMask(to: url, args: args, windowID: windowID)
+        }
         if Self.bool(args, "stream") ?? false {
             guard let windowID else {
                 return .fail("stream: нужен window_id или window — поток идёт по окну.")
@@ -473,19 +480,30 @@ extension ToolRegistry {
                 let representation = NSBitmapImageRep(cgImage: image)
                 if let data = representation.representation(using: .png, properties: [:]) {
                     try? data.write(to: path)
+                    let masking = maskAndNote(path, windowID: windowID)
+                    guard masking.ok else {
+                        return .fail(masking.warning ?? "не удалось замаскировать защищённые поля")
+                    }
                     Self.resampleIfNeeded(path, scaleDown: Self.double(args, "scale_down"),
                                           maxHeight: Self.int(args, "max_height"))
                     text += " shot=\(path.path)"
+                    if let warning = masking.warning { text += "\n" + warning }
                 }
             }
             return .ok(text)
         }
         if let windowID, await WindowCapture.capture(windowID: CGWindowID(windowID), to: path) {
+            let masking = maskAndNote(path, windowID: windowID)
+            guard masking.ok else {
+                return .fail(masking.warning ?? "не удалось замаскировать защищённые поля")
+            }
             Self.resampleIfNeeded(path, scaleDown: Self.double(args, "scale_down"),
                                   maxHeight: Self.int(args, "max_height"))
-            return .ok("Скриншот окна (ScreenCaptureKit): \(path.path)\n"
+            var text = "Скриншот окна (ScreenCaptureKit): \(path.path)\n"
                 + "Размер: \(Self.humanSize(FileLines.fileSize(path))). "
-                + "Дальше: image_read(path:) для кропа/сжатия, ocr(path:) для текста.")
+                + "Дальше: image_read(path:) для кропа/сжатия, ocr(path:) для текста."
+            if let warning = masking.warning { text += "\n" + warning }
+            return .ok(text)
         }
 
         var command = "screencapture -x"
@@ -504,10 +522,43 @@ extension ToolRegistry {
         guard status == 0, FileManager.default.fileExists(atPath: path.path) else {
             return .fail("screencapture: \(String(body.prefix(300)))")
         }
+        let masking = maskAndNote(path, windowID: windowID)
+        guard masking.ok else {
+            return .fail(masking.warning ?? "не удалось замаскировать защищённые поля")
+        }
         Self.resampleIfNeeded(path, scaleDown: Self.double(args, "scale_down"),
                               maxHeight: Self.int(args, "max_height"))
-        return .ok("Скриншот: \(path.path)\nРазмер: \(Self.humanSize(FileLines.fileSize(path))). "
-            + "Дальше: image_read(path:) для кропа/сжатия, ocr(path:) для текста.")
+        var text = "Скриншот: \(path.path)\nРазмер: \(Self.humanSize(FileLines.fileSize(path))). "
+            + "Дальше: image_read(path:) для кропа/сжатия, ocr(path:) для текста."
+        if let warning = masking.warning { text += "\n" + warning }
+        return .ok(text)
+    }
+
+    /// F1: masks secure fields (and password manager windows) before the PNG is handed
+    /// to the model. A failed masking deletes the file; the caller reports an error.
+    static func applySecureMask(
+        to url: URL, args: [String: Any], windowID: Int?
+    ) -> (ok: Bool, warning: String?) {
+        guard let image = NSImage(contentsOf: url),
+              let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+            return (true, nil)
+        }
+        var clip: CGRect?
+        if let dict = args["clip"] as? [String: Any],
+           let x = int(dict, "x"), let y = int(dict, "y"),
+           let width = int(dict, "width"), let height = int(dict, "height") {
+            clip = CGRect(x: x, y: y, width: width, height: height)
+        }
+        guard let mask = SecureInput.captureMask(
+            windowID: windowID, clip: clip,
+            imageSize: CGSize(width: cgImage.width, height: cgImage.height)
+        ) else { return (true, nil) }
+        let needsMasking = mask.wholeWindow || !mask.screenRects.isEmpty
+        if needsMasking, !SecureInput.apply(mask, to: url) {
+            try? FileManager.default.removeItem(at: url)
+            return (false, "не удалось замаскировать защищённые поля: файл удалён")
+        }
+        return (true, mask.warning)
     }
 
     static func screenshotWindowID(_ args: [String: Any]) -> Int? {

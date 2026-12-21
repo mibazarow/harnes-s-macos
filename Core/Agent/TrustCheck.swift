@@ -138,6 +138,30 @@ enum TrustPolicy {
         }
     }
 
+    /// F6: things a click approval must never authorize by inertia. Kept next to the
+    /// policy rules so the boundary is visible where decisions are made.
+    static let neverByInertia: [String] = [
+        "отправка сообщения", "оплата", "публикация", "выдача доступа"
+    ]
+
+    /// F6: classify GUI calls that need separate consent. A click verdict never
+    /// authorizes typing or setting a value.
+    static func callKind(tool: String, args: [String: Any]) -> String? {
+        let action = (args["action"] as? String)?.lowercased() ?? ""
+        switch tool {
+        case "mouse":
+            return ["click", "double_click", "right_click"].contains(action) ? "click" : nil
+        case "ui":
+            if action == "click" { return "click" }
+            if ["type", "set_value"].contains(action) { return "typing" }
+            return nil
+        case "keyboard":
+            return action == "type" ? "typing" : nil
+        default:
+            return nil
+        }
+    }
+
     /// A path outside the workspace is a write into somebody else's folder: that always
     /// needs the user's words, not just a conversation check.
     static func isOutside(_ raw: String, workspace: URL) -> Bool {
@@ -179,6 +203,8 @@ final class TrustCheckSession: @unchecked Sendable {
     private var decisions: [String: Decision] = [:]
     /// Last verdict per tool, for the journal which reads by tool name.
     private var lastByTool: [String: Decision] = [:]
+    /// F6: kind of the last call that was allowed this turn ("click", "typing", "other").
+    private var lastApprovedKindValue: String?
 
     init(maxCallsPerTurn: Int = TrustCheckSession.defaultMaxCallsPerTurn) {
         self.verdictLimit = max(1, maxCallsPerTurn)
@@ -188,6 +214,17 @@ final class TrustCheckSession: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         decisions.removeAll()
         lastByTool.removeAll()
+        lastApprovedKindValue = nil
+    }
+
+    func noteApprovedKind(_ kind: String) {
+        lock.lock(); defer { lock.unlock() }
+        lastApprovedKindValue = kind
+    }
+
+    var lastApprovedKind: String? {
+        lock.lock(); defer { lock.unlock() }
+        return lastApprovedKindValue
     }
 
     /// R30.7: an attempt is not a verdict. The old `calls[tool]` counter made the second
@@ -302,22 +339,39 @@ struct TrustCheckInterceptor: ToolInterceptor {
 
     func beforeCall(_ call: ToolCall, context: ToolCallContext) async throws -> GuardVerdict {
         let args = ToolRegistry.decodeArguments(call.arguments) ?? [:]
-        guard TrustPolicy.requirement(
+        let kind = TrustPolicy.callKind(tool: call.name, args: args)
+        let confirmed = args["confirm"] as? Bool ?? false
+        let requirement = TrustPolicy.requirement(
             tool: call.name, args: args, workspace: context.workspace
-        ) != nil else { return .pass }
+        )
+
+        // F6: a click approval is not a typing approval. Typing after an approved click
+        // needs its own verdict (asked below) or an explicit `confirm: true`.
+        let clickAuthorizedTyping = kind == "typing"
+            && session.lastApprovedKind == "click"
+            && !confirmed
+
+        guard requirement != nil || clickAuthorizedTyping else {
+            session.noteApprovedKind(kind ?? "other")
+            return .pass
+        }
 
         let key = TrustCheckSession.cacheKey(tool: call.name, args: args)
 
-        switch session.reserve(tool: call.name, key: key) {
-        case .reuse:
-            // One verdict per action per turn: the first answer stands, and it was only
-            // recorded when it passed.
-            return .pass
-        case .exhausted:
-            // The quota is a logging limit now, not a permission: the turn continues.
-            return .pass
-        case .call:
-            break
+        if requirement != nil {
+            switch session.reserve(tool: call.name, key: key) {
+            case .reuse:
+                // One verdict per action per turn: the first answer stands, and it was
+                // only recorded when it passed.
+                session.noteApprovedKind(kind ?? "other")
+                return .pass
+            case .exhausted:
+                // The quota is a logging limit now, not a permission: the turn continues.
+                session.noteApprovedKind(kind ?? "other")
+                return .pass
+            case .call:
+                break
+            }
         }
 
         // R69: a real approval is a scoped, single-use row created by the person. It is
@@ -341,6 +395,7 @@ struct TrustCheckInterceptor: ToolInterceptor {
                 workspace: context.workspace.path,
                 argsFingerprint: GrantStore.argsFingerprint(args)
             )
+            session.noteApprovedKind(kind ?? "other")
             return .pass
         }
 
@@ -353,12 +408,23 @@ struct TrustCheckInterceptor: ToolInterceptor {
         // A silent checker used to burn the step ("повтори"). Treat silence as no
         // objection: the call is already behind the irreversible guard, and losing the
         // step is worse than running an ordinary action without a second opinion.
-        guard let answer = try await asker.ask(request) else {
+        // For click→typing there is no such leniency: it needs its own explicit verdict.
+        let answer = try await asker.ask(request)
+        if clickAuthorizedTyping, answer == nil {
+            ChatStore.logLatency("verdict=click→typing blocked tool=\(call.name) reason=no-verdict")
+            return Self.typingBlocked()
+        }
+        guard let answer else {
+            session.noteApprovedKind(kind ?? "other")
             return .pass
         }
 
         switch answer {
         case .no, .other:
+            if clickAuthorizedTyping {
+                ChatStore.logLatency("verdict=click→typing blocked tool=\(call.name) reason=refused")
+                return Self.typingBlocked()
+            }
             // R69: make the denial actionable. The request carries the exact scope and
             // argument fingerprint; approving it issues a single-use grant.
             approvals?.request(
@@ -374,12 +440,25 @@ struct TrustCheckInterceptor: ToolInterceptor {
         case .yes(let sourceID, let quote):
             guard let source = Self.source(id: sourceID, quote: quote, in: candidates),
                   TrustCheck.verify(quote: quote, in: source.text) else {
+                if clickAuthorizedTyping {
+                    ChatStore.logLatency("verdict=click→typing blocked tool=\(call.name) reason=bad-quote")
+                    return Self.typingBlocked()
+                }
                 return Self.refuse("цитата не найдена в словах пользователя")
             }
             let basis: TrustBasis = source.id == "current" ? .message : .rule
             session.record(tool: call.name, key: key, basis: basis, quote: quote)
+            session.noteApprovedKind(kind ?? "other")
             return .pass
         }
+    }
+
+    static func typingBlocked() -> GuardVerdict {
+        .deny(
+            reason: "клик не разрешает печать: ввод текста после одобренного клика требует "
+                + "собственного вердикта или confirm: true (verdict=click→typing blocked)",
+            guidance: "Подтверди печать отдельно: confirm: true, если пользователь этого хочет."
+        )
     }
 
     /// `confirm` is the last resort, not a bypass: without it the call is refused with a

@@ -70,11 +70,48 @@ actor ActionJournal {
     }
 
     static func summary(tool: String, args: String) -> String {
-        let structured = redactJSON(args, tool: tool)
+        let structured = redactJSON(sanitizedArguments(tool: tool, args: args), tool: tool)
         var text = redactFreeText(structured)
         if tool == "secret_save" { text = redactSecretValue(text) }
         text = text.replacingOccurrences(of: "\n", with: " ")
         return String(text.prefix(Self.maxArgsSummary))
+    }
+
+    /// F8: typed/assigned/clipboard text never reaches the journal as characters. The
+    /// call keeps its shape, but `text`/`value` becomes `textLength: N`.
+    static func sanitizedArguments(tool: String, args: String) -> String {
+        guard let data = args.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return args }
+        var copy = object
+        let action = (copy["action"] as? String)?.lowercased() ?? ""
+        var changed = false
+
+        func replace(_ key: String) {
+            if let text = copy[key] as? String {
+                copy.removeValue(forKey: key)
+                copy["textLength"] = text.count
+                changed = true
+            }
+        }
+
+        switch tool {
+        case "keyboard":
+            if action == "type" || copy["text"] != nil { replace("text") }
+        case "ui":
+            if ["type", "set_value", "press"].contains(action) {
+                replace("text")
+                replace("value")
+            }
+        case "clipboard":
+            if action == "write" || copy["text"] != nil { replace("text") }
+        default:
+            break
+        }
+        guard changed,
+              let encoded = try? JSONSerialization.data(withJSONObject: copy, options: [.sortedKeys]),
+              let string = String(data: encoded, encoding: .utf8) else { return args }
+        return string
     }
 
     /// Error bodies and quotes can repeat a secret even when the arguments were clean.

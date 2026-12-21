@@ -11,6 +11,7 @@ final class AppSettings {
         static let compactionThresholdPercent = "compactionThresholdPercent"
         static let autopilot = "autopilot"
         static let answerLength = "answerLength"
+        static let dryRunGUI = "dryRunGUI"
     }
 
     private let defaults: UserDefaults
@@ -40,6 +41,11 @@ final class AppSettings {
         didSet { defaults.set(autopilot, forKey: Key.autopilot) }
     }
 
+    /// F4: show what mouse/keyboard/UI calls would do without posting any event.
+    var dryRunGUI: Bool {
+        didSet { defaults.set(dryRunGUI, forKey: Key.dryRunGUI) }
+    }
+
     /// R75: brevity is a content instruction, not sampling temperature.
     var answerLength: String {
         didSet { defaults.set(answerLength, forKey: Key.answerLength) }
@@ -67,6 +73,7 @@ final class AppSettings {
         let storedThreshold = defaults.double(forKey: Key.compactionThresholdPercent)
         self.compactionThresholdPercent = storedThreshold > 0 ? storedThreshold : 80
         self.autopilot = defaults.bool(forKey: Key.autopilot)
+        self.dryRunGUI = defaults.bool(forKey: Key.dryRunGUI)
         self.answerLength = defaults.string(forKey: Key.answerLength) ?? "balanced"
         self.mainModel = defaults.string(forKey: ModelSelection.mainModelKey) ?? ""
     }

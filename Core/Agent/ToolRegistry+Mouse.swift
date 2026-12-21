@@ -7,7 +7,16 @@ extension ToolRegistry {
     func mouseTool(_ args: [String: Any]) -> ToolResult {
         guard InputAccess.isTrusted else { return .fail(InputAccess.refusal) }
         let action = (args["action"] as? String)?.lowercased() ?? ""
-        guard let x = Self.int(args, "x"), let y = Self.int(args, "y") else {
+        var rawX = Self.int(args, "x")
+        var rawY = Self.int(args, "y")
+        // `scroll` has no coordinates in the one-line command language: it scrolls
+        // wherever the pointer currently is.
+        if action == "scroll", rawX == nil || rawY == nil {
+            let location = CGEvent(source: nil)?.location ?? .zero
+            rawX = Int(location.x)
+            rawY = Int(location.y)
+        }
+        guard let x = rawX, let y = rawY else {
             return .fail("x и y обязательны (точки экрана, не пиксели снимка).")
         }
         let point = CGPoint(x: x, y: y)
@@ -21,13 +30,26 @@ extension ToolRegistry {
             let button: CGMouseButton = action == "right_click" ? .right : .left
             let down: CGEventType = action == "right_click" ? .rightMouseDown : .leftMouseDown
             let up: CGEventType = action == "right_click" ? .rightMouseUp : .leftMouseUp
+            let verifyRect = CGRect(x: point.x - 24, y: point.y - 24, width: 48, height: 48)
+            let before = CGPreflightScreenCaptureAccess()
+                ? ScreenshotVerify.capture(rect: verifyRect, tag: "mouse-before") : nil
+            let beforeData = before.flatMap { try? Data(contentsOf: $0) }
             CGWarpMouseCursorPosition(point)
             let clicks = action == "double_click" ? 2 : 1
             for index in 1...clicks {
                 Self.postMouse(down, at: point, button: button, clickCount: index)
                 Self.postMouse(up, at: point, button: button, clickCount: index)
             }
-            return .ok("\(action) в \(x),\(y).")
+            var hint = ""
+            if beforeData != nil {
+                Thread.sleep(forTimeInterval: 0.25)
+                if let after = ScreenshotVerify.capture(rect: verifyRect, tag: "mouse-after"),
+                   let afterData = try? Data(contentsOf: after),
+                   let beforeData, !ScreenshotVerify.changed(before: beforeData, after: afterData) {
+                    hint = "\nverify: changed=false\nвозможен промах: попробуй `ui zoom` вокруг точки."
+                }
+            }
+            return .ok("\(action) в \(x),\(y)." + hint)
         case "drag":
             guard let toX = Self.int(args, "to_x"), let toY = Self.int(args, "to_y") else {
                 return .fail("Для drag нужны to_x и to_y.")
@@ -54,6 +76,7 @@ extension ToolRegistry {
                                       wheelCount: 2, wheel1: Int32(dy), wheel2: Int32(dx), wheel3: 0)
             else { return .fail("Не удалось собрать событие прокрутки.") }
             CGWarpMouseCursorPosition(point)
+            InputObserver.markAgentEvent(event)
             event.post(tap: .cghidEventTap)
             return .ok("Прокрутка dx=\(dx) dy=\(dy) в \(x),\(y).")
         default:
@@ -67,6 +90,7 @@ extension ToolRegistry {
               let event = CGEvent(mouseEventSource: source, mouseType: type,
                                   mouseCursorPosition: point, mouseButton: button) else { return }
         event.setIntegerValueField(.mouseEventClickState, value: Int64(clickCount))
+        InputObserver.markAgentEvent(event)
         event.post(tap: .cghidEventTap)
     }
 }

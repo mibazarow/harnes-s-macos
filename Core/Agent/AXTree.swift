@@ -13,6 +13,8 @@ struct AXNode: Sendable, Equatable {
     var enabled: Bool
     var path: [Int]
     var children: [AXNode]
+    /// F1: password/secure text field. Its value is never rendered or searched.
+    var isSecure: Bool = false
 
     var center: CGPoint? {
         guard let position, let size else { return nil }
@@ -25,8 +27,12 @@ struct AXNode: Sendable, Equatable {
         guard budget > 0 else { return [] }
         budget -= 1
         var text = "\(String(repeating: "  ", count: depth))\(path.description) \(role)"
+        if isSecure {
+            text += " value=••••"
+        } else if !value.isEmpty {
+            text += " value=\(value.prefix(80))"
+        }
         if !title.isEmpty { text += " «\(title)»" }
-        if !value.isEmpty { text += " value=\(value.prefix(80))" }
         if !identifier.isEmpty { text += " #\(identifier)" }
         if let position, let size {
             text += " \(Int(position.x)),\(Int(position.y)) \(Int(size.width))×\(Int(size.height))"
@@ -55,7 +61,8 @@ struct AXNode: Sendable, Equatable {
     }
 
     private func isMatch(_ query: String, regex: Bool) -> Bool {
-        let fields = [role, title, value, identifier]
+        // F1: a secure field's value is not indexed; only its role, title, id.
+        let fields = isSecure ? [role, title, identifier] : [role, title, value, identifier]
         if regex {
             guard let expression = try? NSRegularExpression(pattern: query, options: [.caseInsensitive]) else {
                 return false
@@ -126,12 +133,16 @@ enum AXBridge {
         }
         let role = string(element, kAXRoleAttribute)
         let title = string(element, kAXTitleAttribute)
-        let value = string(element, kAXValueAttribute)
+        let isSecure = SecureInput.isSecure(element: element)
+        // Never keep the password in the snapshot at all, even if a caller later
+        // reads the node directly instead of `lines`.
+        let value = isSecure ? "" : string(element, kAXValueAttribute)
         let identifier = string(element, kAXIdentifierAttribute)
         let enabled = (attribute(element, kAXEnabledAttribute) as? Bool) ?? true
         var node = AXNode(
             role: role, title: title, value: value, identifier: identifier,
-            position: nil, size: nil, enabled: enabled, path: path, children: []
+            position: nil, size: nil, enabled: enabled, path: path, children: [],
+            isSecure: isSecure
         )
         if let frame = frame(element) {
             node.position = frame.0

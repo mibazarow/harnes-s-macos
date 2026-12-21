@@ -92,6 +92,10 @@ struct GeneralSettingsView: View {
                 Text("Инструменты выполняются сразу. Аварийные команды, ломающие систему, блокируются всегда.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                Toggle("Пробный прогон мыши и клавиатуры", isOn: $settings.dryRunGUI)
+                Text("Клики, ввод и меню только показываются планом и не выполняются. Это не режим плана: он отключает правку файлов и команды, а пробный прогон — только события ввода.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             } header: {
                 Text("Агент")
             }

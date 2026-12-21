@@ -205,9 +205,9 @@ extension ToolRegistry {
         ToolDefinition(
             name: "ui",
             exposure: .deferred,
-            description: "AX tree, search, press or focus by path; pixel fallback for canvas and games. Needs Accessibility; irreversible menu items (erase, format, disable SIP) need confirm.",
+            description: "AX tree, search, press or focus by path; pixel fallback for canvas and games; zoom shows an enlarged crop, highlight overlays a rectangle. Needs Accessibility; irreversible menu items (erase, format, disable SIP) need confirm. Если цель меньше ~20 pt или их несколько рядом — сначала `ui zoom`, потом клик.",
             parameters: schema([
-                "action": ["type": "string", "enum": ["tree", "find", "click", "set_value", "focus", "menu_list", "menu_click"]],
+                "action": ["type": "string", "enum": ["tree", "find", "click", "set_value", "focus", "menu_list", "menu_click", "screenshot", "zoom", "highlight"]],
                 "app": ["type": "string", "description": "App name or bundle id; default frontmost"],
                 "pid": ["type": "integer"],
                 "depth": ["type": "integer", "description": "tree depth, default 3, max 8"],
@@ -223,7 +223,13 @@ extension ToolRegistry {
                 "threshold": ["type": "number", "description": "image: match threshold, default 0.85"],
                 "confirm": ["type": "boolean", "description": "Required for irreversible menu items (erase, format, disable SIP)"],
                 "verify": ["type": "boolean", "description": "click: compare the element area before/after"],
-                "expect_frontmost": ["type": "string", "description": "Abort if this app is not frontmost; nothing is sent"]
+                "expect_frontmost": ["type": "string", "description": "Abort if this app is not frontmost; nothing is sent"],
+                "x": ["type": "integer", "description": "zoom/highlight: screen point"],
+                "y": ["type": "integer"],
+                "w": ["type": "integer", "description": "zoom/highlight rectangle width"],
+                "h": ["type": "integer"],
+                "radius": ["type": "integer", "description": "zoom around x,y instead of w,h; default 120 pt"],
+                "label": ["type": "string", "description": "highlight label"]
             ], required: ["action"])
         ),
         ToolDefinition(
@@ -235,7 +241,7 @@ extension ToolRegistry {
         ToolDefinition(
             name: "mouse",
             exposure: .deferred,
-            description: "Move, click, drag or scroll the pointer in screen points. Needs the Accessibility grant.",
+            description: "Move, click, drag or scroll the pointer in screen points. Needs the Accessibility grant. Если цель меньше ~20 pt или их несколько рядом — сначала `ui zoom`, потом клик.",
             parameters: schema([
                 "action": ["type": "string", "enum": ["move", "click", "double_click", "right_click", "drag", "scroll"]],
                 "x": ["type": "integer"], "y": ["type": "integer"],
@@ -244,7 +250,7 @@ extension ToolRegistry {
                 "dx": ["type": "integer", "description": "scroll pixels"],
                 "dy": ["type": "integer"],
                 "expect_frontmost": ["type": "string", "description": "Abort if this app is not frontmost"]
-            ], required: ["action", "x", "y"])
+            ], required: ["action"])
         ),
         ToolDefinition(
             name: "files",
@@ -298,8 +304,17 @@ extension ToolRegistry {
                 "text": ["type": "string", "description": "For type"],
                 "key": ["type": "string", "description": "return, tab, escape, arrows, f1-f12"],
                 "combo": ["type": "string", "description": "cmd+shift+4, ctrl+alt+delete"],
-                "expect_frontmost": ["type": "string", "description": "Abort if this app is not frontmost"]
+                "expect_frontmost": ["type": "string", "description": "Abort if this app is not frontmost"],
+                "confirm": ["type": "boolean", "description": "Required for type into a secure password field"]
             ], required: ["action"])
+        ),
+        ToolDefinition(
+            name: "macro",
+            exposure: .deferred,
+            description: "Play back a short script of mouse/keyboard/UI steps: click 640,400 | dclick X,Y | rclick X,Y | move X,Y | drag X1,Y1 X2,Y2 | scroll DX DY | type \"текст\" | key cmd+z x3 | wait 0.5 | highlight X,Y,W,H, one per line, max 20 steps. Every step goes through the same guards as a direct call (dry-run, human takeover, secure fields).",
+            parameters: schema([
+                "script": ["type": "string", "description": "Commands, one per line"]
+            ], required: ["script"])
         ),
         ToolDefinition(
             name: "system",

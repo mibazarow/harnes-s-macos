@@ -17,6 +17,7 @@ enum WindowCapture {
     /// one, and the caller already reports the fallback's error.
     @available(macOS 14.0, *)
     static func capture(windowID: CGWindowID, to path: URL) async -> Bool {
+        guard !AnnotationOverlay.isOverlayWindowID(Int(windowID)) else { return false }
         guard let image = await frame(windowID: windowID) else { return false }
         let representation = NSBitmapImageRep(cgImage: image)
         guard let data = representation.representation(using: .png, properties: [:]) else {
@@ -34,6 +35,7 @@ enum WindowCapture {
     /// both use the same pixels and the same grant.
     @available(macOS 14.0, *)
     static func frame(windowID: CGWindowID) async -> CGImage? {
+        guard !AnnotationOverlay.isOverlayWindowID(Int(windowID)) else { return nil }
         do {
             let content = try await SCShareableContent.excludingDesktopWindows(
                 false, onScreenWindowsOnly: false

@@ -64,4 +64,11 @@ enum Tuning {
 
     /// A closed task longer than this is folded into the checkpoint at its boundary.
     static let taskBoundarySummaryMessages = 40
+
+    /// F2: one jittery trackpad move is not "the person took over". Activity is a key or
+    /// button press, or more than this many points of pointer movement in one series.
+    static let humanTakeoverMoveDistance: CGFloat = 12
+
+    /// F5: how long `ui highlight` stays on screen before auto-dismissing.
+    static let annotationSeconds: TimeInterval = 6
 }

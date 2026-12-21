@@ -1295,7 +1295,8 @@ final class ChatStore {
                         approvals: services.approvals
                     ),
                     autopilot: autopilot,
-                    auditSession: trustSession
+                    auditSession: trustSession,
+                    dryRunGUI: dryRunGUI
                 ),
                 log: { line in ChatStore.logLatency(line) }
             ),
@@ -1314,13 +1315,19 @@ final class ChatStore {
         gui: GUIControlGuardInterceptor,
         trust: TrustCheckInterceptor,
         autopilot: Bool,
-        auditSession: TrustCheckSession
+        auditSession: TrustCheckSession,
+        dryRunGUI: Bool = false,
+        secureInput: SecureInputGuardInterceptor = SecureInputGuardInterceptor(),
+        humanTakeover: HumanTakeoverGuardInterceptor = HumanTakeoverGuardInterceptor()
     ) -> [any ToolInterceptor] {
         // Only irreversible actions are refused. The argument nudge, browser page
         // blacklist and UI rate limit were removed: they blocked legitimate work and
         // the model can recover from a bad tool choice on its own.
+        // F1: secure input gate sits right after SystemUIGuard. F2/F4 are other layers
+        // of the same chain, never new policies in AgentLoop.
         var guards: [any ToolInterceptor] = [
-            IrreversibleGuard(), SystemUIGuardInterceptor(), gui
+            IrreversibleGuard(), SystemUIGuardInterceptor(), secureInput,
+            DryRunInterceptor(enabled: dryRunGUI), humanTakeover, gui
         ]
         if autopilot {
             guards.append(AutopilotAuditInterceptor(session: auditSession) as any ToolInterceptor)
@@ -2035,6 +2042,8 @@ final class ChatStore {
     }
 
     var autopilot = false
+    /// F4: mouse/keyboard/UI calls are shown as a plan instead of executed.
+    var dryRunGUI = false
     /// R75: short/balanced/detailed, set from settings; a direct request overrides it.
     var answerLength = "balanced"
     /// Per-turn override from the user's own words; storage keeps the setting.

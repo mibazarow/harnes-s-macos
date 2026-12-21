@@ -309,6 +309,15 @@ struct AgentLoop: Sendable {
     }
 
     static func runCalls(_ calls: [ToolCall], registry: ToolRegistry) async -> [ToolResult?] {
+        // F4: a multi-call step in dry-run is shown as one numbered plan; none of the
+        // calls execute, so no click or keystroke leaves the process.
+        if calls.count > 1, let plan = registry.dryRunBatchPlan(calls) {
+            let lines = plan.split(separator: "\n").map(String.init)
+            return calls.indices.map { index in
+                let head = index == 0 ? "План шага (dry run), ничего не выполнено:\n" : ""
+                return .ok(head + (index < lines.count ? lines[index] : ""))
+            }
+        }
         var results = [ToolResult?](repeating: nil, count: calls.count)
         var index = 0
         while index < calls.count {

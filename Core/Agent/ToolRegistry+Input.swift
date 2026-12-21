@@ -27,6 +27,10 @@ extension ToolRegistry {
             guard let text = args["text"] as? String, !text.isEmpty else {
                 return .fail("text обязателен")
             }
+            if SecureInput.focusedElementIsSecure() == true,
+               !(Self.bool(args, "confirm") ?? false) {
+                return .fail("это парольное поле, повтори с confirm: true")
+            }
             guard Self.typeText(text) else { return .fail("Не удалось отправить текст.") }
             return .ok("Набрано \(text.count) символов.")
         case "combo":
@@ -59,6 +63,8 @@ extension ToolRegistry {
             }
             down.keyboardSetUnicodeString(stringLength: units.count, unicodeString: &units)
             up.keyboardSetUnicodeString(stringLength: units.count, unicodeString: &units)
+            InputObserver.markAgentEvent(down)
+            InputObserver.markAgentEvent(up)
             down.post(tap: .cghidEventTap)
             up.post(tap: .cghidEventTap)
         }
@@ -73,6 +79,8 @@ extension ToolRegistry {
         }
         down.flags = combo.flags
         up.flags = combo.flags
+        InputObserver.markAgentEvent(down)
+        InputObserver.markAgentEvent(up)
         down.post(tap: .cghidEventTap)
         up.post(tap: .cghidEventTap)
     }

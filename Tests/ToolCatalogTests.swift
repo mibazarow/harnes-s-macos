@@ -13,8 +13,8 @@ final class ToolCatalogTests: XCTestCase {
     }
 
     func testAllToolsAreStillDefined() {
-        XCTAssertEqual(ToolRegistry.definitions.count, 87)
-        XCTAssertEqual(Set(ToolRegistry.definitions.map(\.name)).count, 87)
+        XCTAssertEqual(ToolRegistry.definitions.count, 88)
+        XCTAssertEqual(Set(ToolRegistry.definitions.map(\.name)).count, 88)
     }
 
     func testDeferredToolIsCompactUntilLoaded() async throws {

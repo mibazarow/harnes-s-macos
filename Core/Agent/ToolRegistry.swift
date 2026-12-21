@@ -230,7 +230,7 @@ struct ToolRegistry: Sendable {
         "git_commit", "git_stash",
         "bash", "schedule_add", "schedule_remove", "memory_add", "memory_forget", "secret_save",
         "skill_install", "skill_remove", "index_workspace", "todowrite", "process", "app_script",
-        "fs_copy", "fs_move", "fs_mkdir", "keyboard", "clipboard", "ui", "mouse",
+        "fs_copy", "fs_move", "fs_mkdir", "keyboard", "clipboard", "ui", "mouse", "macro",
         "git", "apps", "files"
     ]
 
@@ -352,6 +352,11 @@ struct ToolRegistry: Sendable {
         if let reason = cancel.current {
             return .fail("аварийный стоп: \(reason). Ход остановлен, действие не выполнено.")
         }
+        // F5: the annotation belongs to one visual moment and disappears before the next
+        // tool call, so it never lingers over later screenshots or actions.
+        if AnnotationOverlay.isActiveOverlay {
+            await MainActor.run { AnnotationOverlay.shared.hide(reason: "next_tool") }
+        }
         switch await interceptors.before(call, context: context) {
         case .denied(let result):
             return result
@@ -405,7 +410,25 @@ struct ToolRegistry: Sendable {
         return ToolOutputContract.problem(value: value.value, schema: schema)
     }
 
+    /// Internal marker tool for `DryRunInterceptor`: returns the plan text without
+    /// posting anything. It is not in the model catalog.
+    static let dryRunToolName = "__dry_run"
+
+    /// F4: when one model step carries several calls, dry-run returns one numbered plan
+    /// and executes none of them.
+    func dryRunBatchPlan(_ calls: [ToolCall]) -> String? {
+        let enabled = interceptors.interceptors.contains { interceptor in
+            (interceptor as? DryRunInterceptor)?.isEnabled() == true
+        }
+        guard enabled else { return nil }
+        return DryRun.numberedPlan(calls)
+    }
+
     private func executeAllowed(_ call: ToolCall) async -> ToolResult {
+        if call.name == Self.dryRunToolName {
+            let args = Self.decodeArguments(call.arguments) ?? [:]
+            return .ok((args["plan"] as? String) ?? "был бы: действие не выполнено (dry run)")
+        }
         if let denial = await skillScope?.denialReason(call.name) {
             return .fail(denial)
         }
@@ -496,10 +519,11 @@ struct ToolRegistry: Sendable {
             case "files": return await filesTool(args)
             case "apps": return appsTool(args)
             case "notify": return await notifyTool(args)
-            case "ui": return uiTool(args)
+            case "ui": return try await uiTool(args)
             case "mouse": return mouseTool(args)
             case "clipboard": return clipboardTool(args)
             case "keyboard": return keyboardTool(args)
+            case "macro": return await macroTool(args)
             case "process":
                 return Self.canonicalEnvelope(
                     await processTool(args), action: args["action"] as? String ?? ""

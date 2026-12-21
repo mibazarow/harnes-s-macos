@@ -105,6 +105,7 @@ struct RootView: View {
             if DemoTranscript.scenario != nil { return }
             #endif
             chat.autopilot = settings.autopilot
+            chat.dryRunGUI = settings.dryRunGUI
             chat.answerLength = settings.answerLength
             if !onboardingCompleted { showOnboarding = true }
             chat.compactionThreshold = settings.compactionThresholdPercent
@@ -128,6 +129,9 @@ struct RootView: View {
         }
         .onChange(of: settings.autopilot) { _, newValue in
             chat.autopilot = newValue
+        }
+        .onChange(of: settings.dryRunGUI) { _, newValue in
+            chat.dryRunGUI = newValue
         }
         .onChange(of: settings.compactionThresholdPercent) { _, newValue in
             chat.compactionThreshold = newValue

@@ -5,8 +5,10 @@ import CoreGraphics
 extension ToolRegistry {
     /// R18.2: read the AX tree and act on an element by path. Paths come from `tree` or
     /// `find`, so the model never has to guess coordinates.
-    func uiTool(_ args: [String: Any]) -> ToolResult {
+    func uiTool(_ args: [String: Any]) async throws -> ToolResult {
         let action = (args["action"] as? String)?.lowercased() ?? "tree"
+        if action == "zoom" { return zoomTool(args) }
+        if action == "highlight" { return await highlightTool(args) }
         guard let pid = Self.applicationPID(args) else {
             return .fail("Приложение не найдено. Передай app (имя или bundle id) или pid.")
         }
@@ -29,6 +31,25 @@ extension ToolRegistry {
 
         let root = AXUIElementCreateApplication(pid)
         switch action {
+        case "screenshot":
+            var merged = args
+            if Self.screenshotWindowID(merged) == nil {
+                let raw = CGWindowListCopyWindowInfo(
+                    [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID
+                ) as? [[String: Any]] ?? []
+                let own = raw.filter {
+                    ($0[kCGWindowOwnerPID as String] as? pid_t) == pid
+                        && ($0[kCGWindowLayer as String] as? Int) == 0
+                }
+                let largest = own.compactMap { dict -> (Int, CGFloat)? in
+                    guard let id = dict[kCGWindowNumber as String] as? Int,
+                          let bounds = dict[kCGWindowBounds as String] as? [String: CGFloat]
+                    else { return nil }
+                    return (id, (bounds["Width"] ?? 0) * (bounds["Height"] ?? 0))
+                }.max { $0.1 < $1.1 }
+                if let largest { merged["window_id"] = largest.0 }
+            }
+            return try await screenshot(merged)
         case "tree":
             var budget = min(max(Self.int(args, "max_nodes") ?? 2_000, 50), 20_000)
             let maxDepth = min(max(Self.int(args, "depth") ?? 3, 1), 8)
@@ -88,6 +109,9 @@ extension ToolRegistry {
                 return .fail("path не найден.")
             }
             guard let value = args["value"] as? String else { return .fail("value обязателен") }
+            if SecureInput.isSecure(element: element), !(Self.bool(args, "confirm") ?? false) {
+                return .fail("это парольное поле, повтори с confirm: true")
+            }
             let status = AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, value as CFString)
             return status == .success ? .ok("Значение установлено.") : .fail("AX отказал (код \(status.rawValue)).")
         case "menu_list":
@@ -118,8 +142,108 @@ extension ToolRegistry {
             let status = AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
             return status == .success ? .ok("Фокус передан.") : .fail("AX отказал (код \(status.rawValue)).")
         default:
-            return .fail("action: tree | find | click | set_value | focus | menu_list | menu_click")
+            return .fail("action: tree | find | click | set_value | focus | menu_list | menu_click | screenshot | zoom | highlight")
         }
+    }
+
+    /// F3: an enlarged crop around a small target. Returns the PNG path plus corner
+    /// coordinates and scale; never touches the pointer or replaces `screenshot`.
+    func zoomTool(_ args: [String: Any]) -> ToolResult {
+        guard let x = Self.double(args, "x"), let y = Self.double(args, "y") else {
+            return .fail("x и y обязательны (точки экрана)")
+        }
+        let width = Self.double(args, "w").map { CGFloat($0) }
+        let height = Self.double(args, "h").map { CGFloat($0) }
+        let radius = Self.double(args, "radius").map { CGFloat($0) }
+        guard let rawRect = ZoomGeometry.region(
+            x: CGFloat(x), y: CGFloat(y), width: width, height: height, radius: radius
+        ) else { return .fail("w и h должны быть положительными") }
+
+        let screens = Self.displays()
+        let center = CGPoint(x: rawRect.midX, y: rawRect.midY)
+        let display = screens.first { $0.frame.contains(center) } ?? screens.first {
+            let intersection = $0.frame.intersection(rawRect)
+            return !intersection.isNull && intersection.width > 0 && intersection.height > 0
+        }
+        guard let display, let rect = ZoomGeometry.clamp(rawRect, to: display.frame) else {
+            return .fail("Область зума вне экрана.")
+        }
+        let path = AppPaths.artifactsDirectory
+            .appendingPathComponent("zoom-\(UUID().uuidString.prefix(8)).png")
+        try? AppPaths.ensureDirectory(AppPaths.artifactsDirectory)
+        let command = "screencapture -x -R \(Int(rect.minX)),\(Int(rect.minY)),"
+            + "\(Int(rect.width)),\(Int(rect.height)) \(Self.shellQuote(path.path))"
+        guard let output = try? Self.runSync(
+            command, cwd: AppPaths.artifactsDirectory, timeout: 15
+        ) else { return .fail("screencapture не запустился") }
+        let (status, body) = Self.splitExit(output)
+        guard status == 0, let image = ZoomGeometry.loadCGImage(path) else {
+            return .fail("Зум не снят: \(String(body.prefix(240)))")
+        }
+        guard let zoomed = ZoomGeometry.upscale(image, maxSide: ZoomGeometry.maxSide) else {
+            return .fail("Не удалось увеличить изображение")
+        }
+        guard ZoomGeometry.writePNG(zoomed.image, to: path) else {
+            return .fail("Не удалось записать PNG зума")
+        }
+        return .ok(String(
+            format: "Zoom: угол x=%.0f y=%.0f; область %.0f×%.0f pt; масштаб %.2fx; PNG %d×%d\n[image: %@]",
+            rect.minX, rect.minY, rect.width, rect.height, zoomed.factor,
+            zoomed.image.width, zoomed.image.height, path.path
+        ))
+    }
+
+    /// F5: "here" overlay. Never clicks or moves the pointer; forbidden over system
+    /// dialogs, password managers and secure fields.
+    func highlightTool(_ args: [String: Any]) async -> ToolResult {
+        guard let x = Self.double(args, "x"), let y = Self.double(args, "y"),
+              let w = Self.double(args, "w"), let h = Self.double(args, "h"),
+              let raw = AnnotationGeometry.rect(
+                  x: CGFloat(x), y: CGFloat(y), w: CGFloat(w), h: CGFloat(h)
+              ) else {
+            return .fail("x, y, w, h обязательны; w и h положительные.")
+        }
+        let displays = Self.displays()
+        let center = CGPoint(x: raw.midX, y: raw.midY)
+        let display = displays.first { $0.frame.contains(center) } ?? displays.first {
+            let intersection = $0.frame.intersection(raw)
+            return !intersection.isNull && intersection.width > 0 && intersection.height > 0
+        }
+        guard let display, let rect = AnnotationGeometry.clamp(raw, to: display.frame) else {
+            return .fail("Область подсветки вне экрана.")
+        }
+        var secureRects: [CGRect] = []
+        var passwordRects: [CGRect] = []
+        for window in SecureInput.onScreenWindows() where window.bounds.intersects(rect) {
+            if SecureInput.isPasswordManager(appName: window.owner, bundleID: window.bundleID) {
+                passwordRects.append(window.bounds)
+                continue
+            }
+            if let found = SecureInput.secureRects(pid: window.pid) {
+                secureRects.append(contentsOf: found)
+            }
+        }
+        if AnnotationGeometry.isForbidden(
+            rect: rect, secureRects: secureRects, passwordManagerRects: passwordRects
+        ) {
+            return .fail("не рисую поверх системных диалогов и защищённых полей")
+        }
+        let label = (args["label"] as? String) ?? ""
+        await MainActor.run {
+            AnnotationOverlay.shared.show(
+                rect: rect, label: label, duration: Tuning.annotationSeconds
+            ) { date in
+                let formatter = ISO8601DateFormatter()
+                UIActionJournal.append([
+                    "at": formatter.string(from: Date()),
+                    "tool": "ui",
+                    "action": "highlight_dismissed",
+                    "removed_at": formatter.string(from: date),
+                    "label": label
+                ])
+            }
+        }
+        return .ok("Подсвечено на \(Int(Tuning.annotationSeconds)) с.")
     }
 
     static func applicationPID(_ args: [String: Any]) -> pid_t? {
@@ -150,6 +274,8 @@ extension ToolRegistry {
                                  mouseCursorPosition: point, mouseButton: .left),
               let up = CGEvent(mouseEventSource: source, mouseType: .leftMouseUp,
                                mouseCursorPosition: point, mouseButton: .left) else { return }
+        InputObserver.markAgentEvent(down)
+        InputObserver.markAgentEvent(up)
         down.post(tap: .cghidEventTap)
         up.post(tap: .cghidEventTap)
     }
@@ -181,7 +307,11 @@ extension ToolRegistry {
         guard let (changed, before, after) = ScreenshotVerify.captureAndCompare(rect: rect) else {
             return "\nverify: кадры не сняты."
         }
-        return "\nverify: changed=\(changed) before=\(before) after=\(after)"
+        var line = "\nverify: changed=\(changed) before=\(before) after=\(after)"
+        if !changed {
+            line += "\nвозможен промах: попробуй `ui zoom` вокруг точки."
+        }
+        return line
     }
 }
 
