@@ -416,6 +416,7 @@ struct ProviderEditorView: View {
 
     @Environment(\.dismiss) private var dismiss
     @Environment(AppSettings.self) private var settings
+    @Environment(\.theme) private var theme
 
     @State private var provider: ProviderModel
     @State private var probeResult: String?
@@ -492,7 +493,38 @@ struct ProviderEditorView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     } else {
-                        Text("Моделей: \(provider.models.count)")
+                        // The fetched list is the whole point of "load models": show every
+                        // row and let the person pick one, not just the count.
+                        Text("Модели (\(provider.models.count))")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: Spacing.offGrid2) {
+                                ForEach(provider.models, id: \.self) { name in
+                                    let selected = name == selectedModel
+                                    Button {
+                                        provider.defaultModel = name
+                                    } label: {
+                                        HStack(spacing: Spacing.offGrid10) {
+                                            Image(systemName: selected
+                                                ? "largecircle.fill.circle" : "circle")
+                                                .foregroundStyle(selected
+                                                    ? theme.accent : Color.secondary)
+                                            Text(name)
+                                                .font(AppFont.mono(FontSize.transcriptDefault))
+                                                .lineLimit(1)
+                                                .truncationMode(.middle)
+                                            Spacer(minLength: 0)
+                                        }
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help(selected ? "Выбрана модель" : "Выбрать модель")
+                                }
+                            }
+                        }
+                        .frame(maxHeight: Spacing.offGrid32 * 5)
+                        Text("Выбранная модель станет основной для этого подключения.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -623,9 +655,16 @@ struct ProviderEditorView: View {
         .interactiveDismissDisabled(saving)
     }
 
+    private var selectedModel: String {
+        if let current = provider.defaultModel, provider.models.contains(current) {
+            return current
+        }
+        return provider.models.first ?? ""
+    }
+
     private var modelBinding: Binding<String> {
         Binding(
-            get: { provider.defaultModel ?? provider.models.first ?? "" },
+            get: { selectedModel },
             set: { provider.defaultModel = $0 }
         )
     }
@@ -644,6 +683,9 @@ struct ProviderEditorView: View {
             provider.models = models
             if provider.defaultModel == nil || !models.contains(provider.defaultModel ?? "") {
                 provider.defaultModel = models.first
+            }
+            if let cheap = provider.cheapModel, !models.contains(cheap) {
+                provider.cheapModel = nil
             }
             provider.health = "ok"
             provider.lastCheckAt = Timestamps.now()

@@ -249,6 +249,38 @@ final class ProviderRetryTests: XCTestCase {
         XCTAssertEqual(server.bodies.count, 3)
     }
 
+    /// Some gateways answer an unknown penalty field with a generic invalid_request
+    /// body that names neither field. The one retry without penalties must still happen.
+    func testRetriesGenericInvalidRequestWithoutSamplingPenalties() async throws {
+        let server = try StubSSEServer(
+            responses: [
+                [#"{"error":{"message":"Некорректный запрос: проверьте параметры и формат запроса.","code":"invalid_request"}}"#],
+                [
+                    #"{"choices":[{"delta":{"content":"ок"}}]}"#,
+                    #"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#
+                ]
+            ],
+            statusCodes: [400, 200]
+        )
+        try server.start()
+        defer { server.stop() }
+
+        var text = ""
+        for try await event in ProviderClient(retryDelays: []).stream(
+            provider: provider(server.baseURL),
+            model: "m",
+            messages: [ProviderMessage(role: .user, content: "hi")]
+        ) {
+            if case .delta(let chunk) = event { text += chunk }
+        }
+
+        XCTAssertEqual(text, "ок")
+        XCTAssertEqual(server.bodies.count, 2)
+        XCTAssertTrue(server.bodies[0].contains("presence_penalty"))
+        XCTAssertFalse(server.bodies[1].contains("presence_penalty"))
+        XCTAssertFalse(server.bodies[1].contains("frequency_penalty"))
+    }
+
     func testUsageOnlyChunkIsReported() async throws {
         let server = try StubSSEServer(responses: [[
             #"{"choices":[{"delta":{"content":"ok"}}]}"#,

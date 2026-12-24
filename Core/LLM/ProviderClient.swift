@@ -432,7 +432,10 @@ struct ProviderClient: Sendable {
         let markers = [
             "presence_penalty", "frequency_penalty", "max_tokens",
             "unrecognized", "unknown parameter", "unsupported parameter",
-            "not supported", "extra fields not permitted", "invalid parameter"
+            "not supported", "extra fields not permitted", "invalid parameter",
+            // Some gateways wrap an unknown field in a generic invalid_request and
+            // never name it, so the text is all the hint there is.
+            "invalid_request", "invalid request", "bad request", "некорректный запрос"
         ]
         return markers.contains { text.contains($0) }
     }
