@@ -108,6 +108,17 @@ impl AppSettings {
     }
 }
 
+/// Opens an external http(s)/mailto link in the system browser or mail client.
+/// The webview itself must not navigate away from the chat UI.
+#[tauri::command]
+fn open_external(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://") || trimmed.starts_with("mailto:")) {
+        return Err("открывать можно только http(s)/mailto ссылки".into());
+    }
+    open::that(trimmed).map_err(|error| format!("не удалось открыть ссылку: {error}"))
+}
+
 /// Read-only status: opening the app never creates or migrates the live database.
 #[tauri::command]
 fn storage_status() -> Result<StorageStatus, String> {
@@ -467,6 +478,12 @@ async fn send_chat(
         agent.run(history, |event| {
             if !running.load(std::sync::atomic::Ordering::SeqCst) { return; }
             match &event {
+                AgentEvent::StepStarted { step } => {
+                    if *step > 0 {
+                        agent::ensure_paragraph_break(&mut full_text);
+                        agent::ensure_paragraph_break(&mut reasoning);
+                    }
+                }
                 AgentEvent::Delta { text } => full_text.push_str(text),
                 AgentEvent::Reasoning { text } => reasoning.push_str(text),
                 AgentEvent::ToolStarted { .. } | AgentEvent::ToolFinished { .. } => {
@@ -573,6 +590,7 @@ pub fn run() {
             save_settings,
             list_commands,
             ollama_status,
+            open_external,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

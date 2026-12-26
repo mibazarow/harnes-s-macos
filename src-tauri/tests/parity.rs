@@ -1,4 +1,4 @@
-use harness_tauri_lib::agent::summary_for_call;
+use harness_tauri_lib::agent::{ensure_paragraph_break, summary_for_call};
 use harness_tauri_lib::context::*;
 use harness_tauri_lib::llm::ToolCall;
 use harness_tauri_lib::prompts::SYSTEM_PROMPT;
@@ -63,6 +63,25 @@ fn safety_helpers_match_contracts() {
     assert!(guard.record("call".into(), "progress".into()), "third identical iteration stops");
     assert!(irreversible_refusal("bash", r#"{"command":"mkfs.ext4 /dev/sda"}"#).is_some());
     assert!(irreversible_refusal("bash", r#"{"command":"ls -la"}"#).is_none());
+}
+
+#[test]
+fn agent_steps_are_separated_by_blank_line() {
+    let mut first = "Проверяю доступность.".to_string();
+    ensure_paragraph_break(&mut first);
+    assert_eq!(first, "Проверяю доступность.\n\n");
+    ensure_paragraph_break(&mut first);
+    assert_eq!(first, "Проверяю доступность.\n\n", "existing break is kept");
+    let mut single = "строка\n".to_string();
+    ensure_paragraph_break(&mut single);
+    assert_eq!(single, "строка\n\n");
+    let mut empty = String::new();
+    ensure_paragraph_break(&mut empty);
+    assert!(empty.is_empty());
+    let mut next = format!("{first}Wi-Fi не ассоциирован");
+    assert_eq!(next, "Проверяю доступность.\n\nWi-Fi не ассоциирован");
+    next.push_str(" — проверка.");
+    assert!(next.contains("\n\nWi-Fi"));
 }
 
 #[test]

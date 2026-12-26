@@ -254,6 +254,22 @@ impl<'a> AgentLoop<'a> {
 /// Human-readable one-line summary for a tool row in the UI. The raw arguments
 /// stay available separately for the expanded row; this is what the person sees
 /// first: an actual command, path, query or URL instead of just "bash bash".
+/// Separates prose from consecutive agent steps (text → tool → text). Without this
+/// the step fragments are glued together: "Проверяю доступность.Wi-Fi ...".
+pub fn ensure_paragraph_break(text: &mut String) {
+    if text.is_empty() || text.ends_with("\n\n") {
+        return;
+    }
+    if text.ends_with('\n') {
+        text.push('\n');
+    } else {
+        text.push_str("\n\n");
+    }
+}
+
+/// Human-readable one-line summary for a tool row in the UI. The raw arguments
+/// stay available separately for the expanded row; this is what the person sees
+/// first: an actual command, path, query or URL instead of just "bash bash".
 pub fn summary_for_call(call: &ToolCall) -> String {
     let args: serde_json::Value = serde_json::from_str(&call.arguments).unwrap_or(serde_json::Value::Null);
     let text = |key: &str| args.get(key).and_then(|value| value.as_str()).unwrap_or("").trim().to_string();

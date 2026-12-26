@@ -112,7 +112,12 @@ button, input, textarea, select { font: inherit; color: inherit; }
   font-family: var(--font-mono); font-size: .92em; background: #FBF1E3;
   border: 1px solid #EBD9BF; color: var(--accent-strong); border-radius: 4px; padding: 1px 5px;
 }
-.msg a { color: var(--accent-strong); }
+.msg a {
+  color: var(--accent-strong); text-decoration: underline;
+  text-decoration-color: rgba(160, 81, 12, .45); text-underline-offset: 2px;
+  cursor: pointer; overflow-wrap: anywhere;
+}
+.msg a:hover { text-decoration-color: var(--accent-strong); }
 pre {
   margin: 0 0 10px; background: var(--surface); border: 1px solid var(--line);
   border-radius: var(--radius-code); padding: 12px 14px; overflow-x: auto;

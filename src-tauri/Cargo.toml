@@ -1,6 +1,6 @@
 [package]
 name = "harness-tauri"
-version = "2.2.1"
+version = "2.2.3"
 description = "HARNES-S port on Tauri 2: Rust core + web UI"
 authors = ["Mihail Bazarow"]
 edition = "2024"
@@ -23,6 +23,7 @@ futures-util = "0.3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "process", "fs", "net", "io-util", "sync"] }
 regex = "1"
 base64 = "0.22"
+open = "5"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "tiff", "bmp"] }
 printpdf = "0.7"

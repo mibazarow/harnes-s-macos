@@ -88,13 +88,33 @@ function highlightCode(code: string): string {
 
 function formatInlineSegment(text: string): string {
   let html = escapeHtml(text);
-  html = html.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noreferrer">$1</a>');
+  const links: string[] = [];
+  const stash = (href: string, label: string): string => {
+    const token = `\u0000L${links.length}\u0000`;
+    links.push(`<a href="${href}" target="_blank" rel="noreferrer">${label}</a>`);
+    return token;
+  };
+  // Markdown links first, then bare URLs; placeholders keep emphasis/link passes apart.
+  html = html.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_match, label: string, url: string) =>
+    stash(url, label)
+  );
+  html = html.replace(/https?:\/\/[^\s<]+/g, (raw: string) => {
+    let url = raw;
+    let trailing = "";
+    while (url.length > 0 && /[.,;:!?)]/.test(url[url.length - 1])) {
+      trailing = url[url.length - 1] + trailing;
+      url = url.slice(0, -1);
+    }
+    if (!url || url === "http://" || url === "https://") return raw;
+    return `${stash(url, url)}${trailing}`;
+  });
   html = html.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
   html = html.replace(/__([^_]+)__/g, "<strong>$1</strong>");
   html = html.replace(/~~([^~]+)~~/g, "<del>$1</del>");
   html = html.replace(/\*([^*\n]+)\*/g, "<em>$1</em>");
   html = html.replace(/(^|[^\w])_([^_\n]+)_(?=$|[^\w])/g, "$1<em>$2</em>");
   html = html.replace(/&lt;br\s*\/?&gt;/gi, "<br>");
+  html = html.replace(/\u0000L(\d+)\u0000/g, (_match, index: string) => links[Number(index)] ?? "");
   return html;
 }
 
@@ -514,6 +534,13 @@ function renderThread(scrollToBottom = true): void {
     thread.scrollTop = thread.scrollHeight;
     stickToBottom = true;
   }
+}
+
+function ensureStepParagraph(text: string): string {
+  if (!text) return text;
+  if (text.endsWith("\n\n")) return text;
+  if (text.endsWith("\n")) return `${text}\n`;
+  return `${text}\n\n`;
 }
 
 function scheduleStreamingUpdate(part: "text" | "reasoning" | "tools"): void {
@@ -1239,6 +1266,14 @@ function wire(): void {
     stickToBottom = distanceFromBottom <= 90;
     if (thread.scrollTop <= 80 && hasOlderMessages && !loadingOlder) void loadOlderMessages();
   });
+  document.addEventListener("click", (event) => {
+    const anchor = (event.target as HTMLElement).closest<HTMLAnchorElement>("a[href]");
+    if (!anchor) return;
+    const href = anchor.getAttribute("href") ?? "";
+    if (!/^(https?:\/\/|mailto:)/i.test(href)) return;
+    event.preventDefault();
+    void invoke("open_external", { url: href }).catch((error) => console.error("open_external", error));
+  });
   $("#queue-strip").addEventListener("click", (event) => {
     const button = (event.target as HTMLElement).closest<HTMLElement>("[data-queue-remove]");
     if (!button) return;
@@ -1341,6 +1376,16 @@ async function wireEvents(): Promise<void> {
     const payload = event.payload;
     if (!currentStream) return;
     switch (payload.type) {
+      case "stepStarted": {
+        const step = Number(payload.step ?? 0);
+        if (step > 0) {
+          currentStream.text = ensureStepParagraph(currentStream.text);
+          currentStream.reasoning = ensureStepParagraph(currentStream.reasoning);
+          if (currentStream.text) scheduleStreamingUpdate("text");
+          if (currentStream.reasoning) scheduleStreamingUpdate("reasoning");
+        }
+        break;
+      }
       case "delta":
         currentStream.text += payload.text ?? "";
         scheduleStreamingUpdate("text");
