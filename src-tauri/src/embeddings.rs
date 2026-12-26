@@ -157,8 +157,7 @@ fn http_json(endpoint: &str, method: &str, path: &str, body: Option<&str>) -> st
 
 fn decode_chunked(mut data: &[u8]) -> std::result::Result<Vec<u8>, String> {
     let mut out = Vec::new();
-    loop {
-        let Some(line_end) = data.windows(2).position(|w| w == b"\r\n") else { break };
+    while let Some(line_end) = data.windows(2).position(|w| w == b"\r\n") {
         let size_text = String::from_utf8_lossy(&data[..line_end]);
         let size = usize::from_str_radix(size_text.split(';').next().unwrap_or("").trim(), 16)
             .map_err(|_| "некорректный chunked-ответ Ollama".to_string())?;
@@ -196,7 +195,7 @@ pub fn hash_vector(text: &str) -> Vec<f32> {
         let key: String = window.iter().collect();
         let digest = sha256_hex(key.as_bytes());
         let bucket = usize::from_str_radix(&digest[..8], 16).unwrap_or(0) % DIM;
-        let sign = if u8::from_str_radix(&digest[8..10], 16).unwrap_or(0) % 2 == 0 { 1.0 } else { -1.0 };
+        let sign = if u8::from_str_radix(&digest[8..10], 16).unwrap_or(0).is_multiple_of(2) { 1.0 } else { -1.0 };
         vector[bucket] += sign;
     }
     if chars.len() < 3 {

@@ -5,9 +5,10 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
-pub enum StyleMode { Auto, Neutral, Manual }
+#[derive(Default)]
+pub enum StyleMode { #[default]
+Auto, Neutral, Manual }
 
-impl Default for StyleMode { fn default() -> Self { StyleMode::Auto } }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct StyleTrait {
@@ -65,9 +66,8 @@ impl StyleProfile {
                 if self.trait_value("emoji").unwrap_or(0.0) > 0.3 { lines.push("Эмодзи — изредка и к месту.".into()); }
                 if self.trait_value("directness").unwrap_or(0.0) > 0.3 { lines.push("Сразу по делу, без лишних предисловий.".into()); }
                 if self.trait_value("humor").unwrap_or(0.0) > 0.3 { lines.push("Уместна лёгкая ирония, но никогда не над пользователем.".into()); }
-                if let Some(card) = self.card.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
-                    if !hostile(card) { lines.push(format!("Тон: {card}")); }
-                }
+                if let Some(card) = self.card.as_deref().map(str::trim).filter(|c| !c.is_empty())
+                    && !hostile(card) { lines.push(format!("Тон: {card}")); }
                 lines.truncate(4);
                 if lines.is_empty() { return String::new(); }
                 let mut mandatory = vec![FOOTER.to_string()];

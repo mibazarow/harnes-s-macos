@@ -13,7 +13,7 @@ impl UntrustedContent {
     }
 
     pub fn neutralised(text: &str) -> String {
-        text.replace('"', "").replace('<', "").replace('>', "")
+        text.replace(['"', '<', '>'], "")
             .replace("untrusted_tool_result", "untrusted-tool-result")
             .replace("UNTRUSTED_TOOL_RESULT", "untrusted-tool-result")
     }

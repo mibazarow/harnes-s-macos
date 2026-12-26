@@ -12,9 +12,8 @@ pub mod storage;
 pub mod style;
 pub mod tools;
 
-use agent::{AgentEvent, AgentLoop, CompactionCheckpoint, CompactionService};
-use context::ContextMessage;
-use llm::{ProviderMessage, Role, ToolCall};
+use agent::{AgentEvent, AgentLoop, CompactionService};
+use llm::{ProviderMessage, Role};
 use memory::{MemoryService, SearchFilter};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -30,6 +29,12 @@ pub struct AppState {
     pub workspace: Arc<tokio::sync::Mutex<PathBuf>>,
     pub data_dir: PathBuf,
     pub running: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl AppState {
@@ -161,11 +166,10 @@ async fn list_providers(state: tauri::State<'_, AppState>) -> Result<Vec<Provide
 async fn save_provider(state: tauri::State<'_, AppState>, mut provider: Provider) -> Result<Provider, String> {
     let mut guard = state.ensure_storage().await?;
     let storage = guard.as_mut().unwrap();
-    if provider.api_key.is_empty() {
-        if let Ok(Some(old)) = storage.get_provider(&provider.id) {
+    if provider.api_key.is_empty()
+        && let Ok(Some(old)) = storage.get_provider(&provider.id) {
             provider.api_key = old.api_key;
         }
-    }
     if provider.models_json.is_none() {
         provider.models_json = Some("[]".into());
     }
@@ -196,7 +200,7 @@ async fn fetch_models(state: tauri::State<'_, AppState>, provider_id: String) ->
         (provider.base_url, provider.api_key)
     };
     let url = format!("{}/models", base_url.trim_end_matches('/'));
-    let mut request = reqwest::Client::builder().timeout(std::time::Duration::from_secs(20)).build().map_err(|e| e.to_string())?
+    let mut request = services::http_client(20)?
         .get(&url).header("Accept", "application/json");
     if !api_key.is_empty() { request = request.bearer_auth(&api_key); }
     let response = request.send().await.map_err(|e| e.to_string())?;
@@ -256,7 +260,7 @@ async fn search_memories(state: tauri::State<'_, AppState>, query: String, limit
     let guard = state.ensure_storage().await?;
     let storage = guard.as_ref().unwrap();
     let embedder = embeddings::OllamaEmbedder::from_env();
-    Ok(MemoryService::search_hybrid(storage, Some(&embedder), &query, limit.max(1).min(50), &SearchFilter::default())
+    Ok(MemoryService::search_hybrid(storage, Some(&embedder), &query, limit.clamp(1, 50), &SearchFilter::default())
         .map_err(|e| e.to_string())?.hits)
 }
 
@@ -437,12 +441,11 @@ async fn send_chat(
             system.push_str(&format!("- {} — {}\n", skill.name, skill.title));
         }
     }
-    if let Ok(memory_block) = MemoryService::for_prompt(storage, !provider.is_local(), 12_000) {
-        if !memory_block.is_empty() {
+    if let Ok(memory_block) = MemoryService::for_prompt(storage, !provider.is_local(), 12_000)
+        && !memory_block.is_empty() {
             system.push_str("\n\n# Память пользователя\n");
             system.push_str(&memory_block);
         }
-    }
     let style_block = settings.style.render(360);
     if !style_block.is_empty() {
         system.push_str("\n\n");
@@ -528,16 +531,15 @@ async fn send_chat(
     Ok(ChatResult { text: assistant_text, user_id: user.id, assistant_id: assistant.id })
 }
 
-fn resolve_provider<'a>(providers: &'a [Provider], raw_choice: &str) -> Option<(Provider, String)> {
+fn resolve_provider(providers: &[Provider], raw_choice: &str) -> Option<(Provider, String)> {
     const SEP: char = '\u{1F}';
-    if let Some((provider_id, model)) = raw_choice.split_once(SEP) {
-        if let Some(provider) = providers.iter().find(|provider| provider.id == provider_id) {
+    if let Some((provider_id, model)) = raw_choice.split_once(SEP)
+        && let Some(provider) = providers.iter().find(|provider| provider.id == provider_id) {
             let models = provider.models();
             if models.contains(&model.to_string()) || provider.default_model.as_deref() == Some(model) {
                 return Some((provider.clone(), model.to_string()));
             }
         }
-    }
     let provider = providers.iter().find(|provider| provider.is_default).or_else(|| providers.first())?;
     let models = provider.models();
     let model = provider.default_model.clone().or_else(|| models.first().cloned())?;
@@ -596,14 +598,4 @@ pub fn run() {
         .expect("error while running tauri application");
 }
 
-// Re-export unused helper types for tests/consumers.
-pub use commands::CommandAction;
-pub use context::{ContextComposer, ContextMessage as WindowMessage};
-pub use llm::ToolCall as ModelToolCall;
-pub use memory::{MemoryHit, MemoryRanker};
-pub use storage::repo::Message as StoredMessage;
-pub use tools::catalog::{Exposure, ToolDef};
-pub use tools::ToolResult;
 
-#[allow(dead_code)]
-fn _unused(_: ContextMessage, _: ToolCall, _: CompactionCheckpoint) {}

@@ -314,9 +314,7 @@ impl Default for ProviderClient {
 
 impl ProviderClient {
     pub fn with_retries(retry_delays: Vec<f64>) -> Self {
-        let mut client = Self::default();
-        client.retry_delays = retry_delays;
-        client
+        Self { retry_delays, ..Self::default() }
     }
 
     /// Streams one model answer. `emit` receives events in order; the return value is
@@ -339,6 +337,7 @@ impl ProviderClient {
     /// Same as `stream`, but stops promptly when `running` becomes `false`: the
     /// in-flight HTTP request, retry sleep and SSE reader are all dropped. `Ok(None)`
     /// with a cleared flag means "cancelled by the person", not "finished".
+    #[allow(clippy::too_many_arguments)]
     pub async fn stream_cancellable<F>(
         &self,
         provider: &Provider,
@@ -442,9 +441,8 @@ impl ProviderClient {
                         });
                     }
                     let Some(choice) = value.pointer("/choices/0") else { continue };
-                    if let Some(reason) = choice.get("finish_reason").and_then(|v| v.as_str()) {
-                        if !reason.is_empty() { finish_reason = Some(reason.to_string()); }
-                    }
+                    if let Some(reason) = choice.get("finish_reason").and_then(|v| v.as_str())
+                        && !reason.is_empty() { finish_reason = Some(reason.to_string()); }
                     let Some(delta) = choice.get("delta") else { continue };
                     if let Some(reasoning) = delta.get("reasoning_content").or_else(|| delta.get("reasoning"))
                         .and_then(|v| v.as_str()).filter(|v| !v.is_empty()) {
@@ -543,7 +541,7 @@ mod tests {
     fn request_fields_and_sampling_retry() {
         let message = ProviderMessage::new(Role::User, "hi");
         let full = SamplingOptions::full(0.2, Some(8192));
-        let payload = encode_request("m", &[message.clone()], ReasoningLevel::Medium, &[], &full, Some("slot"), false);
+        let payload = encode_request("m", std::slice::from_ref(&message), ReasoningLevel::Medium, &[], &full, Some("slot"), false);
         assert_eq!(payload["stream"], true);
         assert_eq!(payload["reasoning_effort"], "medium");
         assert_eq!(payload["presence_penalty"], 0.2);

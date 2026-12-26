@@ -44,11 +44,10 @@ pub type Result<T> = std::result::Result<T, StorageError>;
 
 /// Real data folder, or the test profile override used by the Swift build too.
 pub fn data_dir() -> PathBuf {
-    if let Ok(override_dir) = std::env::var("HARNESS_DATA_DIR") {
-        if !override_dir.trim().is_empty() {
+    if let Ok(override_dir) = std::env::var("HARNESS_DATA_DIR")
+        && !override_dir.trim().is_empty() {
             return PathBuf::from(override_dir);
         }
-    }
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
     PathBuf::from(home).join("HARNES_S_DATA")
 }
@@ -59,7 +58,6 @@ pub fn database_path() -> PathBuf {
 
 pub struct Storage {
     pub conn: Connection,
-    #[allow(dead_code)]
     pub path: Option<PathBuf>,
 }
 

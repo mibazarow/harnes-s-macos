@@ -224,20 +224,18 @@ impl MemoryService {
         let mut semantic_scores: HashMap<i64, f64> = HashMap::new();
         let mut semantic_raw: HashMap<i64, f64> = HashMap::new();
         let mut has_query_vector = false;
-        if let Some(embedder) = embedder {
-            if let Ok(vector) = EmbeddingsService::embed_text(embedder, query) {
+        if let Some(embedder) = embedder
+            && let Ok(vector) = EmbeddingsService::embed_text(embedder, query) {
                 has_query_vector = true;
                 let matches = EmbeddingsService::best_matches(storage, "memory", &vector, limit * 2)?;
                 for (rank, (ref_id, score)) in matches.iter().enumerate() {
-                    if let Ok(id) = ref_id.parse::<i64>() {
-                        if resolved.contains_key(&id) || storage.get_memory(id)?.is_some() {
+                    if let Ok(id) = ref_id.parse::<i64>()
+                        && (resolved.contains_key(&id) || storage.get_memory(id)?.is_some()) {
                             semantic_scores.insert(id, 1.0 / (rank as f64 + 1.0));
                             semantic_raw.insert(id, *score as f64);
                         }
-                    }
                 }
             }
-        }
         let (search_mode, reason) = mode(has_query_vector, semantic_scores.len());
         let fused = fuse_lexical_semantic(&lexical_scores, &semantic_scores);
         let mut hits: Vec<MemoryHit> = Vec::new();
@@ -384,12 +382,11 @@ fn prompt_body(text: &str, limit: usize) -> String {
     let boundaries = ['.', '!', '?', '…', '\n'];
     if let Some(position) = head.char_indices().rev().find_map(|(index, ch)| {
         boundaries.contains(&ch).then_some(head[..index].chars().count() + 1)
-    }) {
-        if position >= limit / 3 {
+    })
+        && position >= limit / 3 {
             let cut: String = head.chars().take(position).collect();
             return format!("{cut}…");
         }
-    }
     format!("{head}…")
 }
 

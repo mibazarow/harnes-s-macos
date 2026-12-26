@@ -237,15 +237,14 @@ impl<'a> AgentLoop<'a> {
                 emit(AgentEvent::Completed);
                 return Ok(());
             }
-            if let Some(max) = self.max_steps {
-                if step + 1 >= max {
+            if let Some(max) = self.max_steps
+                && step + 1 >= max {
                     emit(AgentEvent::Delta {
                         text: format!("\n\n_Дошёл до предохранителя в {max} шагов. Работа не завершена — напиши «продолжай», и я продолжу с этого места._"),
                     });
                     emit(AgentEvent::Completed);
                     return Ok(());
                 }
-            }
             step += 1;
         }
     }

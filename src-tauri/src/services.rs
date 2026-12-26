@@ -139,7 +139,7 @@ pub mod mcp_client {
                 "params": {
                     "protocolVersion": "2024-11-05",
                     "capabilities": {},
-                    "clientInfo": {"name": "HARNESS-S", "version": "2.2.3"}
+                    "clientInfo": {"name": "HARNESS-S", "version": "2.5.0"}
                 }
             })).await?;
             let _ = read_response(&mut lines, 1).await?;
@@ -175,17 +175,23 @@ pub struct WorkspaceBookmarks {
     pub current: Option<String>,
 }
 
+/// Shared HTTP client setup for tool fetches and provider model discovery.
+pub fn http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(timeout_secs))
+        .build()
+        .map_err(|error| error.to_string())
+}
+
 pub fn workspace_dir(data_dir: &Path) -> PathBuf {
     let config = data_dir.join("config/workspaces.json");
-    if let Ok(text) = std::fs::read_to_string(&config) {
-        if let Ok(parsed) = serde_json::from_str::<WorkspaceBookmarks>(&text) {
-            if let Some(current) = parsed.current {
+    if let Ok(text) = std::fs::read_to_string(&config)
+        && let Ok(parsed) = serde_json::from_str::<WorkspaceBookmarks>(&text)
+            && let Some(current) = parsed.current {
                 let expanded = if let Some(rest) = current.strip_prefix("~/") {
                     std::env::var("HOME").map(|home| PathBuf::from(home).join(rest)).unwrap_or_else(|_| PathBuf::from(&current))
                 } else { PathBuf::from(current) };
                 return expanded;
             }
-        }
-    }
     data_dir.join("workspace")
 }

@@ -181,10 +181,10 @@ fn read_pptx(path: &Path) -> Result<String, String> {
     slides.sort();
     if slides.is_empty() { return Err(format!("Слайды не найдены в {}", path.display())); }
     let mut out = Vec::new();
+    let slide_text = Regex::new(r"<a:t>([^<]*)</a:t>").unwrap();
     for (position, (_, name)) in slides.iter().enumerate() {
         let Some(xml) = zip_entry(path, name)? else { continue };
-        let regex = Regex::new(r"<a:t>([^<]*)</a:t>").unwrap();
-        let texts: Vec<String> = regex.captures_iter(&xml).map(|cap| decode_entities(&cap[1])).collect();
+        let texts: Vec<String> = slide_text.captures_iter(&xml).map(|cap| decode_entities(&cap[1])).collect();
         if texts.is_empty() { continue; }
         out.push(format!("## Слайд {}", position + 1));
         out.push(texts.join("\n"));
@@ -194,11 +194,8 @@ fn read_pptx(path: &Path) -> Result<String, String> {
 
 fn read_xlsx(path: &Path, formulas: bool) -> Result<String, String> {
     let shared = zip_entry(path, "xl/sharedStrings.xml")?.unwrap_or_default();
-    let decode = |xml: &str| -> Vec<String> {
-        let re = Regex::new(r"<t[^>]*>([^<]*)</t>").unwrap();
-        re.captures_iter(xml).map(|cap| decode_entities(&cap[1])).collect()
-    };
-    let strings = decode(&shared);
+    let shared_re = Regex::new(r"<t[^>]*>([^<]*)</t>").unwrap();
+    let strings: Vec<String> = shared_re.captures_iter(&shared).map(|cap| decode_entities(&cap[1])).collect();
     let mut archive = open_zip(path)?;
     let mut sheets: Vec<(usize, String)> = Vec::new();
     for index in 0..archive.len() {
@@ -211,6 +208,9 @@ fn read_xlsx(path: &Path, formulas: bool) -> Result<String, String> {
     }
     sheets.sort();
     let cell_re = Regex::new(r#"<c[^>]*?(?: t="([^"]+)")?[^>]*>(.*?)</c>"#).unwrap();
+    let formula_re = Regex::new(r"<f[^>]*>([^<]*)</f>").unwrap();
+    let value_re = Regex::new(r"<v>([^<]*)</v>").unwrap();
+    let inline_re = Regex::new(r"<t[^>]*>([^<]*)</t>").unwrap();
     let mut out = Vec::new();
     for (number, name) in sheets {
         let Some(xml) = zip_entry(path, &name)? else { continue };
@@ -221,11 +221,11 @@ fn read_xlsx(path: &Path, formulas: bool) -> Result<String, String> {
                 let kind = cap.get(1).map(|m| m.as_str()).unwrap_or("");
                 let inner = cap.get(2).map(|m| m.as_str()).unwrap_or("");
                 let mut value = if formulas {
-                    Regex::new(r"<f[^>]*>([^<]*)</f>").unwrap().captures(inner).map(|c| decode_entities(&c[1])).unwrap_or_default()
+                    formula_re.captures(inner).map(|c| decode_entities(&c[1])).unwrap_or_default()
                 } else { String::new() };
                 if value.is_empty() {
-                    let raw = Regex::new(r"<v>([^<]*)</v>").unwrap().captures(inner).map(|c| c[1].to_string())
-                        .or_else(|| Regex::new(r"<t[^>]*>([^<]*)</t>").unwrap().captures(inner).map(|c| c[1].to_string()))
+                    let raw = value_re.captures(inner).map(|c| c[1].to_string())
+                        .or_else(|| inline_re.captures(inner).map(|c| c[1].to_string()))
                         .unwrap_or_default();
                     value = match kind {
                         "s" => raw.parse::<usize>().ok().and_then(|i| strings.get(i).cloned()).unwrap_or(raw),
@@ -300,8 +300,7 @@ fn decode_entities(text: &str) -> String {
         .replace("&laquo;", "«").replace("&raquo;", "»").replace("&hellip;", "…").replace("&copy;", "©")
         .replace("&trade;", "™").replace("&middot;", "·").replace("&times;", "×");
     let re = Regex::new(r"&#(x?[0-9A-Fa-f]+);").unwrap();
-    loop {
-        let Some(caps) = re.captures(&out) else { break };
+    while let Some(caps) = re.captures(&out) {
         let whole = caps.get(0).unwrap();
         let raw = caps.get(1).unwrap().as_str();
         let value = if raw.starts_with('x') || raw.starts_with('X') { u32::from_str_radix(&raw[1..], 16).ok() } else { raw.parse().ok() };
@@ -422,8 +421,7 @@ fn write_pdf(path: &Path, content: &str) -> Result<(), String> {
 pub fn image_read(path: &Path, args: &Value, artifacts_dir: &Path) -> Result<String, String> {
     if !path.exists() { return Err(format!("Файл не найден: {}", path.display())); }
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
-    let rendered_pdf: Option<PathBuf>;
-    let source_path: &Path = if ext == "pdf" {
+    let rendered_pdf: Option<PathBuf> = if ext == "pdf" {
         let page = args.get("page").and_then(Value::as_i64).unwrap_or(1).max(1);
         let dir = std::env::temp_dir().join(format!("harness-pdf-{}-{}", std::process::id(), page));
         let _ = std::fs::remove_dir_all(&dir);
@@ -433,20 +431,16 @@ pub fn image_read(path: &Path, args: &Value, artifacts_dir: &Path) -> Result<Str
             .args(["-png", "-r", "150", "-f", &page.to_string(), "-l", &page.to_string()])
             .arg(path).arg(&prefix).output();
         match output {
-            Ok(output) if output.status.success() => {
-                let found = std::fs::read_dir(&dir).ok().and_then(|entries| {
-                    entries.flatten().map(|entry| entry.path()).find(|entry| entry.extension().and_then(|e| e.to_str()) == Some("png"))
-                }).ok_or_else(|| format!("pdftoppm не создал PNG для страницы {page}"))?;
-                rendered_pdf = Some(found);
-                rendered_pdf.as_deref().unwrap()
-            }
+            Ok(output) if output.status.success() => Some(std::fs::read_dir(&dir).ok().and_then(|entries| {
+                entries.flatten().map(|entry| entry.path()).find(|entry| entry.extension().and_then(|e| e.to_str()) == Some("png"))
+            }).ok_or_else(|| format!("pdftoppm не создал PNG для страницы {page}"))?),
             Ok(output) => return Err(format!("pdftoppm: {}", String::from_utf8_lossy(&output.stderr).chars().take(300).collect::<String>())),
             Err(_) => return Err("Нужен poppler (`pdftoppm` в PATH): Windows — poppler for windows, macOS — brew install poppler, Linux — poppler-utils.".into()),
         }
     } else {
-        rendered_pdf = None;
-        path
+        None
     };
+    let source_path = rendered_pdf.as_deref().unwrap_or(path);
     let image = image::open(source_path).map_err(|e| format!("Формат не читается (не изображение?): {e}"))?;
     let (original_width, original_height) = image.dimensions();
     let size = std::fs::metadata(source_path).map(|m| m.len()).unwrap_or(0);
@@ -459,15 +453,14 @@ pub fn image_read(path: &Path, args: &Value, artifacts_dir: &Path) -> Result<Str
         args.get("crop_y").and_then(Value::as_i64),
         args.get("crop_w").and_then(Value::as_u64),
         args.get("crop_h").and_then(Value::as_u64),
-    ) {
-        if w > 0 && h > 0 {
+    )
+        && w > 0 && h > 0 {
             let x = x.max(0) as u32;
             let y = y.max(0) as u32;
             let width = (w as u32).min(original_width.saturating_sub(x));
             let height = (h as u32).min(original_height.saturating_sub(y));
             current = current.crop_imm(x, y, width, height);
         }
-    }
     let degrees = args.get("rotate").and_then(Value::as_i64).unwrap_or(0);
     if degrees.rem_euclid(360) != 0 {
         current = match degrees.rem_euclid(360) {
@@ -492,14 +485,13 @@ pub fn image_read(path: &Path, args: &Value, artifacts_dir: &Path) -> Result<Str
             height = ((height as f64 * ratio).round() as u32).max(1);
             current = current.resize_exact(width, height, imageops::FilterType::Lanczos3);
         }
-    } else if let Some(target_height) = args.get("height").and_then(Value::as_u64) {
-        if target_height > 0 {
+    } else if let Some(target_height) = args.get("height").and_then(Value::as_u64)
+        && target_height > 0 {
             let ratio = target_height as f64 / height as f64;
             height = target_height as u32;
             width = ((width as f64 * ratio).round() as u32).max(1);
             current = current.resize_exact(width, height, imageops::FilterType::Lanczos3);
         }
-    }
     std::fs::create_dir_all(artifacts_dir).map_err(|e| e.to_string())?;
     let output = artifacts_dir.join(format!("image-{}.png", &sha256_hex(format!("{}:{width}x{height}:{degrees}", path.display()).as_bytes())[..8]));
     current.save(&output).map_err(|e| e.to_string())?;
@@ -578,11 +570,10 @@ pub fn learned_skills(data_dir: &Path, storage: &Storage, args: &Value) -> Resul
             let mut items = Vec::new();
             if let Ok(entries) = std::fs::read_dir(&dir) {
                 for entry in entries.flatten() {
-                    if let Some(name) = entry.path().file_stem().and_then(|s| s.to_str()) {
-                        if let Ok(skill) = read_skill(name) {
+                    if let Some(name) = entry.path().file_stem().and_then(|s| s.to_str())
+                        && let Ok(skill) = read_skill(name) {
                             items.push(format!("- {}: {}", skill["name"].as_str().unwrap_or(name), skill["description"].as_str().unwrap_or("")));
                         }
-                    }
                 }
             }
             items.sort();
@@ -603,11 +594,10 @@ pub fn learned_skills(data_dir: &Path, storage: &Storage, args: &Value) -> Resul
             if description.chars().count() > 200 { return Err("description: лимит 200 символов.".into()); }
             if body.chars().count() > 6_000 { return Err(format!("Тело {} символов, лимит 6000.", body.chars().count())); }
             let cleaned = clean(body)?;
-            if let Ok(existing) = read_skill(name) {
-                if existing["body_hash"].as_str() != Some(&sha256_hex(existing["body"].as_str().unwrap_or("").as_bytes())) {
+            if let Ok(existing) = read_skill(name)
+                && existing["body_hash"].as_str() != Some(&sha256_hex(existing["body"].as_str().unwrap_or("").as_bytes())) {
                     return Err(format!("Навык «{name}» правили руками. Перезапись запрещена; попроси пользователя решить."));
                 }
-            }
             std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
             let now = now_iso8601();
             let created = read_skill(name).ok().and_then(|skill| skill["created"].as_str().map(str::to_string)).unwrap_or_else(|| now.clone());

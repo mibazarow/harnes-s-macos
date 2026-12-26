@@ -285,13 +285,12 @@ impl ToolRegistry {
                 let regex = Regex::new(&format!("(?i){}", regex::escape(query))).map_err(|e| e.to_string())?;
                 let mut hits = Vec::new();
                 for file in collect_files(&self.workspace, 4_000) {
-                    if let Ok(text) = std::fs::read_to_string(&file) {
-                        if regex.is_match(&text) {
+                    if let Ok(text) = std::fs::read_to_string(&file)
+                        && regex.is_match(&text) {
                             let line = text.lines().find(|line| regex.is_match(line)).unwrap_or("");
                             hits.push(format!("{}: {}", file.display(), line.trim()));
                             if hits.len() >= limit { break; }
                         }
-                    }
                 }
                 if hits.is_empty() { Ok("совпадений не найдено".into()) } else { Ok(hits.join("\n")) }
             }
@@ -534,7 +533,7 @@ impl ToolRegistry {
                 let prompt = args.get("prompt").and_then(Value::as_str).ok_or("prompt обязателен")?;
                 let interval = args.get("interval_minutes").and_then(Value::as_i64).unwrap_or(1440);
                 let next = args.get("fires_at").and_then(Value::as_str).map(str::to_string)
-                    .unwrap_or_else(|| crate::storage::now_iso8601());
+                    .unwrap_or_else(crate::storage::now_iso8601);
                 let schedule = storage.add_schedule(title, prompt, interval, &next).map_err(|e| e.to_string())?;
                 Ok(format!("расписание #{} добавлено: {}", schedule.id, schedule.title))
             }
@@ -561,7 +560,7 @@ impl ToolRegistry {
                 let target = self.data_dir.join("config/skills");
                 std::fs::create_dir_all(&target).map_err(|e| e.to_string())?;
                 if source.starts_with("http://") || source.starts_with("https://") {
-                    let text = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().map_err(|e| e.to_string())?
+                    let text = crate::services::http_client(30)?
                         .get(source).header("User-Agent", "HARNESS-S-Tauri/0.1").send().await.map_err(|e| e.to_string())?
                         .error_for_status().map_err(|e| e.to_string())?.text().await.map_err(|e| e.to_string())?;
                     if args.get("confirm").and_then(Value::as_bool) != Some(true) {
@@ -643,7 +642,7 @@ impl ToolRegistry {
             "webfetch" => {
                 let url = args.get("url").and_then(Value::as_str).ok_or("url обязателен")?;
                 let max = args.get("max_chars").and_then(Value::as_u64).unwrap_or(30_000) as usize;
-                let response = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().map_err(|e| e.to_string())?
+                let response = crate::services::http_client(30)?
                     .get(url).header("User-Agent", "HARNESS-S-Tauri/0.1").send().await.map_err(|e| e.to_string())?;
                 let status = response.status();
                 let text = response.text().await.map_err(|e| e.to_string())?;
@@ -653,14 +652,15 @@ impl ToolRegistry {
             "websearch" => {
                 let query = args.get("query").and_then(Value::as_str).ok_or("query обязателен")?;
                 let url = format!("https://html.duckduckgo.com/html/?q={}", urlencode(query));
-                let html = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().map_err(|e| e.to_string())?
+                let html = crate::services::http_client(30)?
                     .get(&url).header("User-Agent", "Mozilla/5.0 HARNESS-S").send().await.map_err(|e| e.to_string())?
                     .text().await.map_err(|e| e.to_string())?;
                 let regex = Regex::new(r#"result__a[^>]*href="([^"]+)"[^>]*>(.*?)</a>"#).map_err(|e| e.to_string())?;
+                let strip_tags = Regex::new("<[^>]+>").unwrap();
                 let mut results = Vec::new();
                 for capture in regex.captures_iter(&html).take(8) {
                     let link = capture.get(1).map(|m| m.as_str()).unwrap_or("");
-                    let title = Regex::new("<[^>]+>").unwrap().replace_all(capture.get(2).map(|m| m.as_str()).unwrap_or(""), "").to_string();
+                    let title = strip_tags.replace_all(capture.get(2).map(|m| m.as_str()).unwrap_or(""), "").to_string();
                     results.push(format!("- {title}\n  {link}"));
                 }
                 Ok(if results.is_empty() { "поиск не вернул результатов".into() } else { results.join("\n") })
@@ -941,13 +941,12 @@ impl ToolRegistry {
                 // Snapshot files that are about to be committed into file_versions.
                 for line in git_output(["status", "--porcelain"]).lines() {
                     let path = line.get(3..).unwrap_or("").trim();
-                    if let Ok(content) = std::fs::read(root.join(path)) {
-                        if let Ok(version) = storage.add_file_version(path, &crate::storage::now_iso8601()) {
+                    if let Ok(content) = std::fs::read(root.join(path))
+                        && let Ok(version) = storage.add_file_version(path, &crate::storage::now_iso8601()) {
                             let dir = self.data_dir.join("versions");
                             let _ = std::fs::create_dir_all(&dir);
                             let _ = std::fs::write(dir.join(format!("{}.v{}", crate::storage::sha256_hex(path.as_bytes()), version.id)), content);
                         }
-                    }
                 }
                 let mut add = tokio::process::Command::new("git");
                 add.current_dir(&root).arg("add");

@@ -1,6 +1,6 @@
 [package]
 name = "harness-tauri"
-version = "2.2.3"
+version = "2.5.0"
 description = "HARNES-S port on Tauri 2: Rust core + web UI"
 authors = ["Mihail Bazarow"]
 edition = "2024"

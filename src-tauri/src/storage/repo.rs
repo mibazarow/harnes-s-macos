@@ -579,8 +579,6 @@ impl Storage {
     }
 
     pub fn set_default_provider(&self, id: &str) -> Result<()> {
-        let tx_unused = ();
-        let _ = tx_unused;
         self.conn.execute("UPDATE providers SET is_default = 0", [])?;
         self.conn.execute(
             "UPDATE providers SET is_default = 1, updated_at = ?1 WHERE id = ?2",

@@ -177,6 +177,7 @@ impl ContextComposer {
         WindowBudget { window, output_reserve, usable, threshold_tokens, target_tokens }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn plan(
         &self,
         system_prompt: &str,
