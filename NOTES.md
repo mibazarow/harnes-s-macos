@@ -69,7 +69,7 @@ cd .. && pnpm tauri build
 - `pnpm tauri build` — собраны
   `src-tauri/target/release/bundle/macos/HARNES-S.app` и
   `src-tauri/target/release/bundle/dmg/HARNES-S_0.1.0_aarch64.dmg`.
-- `cd src-tauri && cargo test --release` — 33 теста, 0 падений
+- `cd src-tauri && cargo test --release` — 42 теста, 0 падений
   (схема, CRUD/FTS, память, Ollama/mock embeddings, промпт, контекст, safety,
   88 инструментов, mock-SSE, patch/документы/изображения/learned skills, Unicode-обрезка).
 - Схема пустой базы: 45 миграций, 91 строка `sqlite_master`, совпадение с

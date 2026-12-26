@@ -6,6 +6,8 @@ use crate::context::ToolSchema;
 use crate::storage::repo::Provider;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -326,6 +328,25 @@ impl ProviderClient {
         messages: &[ProviderMessage],
         tools: &[ToolSchema],
         cache_key: Option<&str>,
+        emit: F,
+    ) -> Result<Option<String>, ProviderError>
+    where
+        F: FnMut(ProviderEvent),
+    {
+        self.stream_cancellable(provider, model, messages, tools, cache_key, None, emit).await
+    }
+
+    /// Same as `stream`, but stops promptly when `running` becomes `false`: the
+    /// in-flight HTTP request, retry sleep and SSE reader are all dropped. `Ok(None)`
+    /// with a cleared flag means "cancelled by the person", not "finished".
+    pub async fn stream_cancellable<F>(
+        &self,
+        provider: &Provider,
+        model: &str,
+        messages: &[ProviderMessage],
+        tools: &[ToolSchema],
+        cache_key: Option<&str>,
+        running: Option<Arc<AtomicBool>>,
         mut emit: F,
     ) -> Result<Option<String>, ProviderError>
     where
@@ -343,6 +364,9 @@ impl ProviderClient {
         let mut retries = 0usize;
 
         loop {
+            if aborted(&running) {
+                return Ok(None);
+            }
             let body = encode_request(
                 model, messages, ReasoningLevel::parse(&provider.reasoning_level), tools,
                 &options, cache_key.filter(|_| local), local,
@@ -353,7 +377,10 @@ impl ProviderClient {
             if !provider.api_key.is_empty() {
                 request = request.bearer_auth(&provider.api_key);
             }
-            let response = request.send().await.map_err(|error| {
+            let Some(response_result) = wait_or_abort(request.send(), &running).await else {
+                return Ok(None);
+            };
+            let response = response_result.map_err(|error| {
                 ProviderError::Http { status: 0, body: error.to_string() }
             })?;
             let status = response.status();
@@ -367,7 +394,9 @@ impl ProviderClient {
                 if is_transient(status.as_u16()) && retries < self.retry_delays.len() {
                     let delay = self.retry_delays[retries].clamp(0.0, 30.0);
                     retries += 1;
-                    tokio::time::sleep(Duration::from_secs_f64(delay)).await;
+                    if wait_or_abort(tokio::time::sleep(Duration::from_secs_f64(delay)), &running).await.is_none() {
+                        return Ok(None);
+                    }
                     continue;
                 }
                 return Err(ProviderError::Http {
@@ -382,7 +411,11 @@ impl ProviderClient {
             let mut finish_reason: Option<String> = None;
             let mut saw_anything = false;
 
-            while let Some(chunk) = stream.next().await {
+            loop {
+                let Some(next) = wait_or_abort(stream.next(), &running).await else {
+                    return Ok(None);
+                };
+                let Some(chunk) = next else { break };
                 let chunk = chunk.map_err(|error| ProviderError::Http { status: 0, body: error.to_string() })?;
                 buffer.push_str(&String::from_utf8_lossy(&chunk));
                 while let Some(newline) = buffer.find('\n') {
@@ -444,6 +477,9 @@ impl ProviderClient {
                     }
                 }
             }
+            if aborted(&running) {
+                return Ok(None);
+            }
             for mut call in pending.into_values().filter(|call| !call.name.is_empty()) {
                 if call.id.is_empty() { call.id = format!("call_{}", uuid_simple()); }
                 emit(ProviderEvent::ToolCall { id: call.id, name: call.name, arguments: call.arguments });
@@ -452,6 +488,29 @@ impl ProviderClient {
                 emit(ProviderEvent::Finished(finish_reason.clone().unwrap_or_else(|| "stop".into())));
             }
             return Ok(finish_reason);
+        }
+    }
+}
+
+fn aborted(running: &Option<Arc<AtomicBool>>) -> bool {
+    running.as_ref().map(|flag| !flag.load(Ordering::SeqCst)).unwrap_or(false)
+}
+
+/// Races a future against a 50 ms cancellation poll. Works for reqwest's non-Unpin
+/// response futures and for `StreamExt::next` without an extra async runtime.
+pub(crate) async fn wait_or_abort<F: std::future::Future>(
+    future: F,
+    running: &Option<Arc<AtomicBool>>,
+) -> Option<F::Output> {
+    let Some(flag) = running else { return Some(future.await) };
+    tokio::pin!(future);
+    loop {
+        if !flag.load(Ordering::SeqCst) { return None; }
+        let tick = tokio::time::sleep(Duration::from_millis(50));
+        tokio::pin!(tick);
+        tokio::select! {
+            output = &mut future => return Some(output),
+            _ = &mut tick => {}
         }
     }
 }
@@ -495,5 +554,20 @@ mod tests {
         assert_eq!(minimal["cache_prompt"], true);
         assert!(rejects_sampling_fields(r#"{"error":{"message":"Некорректный запрос","code":"invalid_request"}}"#));
         assert!(!rejects_sampling_fields(r#"{"error":"bad"}"#));
+    }
+
+    #[tokio::test]
+    async fn wait_or_abort_cancels_a_pending_future() {
+        let flag = Arc::new(AtomicBool::new(true));
+        let running = Some(flag.clone());
+        let setter = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            flag.store(false, Ordering::SeqCst);
+        });
+        let started = std::time::Instant::now();
+        let result = wait_or_abort(tokio::time::sleep(Duration::from_secs(10)), &running).await;
+        assert!(result.is_none(), "cancelled future must return None");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        setter.await.unwrap();
     }
 }

@@ -38,6 +38,8 @@ let pendingTextPaintTimer: number | null = null;
 let commandsCache: [string, string][] | null = null;
 let memorySearchTimer: number | null = null;
 let transcriptSearchTimer: number | null = null;
+interface QueuedMessage { text: string; plan: boolean; }
+const messageQueue: QueuedMessage[] = [];
 let paletteIndex = 0;
 let paletteItems: Json[] = [];
 let searchMatches: HTMLElement[] = [];
@@ -84,39 +86,175 @@ function highlightCode(code: string): string {
   return html;
 }
 
-function inlineMarkdown(text: string): string {
+function formatInlineSegment(text: string): string {
   let html = escapeHtml(text);
-  html = html.replace(/`([^`]+)`/g, "<code>$1</code>");
+  html = html.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noreferrer">$1</a>');
   html = html.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
-  html = html.replace(/\*([^*]+)\*/g, "<em>$1</em>");
-  html = html.replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g, '<a href="$2" target="_blank" rel="noreferrer">$1</a>');
+  html = html.replace(/__([^_]+)__/g, "<strong>$1</strong>");
+  html = html.replace(/~~([^~]+)~~/g, "<del>$1</del>");
+  html = html.replace(/\*([^*\n]+)\*/g, "<em>$1</em>");
+  html = html.replace(/(^|[^\w])_([^_\n]+)_(?=$|[^\w])/g, "$1<em>$2</em>");
+  html = html.replace(/&lt;br\s*\/?&gt;/gi, "<br>");
   return html;
 }
 
+function inlineMarkdown(text: string): string {
+  // Code spans are isolated first so markdown markers inside `code` stay literal.
+  const parts = text.split(/(`[^`\n]+`)/g);
+  return parts.map((part) => {
+    if (part.length >= 2 && part.startsWith("`") && part.endsWith("`")) {
+      return `<code>${escapeHtml(part.slice(1, -1))}</code>`;
+    }
+    return formatInlineSegment(part);
+  }).join("");
+}
+
+function splitTableRow(line: string): string[] {
+  let row = line.trim();
+  if (row.startsWith("|")) row = row.slice(1);
+  if (row.endsWith("|") && !row.endsWith("\\|")) row = row.slice(0, -1);
+  const cells: string[] = [];
+  let current = "";
+  let escaped = false;
+  for (const ch of row) {
+    if (escaped) { current += ch; escaped = false; continue; }
+    if (ch === "\\") { escaped = true; continue; }
+    if (ch === "|") { cells.push(current.trim()); current = ""; continue; }
+    current += ch;
+  }
+  cells.push(current.trim());
+  return cells;
+}
+
+function isTableSeparator(line: string): boolean {
+  if (!line.includes("-")) return false;
+  const cells = splitTableRow(line);
+  return cells.length > 0 && cells.every((cell) => /^:?-{3,}:?$/.test(cell.trim()));
+}
+
+function tableAlign(cell: string): string {
+  const value = cell.trim();
+  const left = value.startsWith(":");
+  const right = value.endsWith(":");
+  if (left && right) return "center";
+  if (right) return "right";
+  if (left) return "left";
+  return "";
+}
+
+function startsMarkdownBlock(lines: string[], index: number): boolean {
+  const line = lines[index];
+  if (/^\s*(```|~~~)/.test(line)) return true;
+  if (/^\s{0,3}#{1,6}\s+/.test(line)) return true;
+  if (/^\s{0,3}>\s?/.test(line)) return true;
+  if (/^\s*([-*+]|\d+[.)])\s+/.test(line)) return true;
+  if (/^\s{0,3}([-*_])(?:\s*\1){2,}\s*$/.test(line)) return true;
+  if (line.includes("|") && index + 1 < lines.length && isTableSeparator(lines[index + 1])) return true;
+  return false;
+}
+
 function renderMarkdown(text: string): string {
-  const parts = text.split("```");
-  let html = "";
-  for (let index = 0; index < parts.length; index += 1) {
-    const chunk = parts[index];
-    if (index % 2 === 1) {
-      const newline = chunk.indexOf("\n");
-      const code = newline >= 0 ? chunk.slice(newline + 1) : chunk;
-      html += `<pre><code>${highlightCode(code.replace(/\n$/, ""))}</code></pre>`;
+  const lines = text.replace(/\r\n?/g, "\n").split("\n");
+  const html: string[] = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!line.trim()) { i += 1; continue; }
+
+    const fence = line.match(/^\s*(`{3,}|~{3,})\s*([\w+-]*)\s*$/);
+    if (fence) {
+      const marker = fence[1][0];
+      const lang = (fence[2] || "").replace(/[^a-zA-Z0-9_-]/g, "");
+      const closing = marker === "`" ? /^\s*`{3,}\s*$/ : /^\s*~{3,}\s*$/;
+      const code: string[] = [];
+      i += 1;
+      while (i < lines.length && !closing.test(lines[i])) {
+        code.push(lines[i]);
+        i += 1;
+      }
+      if (i < lines.length) i += 1;
+      html.push(`<pre><code${lang ? ` class="language-${lang}"` : ""}>${highlightCode(code.join("\n"))}</code></pre>`);
       continue;
     }
-    const paragraphs = chunk.split(/\n{2,}/).map((part) => part.trim()).filter(Boolean);
-    for (const paragraph of paragraphs) {
-      const lines = paragraph.split("\n");
-      if (lines.every((line) => /^\s*[-*]\s+/.test(line))) {
-        html += `<ul>${lines.map((line) => `<li>${inlineMarkdown(line.replace(/^\s*[-*]\s+/, ""))}</li>`).join("")}</ul>`;
-      } else if (lines.every((line) => /^\s*\d+[.)]\s+/.test(line))) {
-        html += `<ol>${lines.map((line) => `<li>${inlineMarkdown(line.replace(/^\s*\d+[.)]\s+/, ""))}</li>`).join("")}</ol>`;
-      } else {
-        html += `<p>${lines.map(inlineMarkdown).join("<br>")}</p>`;
-      }
+
+    const heading = line.match(/^\s{0,3}(#{1,6})\s+(.+?)\s*#*\s*$/);
+    if (heading) {
+      const level = heading[1].length;
+      html.push(`<h${level}>${inlineMarkdown(heading[2])}</h${level}>`);
+      i += 1;
+      continue;
     }
+
+    if (/^\s{0,3}([-*_])(?:\s*\1){2,}\s*$/.test(line)) {
+      html.push("<hr>");
+      i += 1;
+      continue;
+    }
+
+    if (/^\s{0,3}>\s?/.test(line)) {
+      const quoted: string[] = [];
+      while (i < lines.length && /^\s{0,3}>\s?/.test(lines[i])) {
+        quoted.push(lines[i].replace(/^\s{0,3}>\s?/, ""));
+        i += 1;
+      }
+      html.push(`<blockquote>${renderMarkdown(quoted.join("\n"))}</blockquote>`);
+      continue;
+    }
+
+    if (line.includes("|") && i + 1 < lines.length && isTableSeparator(lines[i + 1])) {
+      const headers = splitTableRow(line);
+      const aligns = splitTableRow(lines[i + 1]).map(tableAlign);
+      i += 2;
+      const rows: string[][] = [];
+      while (i < lines.length && lines[i].trim() && lines[i].includes("|")) {
+        rows.push(splitTableRow(lines[i]));
+        i += 1;
+      }
+      const alignAttr = (index: number) => aligns[index] ? ` style="text-align:${aligns[index]}"` : "";
+      const headHtml = headers.map((cell, index) => `<th${alignAttr(index)}>${inlineMarkdown(cell)}</th>`).join("");
+      const bodyHtml = rows.map((row) =>
+        `<tr>${headers.map((_, index) => `<td${alignAttr(index)}>${inlineMarkdown(row[index] ?? "")}</td>`).join("")}</tr>`
+      ).join("");
+      html.push(`<div class="table-wrap"><table><thead><tr>${headHtml}</tr></thead><tbody>${bodyHtml}</tbody></table></div>`);
+      continue;
+    }
+
+    const unordered = /^\s*[-*+]\s+/.test(line);
+    const ordered = /^\s*\d+[.)]\s+/.test(line);
+    if (unordered || ordered) {
+      const items: string[] = [];
+      while (i < lines.length) {
+        const match = ordered ? lines[i].match(/^\s*\d+[.)]\s+(.*)$/) : lines[i].match(/^\s*[-*+]\s+(.*)$/);
+        if (!match) break;
+        let item = match[1];
+        i += 1;
+        while (i < lines.length && /^\s{2,}\S/.test(lines[i]) && !/^\s*([-*+]|\d+[.)])\s+/.test(lines[i])) {
+          item += ` ${lines[i].trim()}`;
+          i += 1;
+        }
+        let checkbox = "";
+        const task = item.match(/^\[([ xX])\]\s+(.*)$/);
+        if (task) {
+          checkbox = `<input type="checkbox" disabled${task[1].toLowerCase() === "x" ? " checked" : ""}> `;
+          item = task[2];
+        }
+        items.push(`<li${checkbox ? ' class="task-item"' : ""}>${checkbox}${inlineMarkdown(item)}</li>`);
+      }
+      html.push(ordered ? `<ol>${items.join("")}</ol>` : `<ul>${items.join("")}</ul>`);
+      continue;
+    }
+
+    const paragraph: string[] = [line];
+    i += 1;
+    while (i < lines.length && lines[i].trim() && !startsMarkdownBlock(lines, i)) {
+      paragraph.push(lines[i]);
+      i += 1;
+    }
+    html.push(`<p>${paragraph.map(inlineMarkdown).join("<br>")}</p>`);
   }
-  return html;
+
+  return html.join("");
 }
 
 function parseList(raw: unknown): string[] {
@@ -585,12 +723,54 @@ async function boot(): Promise<void> {
   }
 }
 
+function renderQueue(): void {
+  const strip = document.querySelector<HTMLElement>("#queue-strip");
+  if (!strip) return;
+  if (messageQueue.length === 0) {
+    strip.classList.add("hidden");
+    strip.innerHTML = "";
+    return;
+  }
+  strip.classList.remove("hidden");
+  strip.innerHTML = `<span class="queue-title">В очереди:</span>` + messageQueue.map((item, index) =>
+    `<span class="queue-chip"><span class="text" title="${escapeHtml(item.text)}">${escapeHtml(item.text)}</span><button type="button" data-queue-remove="${index}" title="Убрать из очереди">✕</button></span>`
+  ).join("");
+}
+
+function updateComposerSendState(): void {
+  btnSend.disabled = !composer.value.trim();
+}
+
 async function sendMessage(): Promise<void> {
   const text = composer.value.trim();
-  if (!text || streaming) return;
+  if (!text) return;
   composer.value = "";
   composer.style.height = "auto";
   slashHints.classList.add("hidden");
+  updateComposerSendState();
+  if (streaming) {
+    // Enter while the previous answer is still being generated: keep the message
+    // in the queue and send it as soon as the current turn finishes.
+    messageQueue.push({ text, plan: planMode });
+    renderQueue();
+    composer.focus();
+    return;
+  }
+  await sendNow({ text, plan: planMode });
+  await drainMessageQueue();
+}
+
+async function drainMessageQueue(): Promise<void> {
+  while (!streaming && messageQueue.length > 0) {
+    const next = messageQueue.shift();
+    if (!next) break;
+    renderQueue();
+    await sendNow(next);
+  }
+}
+
+async function sendNow(item: QueuedMessage): Promise<void> {
+  const text = item.text;
   streaming = true;
   currentStream = { text: "", reasoning: "", tools: [] };
   streamingDirty = { text: false, reasoning: false, tools: false };
@@ -599,13 +779,14 @@ async function sendMessage(): Promise<void> {
     window.clearTimeout(pendingTextPaintTimer);
     pendingTextPaintTimer = null;
   }
-  btnSend.classList.add("hidden");
+  btnSend.classList.remove("hidden");
+  btnStop.disabled = false;
   btnStop.classList.remove("hidden");
   messages.push({ id: `local-${Date.now()}`, role: "user", text });
   stickToBottom = true;
   renderThread();
   try {
-    await invoke("send_chat", { request: { text, plan: planMode } });
+    await invoke("send_chat", { request: { text, plan: item.plan } });
     streaming = false;
     currentStream = null;
     await refreshMessages();
@@ -620,11 +801,17 @@ async function sendMessage(): Promise<void> {
     currentStream = null;
     btnSend.classList.remove("hidden");
     btnStop.classList.add("hidden");
+    btnStop.disabled = false;
+    updateComposerSendState();
     updateChips();
   }
 }
 
 async function stopGeneration(): Promise<void> {
+  if (!streaming) return;
+  btnStop.disabled = true;
+  messageQueue.length = 0;
+  renderQueue();
   await invoke("abort_chat").catch(() => undefined);
 }
 
@@ -1052,9 +1239,19 @@ function wire(): void {
     stickToBottom = distanceFromBottom <= 90;
     if (thread.scrollTop <= 80 && hasOlderMessages && !loadingOlder) void loadOlderMessages();
   });
+  $("#queue-strip").addEventListener("click", (event) => {
+    const button = (event.target as HTMLElement).closest<HTMLElement>("[data-queue-remove]");
+    if (!button) return;
+    const index = Number(button.dataset.queueRemove);
+    if (Number.isInteger(index) && index >= 0 && index < messageQueue.length) {
+      messageQueue.splice(index, 1);
+      renderQueue();
+    }
+  });
   composer.addEventListener("input", () => {
     composer.style.height = "auto";
     composer.style.height = `${Math.min(composer.scrollHeight, 180)}px`;
+    updateComposerSendState();
     void refreshSlashHints();
   });
   composer.addEventListener("keydown", (event) => {
@@ -1136,6 +1333,7 @@ function wire(): void {
     else if (key === "k" && event.shiftKey) { event.preventDefault(); messages = []; hasOlderMessages = false; renderThread(); }
     else if (key === "g") { event.preventDefault(); searchIndex += event.shiftKey ? -1 : 1; focusSearch(); }
   });
+  updateComposerSendState();
 }
 
 async function wireEvents(): Promise<void> {

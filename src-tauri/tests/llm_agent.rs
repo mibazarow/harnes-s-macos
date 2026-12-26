@@ -112,6 +112,22 @@ async fn provider_retries_generic_invalid_request_without_penalties() {
 }
 
 #[tokio::test]
+async fn agent_loop_exits_immediately_when_stopped() {
+    use std::sync::atomic::AtomicBool;
+    let mut storage = Storage::open_in_memory().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut registry = ToolRegistry::new(dir.path().to_path_buf(), dir.path().join("data"));
+    let mut agent = AgentLoop::new(provider("http://127.0.0.1:9/v1"), "m", &mut registry, &mut storage);
+    agent.running = Some(Arc::new(AtomicBool::new(false)));
+    let mut events: Vec<AgentEvent> = Vec::new();
+    let started = std::time::Instant::now();
+    agent.run(vec![ProviderMessage::new(Role::User, "hi")], |event| events.push(event)).await.unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    assert!(matches!(events.last(), Some(AgentEvent::Completed)));
+    assert!(!events.iter().any(|event| matches!(event, AgentEvent::Delta { .. })));
+}
+
+#[tokio::test]
 async fn agent_loop_streams_delta_and_completes() {
     let server = start_mock(vec![(200, vec![
         r#"{"choices":[{"delta":{"reasoning_content":"думаю"}}]}"#,

@@ -361,7 +361,6 @@ async fn send_chat(
     use tauri::Emitter;
     let text = request.text.trim().to_string();
     if text.is_empty() { return Err("пустое сообщение".into()); }
-    state.running.store(true, std::sync::atomic::Ordering::SeqCst);
     let data_dir = state.data_dir.clone();
     let workspace = state.workspace.lock().await.clone();
     let mut settings = AppSettings::load(&data_dir);
@@ -458,9 +457,11 @@ async fn send_chat(
     let mut reasoning = String::new();
     let mut tool_events: Vec<Value> = Vec::new();
     let cache_key = format!("tauri-{}", std::process::id());
+    state.running.store(true, std::sync::atomic::Ordering::SeqCst);
     let result = {
         let mut agent = AgentLoop::new(provider.clone(), &model, &mut registry, storage);
         agent.cache_key = Some(cache_key.clone());
+        agent.running = Some(state.running.clone());
         let app_events = app.clone();
         let running = state.running.clone();
         agent.run(history, |event| {
@@ -476,10 +477,16 @@ async fn send_chat(
             let _ = app_events.emit("chat-event", &event);
         }).await
     };
+    let aborted = !state.running.load(std::sync::atomic::Ordering::SeqCst);
+    state.running.store(false, std::sync::atomic::Ordering::SeqCst);
     let assistant_text = if full_text.trim().is_empty() {
-        match result {
-            Ok(()) => "_Пустой ответ._".to_string(),
-            Err(error) => format!("Ошибка: {error}"),
+        if aborted {
+            "_Остановлено._".to_string()
+        } else {
+            match result {
+                Ok(()) => "_Пустой ответ._".to_string(),
+                Err(error) => format!("Ошибка: {error}"),
+            }
         }
     } else { full_text };
     let assistant = storage.add_message(NewMessage {
@@ -489,6 +496,12 @@ async fn send_chat(
         run_id: Some(cache_key),
         ..Default::default()
     }).map_err(|e| e.to_string())?;
+    if aborted {
+        let _ = storage.conn.execute(
+            "UPDATE messages SET status = 'cancelled' WHERE id = ?1",
+            rusqlite::params![assistant.id],
+        );
+    }
     if !tool_events.is_empty() {
         let raw = serde_json::to_string(&tool_events).unwrap_or_else(|_| "[]".into());
         let _ = storage.conn.execute("UPDATE messages SET tools = ?1 WHERE id = ?2", rusqlite::params![raw, assistant.id]);

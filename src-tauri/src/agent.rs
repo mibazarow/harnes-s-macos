@@ -9,6 +9,8 @@ use crate::storage::repo::Provider;
 use crate::storage::Storage;
 use crate::tools::{ToolRegistry, ToolResult};
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 pub const MAX_STEPS: usize = 300;
 pub const RUN_OUTPUT_BUDGET: usize = 160_000;
@@ -45,6 +47,9 @@ pub struct AgentLoop<'a> {
     pub max_steps: Option<usize>,
     pub run_output_budget: usize,
     pub cache_key: Option<String>,
+    /// Shared with the UI Stop button: false aborts the HTTP stream, retries, the
+    /// agent loop and the currently awaited tool.
+    pub running: Option<Arc<AtomicBool>>,
 }
 
 impl<'a> AgentLoop<'a> {
@@ -63,7 +68,12 @@ impl<'a> AgentLoop<'a> {
             max_steps: Some(MAX_STEPS),
             run_output_budget: RUN_OUTPUT_BUDGET,
             cache_key: None,
+            running: None,
         }
+    }
+
+    fn is_aborted(&self) -> bool {
+        self.running.as_ref().map(|flag| !flag.load(Ordering::SeqCst)).unwrap_or(false)
     }
 
     pub fn estimate_tokens(messages: &[ProviderMessage], schemas: &[ToolSchema]) -> usize {
@@ -124,14 +134,18 @@ impl<'a> AgentLoop<'a> {
         let mut run_output_chars = 0usize;
 
         loop {
+            if self.is_aborted() {
+                emit(AgentEvent::Completed);
+                return Ok(());
+            }
             emit(AgentEvent::StepStarted { step });
             let mut streamed_text = String::new();
             let mut calls: Vec<ToolCall> = Vec::new();
             let mut finish_reason: Option<String> = None;
             let mut stream_error: Option<ProviderError> = None;
-            let result = self.client.stream(
+            let result = self.client.stream_cancellable(
                 &self.provider, &self.model, &messages, schemas,
-                self.cache_key.as_deref(),
+                self.cache_key.as_deref(), self.running.clone(),
                 |event| match event {
                     ProviderEvent::Delta(text) => { streamed_text.push_str(&text); emit(AgentEvent::Delta { text }); }
                     ProviderEvent::Reasoning(text) => emit(AgentEvent::Reasoning { text }),
@@ -143,6 +157,10 @@ impl<'a> AgentLoop<'a> {
                 },
             ).await;
             if let Err(error) = result { stream_error = Some(error); }
+            if self.is_aborted() {
+                emit(AgentEvent::Completed);
+                return Ok(());
+            }
             if let Some(error) = stream_error {
                 return Err(error);
             }
@@ -165,6 +183,10 @@ impl<'a> AgentLoop<'a> {
                 });
             }
             for call in &calls {
+                if self.is_aborted() {
+                    emit(AgentEvent::Completed);
+                    return Ok(());
+                }
                 let call_summary = summary_for_call(call);
                 if let Some(reason) = irreversible_refusal(&call.name, &call.arguments) {
                     let result = ToolResult::err(format!("ОТКАЗ: {reason}"));
@@ -177,7 +199,17 @@ impl<'a> AgentLoop<'a> {
                     messages.push(ProviderMessage::tool(UntrustedContent::wrap(&result.output, "safety"), &call.id));
                     continue;
                 }
-                let result = self.registry.execute(self.storage, call).await;
+                let running = self.running.clone();
+                let Some(result) = crate::llm::wait_or_abort(
+                    self.registry.execute(self.storage, call), &running
+                ).await else {
+                    emit(AgentEvent::Completed);
+                    return Ok(());
+                };
+                if self.is_aborted() {
+                    emit(AgentEvent::Completed);
+                    return Ok(());
+                }
                 let raw = Self::tool_content(&result);
                 let fitted = Self::fit_tool_content(&raw, self.run_output_budget.saturating_sub(run_output_chars));
                 run_output_chars += fitted.chars().count();

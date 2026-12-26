@@ -811,13 +811,119 @@ impl Storage {
             "UPDATE memory SET valid_to = ?1, archived = 1, updated_at = ?1 WHERE id = ?2",
             params![now, old_id],
         )?;
+        // The old row stays in history but its vector must not keep answering searches.
+        self.conn.execute(
+            "DELETE FROM embeddings WHERE ref_kind = 'memory' AND ref_id = ?1",
+            [old_id.to_string()],
+        )?;
         let new = self.add_memory(replacement)?;
         self.conn.execute(
-            "UPDATE memory SET supersedes_id = ?1 WHERE id = ?2",
-            params![old_id, new.id],
+            "UPDATE memory SET supersedes_id = ?1, updated_at = ?2 WHERE id = ?3",
+            params![old_id, now, new.id],
         )?;
+        let _ = self.conn.execute(
+            "INSERT OR IGNORE INTO memory_links (from_id, to_id, relation, created_at)
+             VALUES (?1, ?2, 'supersedes', ?3)",
+            params![new.id, old_id, now],
+        );
         self.get_memory(new.id)?
             .ok_or_else(|| StorageError::Invalid("новая запись не найдена".into()))
+    }
+
+    /// Consolidates several active records into one new row. Sources stay readable
+    /// through history=true: archived + valid_to + merged_into point at the summary.
+    pub fn merge_memory_sources(
+        &mut self,
+        ids: &[i64],
+        mut replacement: MemoryInput,
+    ) -> Result<(MemoryRecord, Vec<i64>)> {
+        let ids: Vec<i64> = ids.iter().copied().collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+        if ids.len() < 2 {
+            return Err(StorageError::Invalid(
+                "supersedes_id: для слияния нужны минимум два разных id.".into(),
+            ));
+        }
+        let mut sources = Vec::with_capacity(ids.len());
+        for id in &ids {
+            let record = self
+                .get_memory(*id)?
+                .ok_or_else(|| StorageError::Invalid(format!("запись #{id} не найдена")))?;
+            if record.archived || record.merged_into.is_some() {
+                return Err(StorageError::Invalid(format!(
+                    "запись #{id} уже архивная или слитая"
+                )));
+            }
+            sources.push(record);
+        }
+        let first = &sources[0];
+        if sources.iter().any(|record| {
+            record.scope != first.scope || record.workspace_root != first.workspace_root
+        }) {
+            return Err(StorageError::Invalid(
+                "Источники для слияния должны быть одной области.".into(),
+            ));
+        }
+        replacement.scope = first.scope.clone();
+        replacement.workspace_root = first.workspace_root.clone();
+        replacement.pinned = replacement.pinned || sources.iter().any(|record| record.pinned);
+        replacement.importance = replacement
+            .importance
+            .max(sources.iter().map(|record| record.importance).max().unwrap_or(1));
+
+        let new = self.add_memory(replacement)?;
+        if ids.contains(&new.id) {
+            return Err(StorageError::Invalid(
+                "Сводка совпала с одной из исходных записей; слияние отменено.".into(),
+            ));
+        }
+        let now = now_iso8601();
+        for id in &ids {
+            self.conn.execute(
+                "UPDATE memory SET merged_into = ?1, archived = 1, valid_to = ?2, updated_at = ?2 WHERE id = ?3",
+                params![new.id, now, id],
+            )?;
+            self.conn.execute(
+                "DELETE FROM embeddings WHERE ref_kind = 'memory' AND ref_id = ?1",
+                [id.to_string()],
+            )?;
+            let _ = self.conn.execute(
+                "INSERT OR IGNORE INTO memory_links (from_id, to_id, relation, created_at)
+                 VALUES (?1, ?2, 'supersedes', ?3)",
+                params![new.id, id, now],
+            );
+        }
+        self.conn.execute(
+            "UPDATE memory SET supersedes_id = ?1, updated_at = ?2 WHERE id = ?3",
+            params![ids[0], now, new.id],
+        )?;
+        let record = self
+            .get_memory(new.id)?
+            .ok_or_else(|| StorageError::Invalid("новая запись не найдена".into()))?;
+        Ok((record, ids))
+    }
+
+    /// Hides a record from search and prompt without deleting history or adding a
+    /// tombstone. Used by memory_forget mode=avoid.
+    pub fn avoid_memory(&mut self, id: i64, reason: Option<&str>) -> Result<bool> {
+        let now = now_iso8601();
+        let tx = self.conn.transaction()?;
+        let changed = tx.execute(
+            "UPDATE memory SET archived = 1, trust = 'stale', updated_at = ?1 WHERE id = ?2",
+            params![now, id],
+        )?;
+        if changed > 0 {
+            tx.execute(
+                "INSERT INTO memory_events (memory_id, kind, request_id, at, reason)
+                 VALUES (?1, 'feedback_incorrect', NULL, ?2, ?3)",
+                params![id, now, reason],
+            )?;
+            tx.execute(
+                "DELETE FROM embeddings WHERE ref_kind = 'memory' AND ref_id = ?1",
+                [id.to_string()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(changed > 0)
     }
 
     pub fn merge_memories(&self, from_id: i64, into_id: i64) -> Result<()> {
@@ -858,6 +964,10 @@ impl Storage {
         tx.execute(
             "UPDATE memory SET merged_into = NULL WHERE merged_into = ?1",
             [id],
+        )?;
+        tx.execute(
+            "DELETE FROM embeddings WHERE ref_kind = 'memory' AND ref_id = ?1",
+            [id.to_string()],
         )?;
         tx.execute("DELETE FROM memory WHERE id = ?1", [id])?;
         tx.commit()?;

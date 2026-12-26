@@ -316,7 +316,7 @@ impl ToolRegistry {
                 let cwd = args.get("cwd").and_then(Value::as_str).map(PathBuf::from).unwrap_or_else(|| self.workspace.clone());
                 let timeout_ms = args.get("timeout_ms").and_then(Value::as_u64).unwrap_or(600_000).min(600_000);
                 let cap = if args.get("max_output").and_then(Value::as_bool) == Some(true) { 200_000 } else { 20_000 };
-                let child = shell_command(command).current_dir(&cwd)
+                let child = shell_command(command).kill_on_drop(true).current_dir(&cwd)
                     .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).output();
                 let output = tokio::time::timeout(Duration::from_millis(timeout_ms), child).await
                     .map_err(|_| format!("команда превысила таймаут {timeout_ms} мс"))?.map_err(|e| e.to_string())?;
@@ -338,6 +338,34 @@ impl ToolRegistry {
             "todo_read" => Ok(storage.get_todo().map_err(|e| e.to_string())?.map(|todo| todo.payload).unwrap_or_else(|| "План пуст.".into())),
             "memory_add" => {
                 let text = args.get("text").and_then(Value::as_str).ok_or("text обязателен")?;
+                let supersedes: Option<Vec<i64>> = match args.get("supersedes_id") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::Number(number)) => {
+                        let id = number.as_i64().filter(|id| *id > 0)
+                            .ok_or("supersedes_id: ожидается положительный целый id или массив id.")?;
+                        Some(vec![id])
+                    }
+                    Some(Value::String(raw)) => {
+                        let id = raw.trim().trim_start_matches('#').parse::<i64>().ok().filter(|id| *id > 0)
+                            .ok_or("supersedes_id: ожидается положительный целый id или массив id.")?;
+                        Some(vec![id])
+                    }
+                    Some(Value::Array(items)) => {
+                        let mut ids = Vec::with_capacity(items.len());
+                        for item in items {
+                            let id = item.as_i64().filter(|id| *id > 0)
+                                .ok_or("supersedes_id: ожидается список целых положительных id.")?;
+                            ids.push(id);
+                        }
+                        ids.sort_unstable();
+                        ids.dedup();
+                        if ids.len() < 2 {
+                            return Err("supersedes_id: для слияния нужны минимум два разных id.".into());
+                        }
+                        Some(ids)
+                    }
+                    Some(_) => return Err("supersedes_id: ожидается положительный целый id или массив id.".into()),
+                };
                 let mut input = MemoryInput::new(text);
                 if let Some(kind) = args.get("kind").and_then(Value::as_str) { input.kind = kind.into(); }
                 if let Some(area) = args.get("area").and_then(Value::as_str) { input.area = area.into(); }
@@ -346,11 +374,26 @@ impl ToolRegistry {
                 input.importance = if args.get("critical").and_then(Value::as_bool) == Some(true) { 2 } else { 1 };
                 input.local_only = args.get("local_only").and_then(Value::as_bool).unwrap_or(false);
                 input.source = Some("chat".into());
-                let record = storage.add_memory(input).map_err(|e| e.to_string())?;
+                let (record, archived_ids) = match supersedes {
+                    None => (storage.add_memory(input).map_err(|e| e.to_string())?, Vec::new()),
+                    Some(ids) if ids.len() == 1 => {
+                        let old_id = ids[0];
+                        let record = storage.supersede_memory(old_id, input).map_err(|e| e.to_string())?;
+                        (record, vec![old_id])
+                    }
+                    Some(ids) => {
+                        storage.merge_memory_sources(&ids, input).map_err(|e| e.to_string())?
+                    }
+                };
                 if let Some(embedder) = self.embedder.as_deref() {
                     let _ = EmbeddingsService::index_memory(storage, embedder, record.id, &record.content);
                 }
-                Ok(format!("память #{} сохранена: {}", record.id, record.content))
+                if archived_ids.is_empty() {
+                    Ok(format!("память #{} сохранена: {}", record.id, record.content))
+                } else {
+                    let archived = archived_ids.iter().map(|id| format!("#{id}")).collect::<Vec<_>>().join(", ");
+                    Ok(format!("память #{} сохранена: {}; архивировано: {archived}", record.id, record.content))
+                }
             }
             "memory_search" => {
                 let query = args.get("query").and_then(Value::as_str).unwrap_or("");
@@ -377,21 +420,67 @@ impl ToolRegistry {
                 Ok(items.into_iter().map(|item| format!("#{} [{}] {}{}", item.id, item.area, if item.pinned { "📌 " } else { "" }, item.content)).collect::<Vec<_>>().join("\n"))
             }
             "memory_forget" => {
-                let query = args.get("query").and_then(Value::as_str).unwrap_or("");
-                let dry = args.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
-                let id = args.get("id").and_then(Value::as_i64);
-                let mut targets: Vec<i64> = Vec::new();
-                if let Some(id) = id { targets.push(id); }
-                else {
-                    let regex = Regex::new(&format!("(?i){}", regex::escape(query))).map_err(|e| e.to_string())?;
-                    for item in storage.list_memories(false).map_err(|e| e.to_string())? {
-                        if regex.is_match(&item.content) { targets.push(item.id); }
+                let raw_query = match args.get("query") {
+                    Some(Value::String(text)) => text.trim().to_string(),
+                    Some(Value::Number(number)) => number.to_string(),
+                    _ => String::new(),
+                };
+                let numeric_id = args.get("id").and_then(Value::as_i64).or_else(|| {
+                    let text = raw_query.trim().trim_start_matches('#');
+                    text.parse::<i64>().ok().filter(|id| *id > 0)
+                });
+                let mode = args.get("mode").and_then(Value::as_str).unwrap_or("forget").to_lowercase();
+                if mode != "forget" && mode != "avoid" {
+                    return Err("mode: forget | avoid".into());
+                }
+                let preview = args.get("preview").and_then(Value::as_bool)
+                    .or_else(|| args.get("dry_run").and_then(Value::as_bool))
+                    .unwrap_or(false);
+                let include_history = args.get("history").and_then(Value::as_bool).unwrap_or(false);
+                let scope = args.get("scope").and_then(Value::as_str).unwrap_or("current").to_lowercase();
+                let project = args.get("project").and_then(Value::as_str);
+                let mut targets: Vec<crate::storage::repo::MemoryRecord> = Vec::new();
+                if let Some(id) = numeric_id {
+                    if let Some(item) = storage.get_memory(id).map_err(|e| e.to_string())? {
+                        targets.push(item);
+                    }
+                } else if raw_query.is_empty() {
+                    return Err("query обязателен: id или текст".into());
+                } else {
+                    let regex = Regex::new(&format!("(?i){}", regex::escape(&raw_query))).map_err(|e| e.to_string())?;
+                    for item in storage.list_memories(include_history).map_err(|e| e.to_string())? {
+                        if scope == "user" && item.scope != "user" { continue; }
+                        if scope == "project" && (
+                            item.scope != "project"
+                            || project.is_some_and(|root| item.workspace_root.as_deref() != Some(root))
+                        ) { continue; }
+                        if regex.is_match(&item.content) { targets.push(item); }
                     }
                 }
                 if targets.is_empty() { return Ok("не нашёл записей для удаления".into()); }
-                if dry { return Ok(format!("будут удалены (dry run): {:?}", targets)); }
-                for target in &targets { storage.delete_memory(*target, Some("memory_forget")).map_err(|e| e.to_string())?; }
-                Ok(format!("удалено записей: {}", targets.len()))
+                let ids: Vec<i64> = targets.iter().map(|item| item.id).collect();
+                let listing = targets.iter()
+                    .map(|item| format!("#{} [{}] {}", item.id, item.area, item.content))
+                    .collect::<Vec<_>>().join("\n");
+                if preview {
+                    let action = if mode == "avoid" { "скрыть (avoid)" } else { "удалить (forget)" };
+                    return Ok(format!(
+                        "Предпросмотр: {action}. Будут затронуты:\n{listing}\nНичего не изменено."
+                    ));
+                }
+                if mode == "avoid" {
+                    for id in &ids {
+                        storage.avoid_memory(*id, Some("пользователь: не использовать")).map_err(|e| e.to_string())?;
+                    }
+                    return Ok(format!(
+                        "Помечено «не использовать» (avoid), записи остались в истории:\n{listing}"
+                    ));
+                }
+                for id in &ids {
+                    storage.delete_memory(*id, Some("memory_forget")).map_err(|e| e.to_string())?;
+                }
+                let id_list = ids.iter().map(|id| format!("#{id}")).collect::<Vec<_>>().join(", ");
+                Ok(format!("Удалено из памяти: {id_list}\n{listing}"))
             }
             "memory_feedback" => {
                 let id = args.get("id").and_then(Value::as_i64).ok_or("id обязателен")?;
