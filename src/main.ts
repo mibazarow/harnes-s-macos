@@ -30,6 +30,14 @@ interface ToolTrace {
 }
 
 let currentStream: { text: string; reasoning: string; tools: ToolTrace[] } | null = null;
+let streamingFrame: number | null = null;
+let streamingDirty = { text: false, reasoning: false, tools: false };
+let stickToBottom = true;
+let lastTextPaint = 0;
+let pendingTextPaintTimer: number | null = null;
+let commandsCache: [string, string][] | null = null;
+let memorySearchTimer: number | null = null;
+let transcriptSearchTimer: number | null = null;
 let paletteIndex = 0;
 let paletteItems: Json[] = [];
 let searchMatches: HTMLElement[] = [];
@@ -323,7 +331,30 @@ function messageHtml(message: Json): string {
   return `<div class="msg ${role}" data-id="${message.id ?? ""}"><div class="body">${body}</div></div>`;
 }
 
-function renderThread(stickToBottom = true): void {
+function attachReasoningHandlers(root: ParentNode): void {
+  root.querySelectorAll<HTMLElement>(".reasoning .rhead").forEach((head) => {
+    head.addEventListener("click", () => {
+      const block = head.parentElement;
+      if (!block) return;
+      block.classList.toggle("collapsed");
+      // While collapsed the live reasoning text is not re-rendered on every token;
+      // sync it once when the person opens the block.
+      if (!block.classList.contains("collapsed") && block.closest("#streaming-msg") && currentStream) {
+        const text = block.querySelector<HTMLElement>(".rtext");
+        if (text) text.innerHTML = inlineMarkdown(currentStream.reasoning);
+      }
+    });
+  });
+}
+
+function streamingBodyHtml(stream: { text: string; reasoning: string; tools: ToolTrace[] }): string {
+  const hasText = Boolean(stream.text);
+  return `<div class="reasoning-slot">${renderReasoning(stream.reasoning)}</div>
+    <div class="tools-slot">${renderToolStack(stream.tools)}</div>
+    <div class="streaming-text-slot ${hasText ? "has-text" : ""}">${hasText ? renderMarkdown(stream.text) : `<div class="status-line"><span class="pulse"></span><span>${stream.reasoning.trim() ? "Размышляю…" : "Думаю…"}</span></div>`}</div>`;
+}
+
+function renderThread(scrollToBottom = true): void {
   const visible = messages;
   if (visible.length === 0 && !currentStream) {
     thread.innerHTML = `<div class="empty">Один чат, одна память. Напиши сообщение — или нажми <code>⌘K</code>, чтобы открыть палитру команд.</div>`;
@@ -335,35 +366,113 @@ function renderThread(stickToBottom = true): void {
   }
   html += visible.map(messageHtml).join("");
   if (currentStream) {
-    const stream = currentStream;
-    html += `<div class="msg assistant" id="streaming-msg"><div class="body">
-      ${renderReasoning(stream.reasoning)}
-      ${renderToolStack(stream.tools)}
-      ${stream.text ? renderMarkdown(stream.text) : `<div class="status-line"><span class="pulse"></span><span>Думаю…</span></div>`}
-    </div></div>`;
+    html += `<div class="msg assistant" id="streaming-msg"><div class="body">${streamingBodyHtml(currentStream)}</div></div>`;
   }
   thread.innerHTML = html;
-  thread.querySelectorAll<HTMLElement>(".reasoning .rhead").forEach((head) => {
-    head.addEventListener("click", () => head.parentElement?.classList.toggle("collapsed"));
-  });
+  attachReasoningHandlers(thread);
   attachToolHandlers(thread);
   thread.querySelector<HTMLElement>("#older-sentinel")?.addEventListener("click", () => void loadOlderMessages());
-  if (stickToBottom) thread.scrollTop = thread.scrollHeight;
+  if (scrollToBottom) {
+    thread.scrollTop = thread.scrollHeight;
+    stickToBottom = true;
+  }
 }
 
-function updateStreaming(): void {
-  const existing = document.querySelector<HTMLElement>("#streaming-msg");
-  if (!existing && currentStream) { renderThread(); return; }
-  if (!existing || !currentStream) return;
-  const stream = currentStream;
-  const body = existing.querySelector(".body")!;
-  body.innerHTML =
-    `${renderReasoning(stream.reasoning)}${renderToolStack(stream.tools)}${stream.text ? renderMarkdown(stream.text) : `<div class="status-line"><span class="pulse"></span><span>Думаю…</span></div>`}`;
-  attachToolHandlers(body);
-  body.querySelectorAll<HTMLElement>(".reasoning .rhead").forEach((head) => {
-    head.addEventListener("click", () => head.parentElement?.classList.toggle("collapsed"));
+function scheduleStreamingUpdate(part: "text" | "reasoning" | "tools"): void {
+  streamingDirty[part] = true;
+  if (streamingFrame !== null) return;
+  streamingFrame = requestAnimationFrame(() => {
+    streamingFrame = null;
+    flushStreaming();
   });
-  thread.scrollTop = thread.scrollHeight;
+}
+
+/// One DOM update per animation frame instead of innerHTML on every SSE token.
+/// Reasoning and tools are updated only when their data changed, and the user's
+/// collapse choice on the reasoning block survives the stream.
+function flushStreaming(): void {
+  const stream = currentStream;
+  if (!stream) return;
+  let existing = document.querySelector<HTMLElement>("#streaming-msg");
+  if (!existing) {
+    renderThread(false);
+    existing = document.querySelector<HTMLElement>("#streaming-msg");
+    if (!existing) return;
+  }
+  const body = existing.querySelector<HTMLElement>(".body");
+  if (!body) return;
+
+  if (streamingDirty.reasoning) {
+    streamingDirty.reasoning = false;
+    const slot = body.querySelector<HTMLElement>(".reasoning-slot");
+    if (slot) {
+      if (!stream.reasoning.trim()) {
+        slot.innerHTML = "";
+      } else {
+        let block = slot.querySelector<HTMLElement>(".reasoning");
+        if (!block) {
+          slot.innerHTML = renderReasoning(stream.reasoning);
+          attachReasoningHandlers(slot);
+          block = slot.querySelector<HTMLElement>(".reasoning");
+        } else if (!block.classList.contains("collapsed")) {
+          const text = block.querySelector<HTMLElement>(".rtext");
+          if (text) text.innerHTML = inlineMarkdown(stream.reasoning);
+        }
+      }
+    }
+  }
+
+  if (streamingDirty.tools) {
+    streamingDirty.tools = false;
+    const slot = body.querySelector<HTMLElement>(".tools-slot");
+    if (slot) {
+      const wasCollapsed = Boolean(slot.querySelector(".tool-stack.collapsed"));
+      const openKeys = new Set<string>();
+      slot.querySelectorAll<HTMLElement>(".tool-row.open").forEach((row) => {
+        if (row.dataset.toolKey) openKeys.add(row.dataset.toolKey);
+      });
+      slot.innerHTML = renderToolStack(stream.tools);
+      if (wasCollapsed) slot.querySelector(".tool-stack")?.classList.add("collapsed");
+      if (openKeys.size > 0) {
+        slot.querySelectorAll<HTMLElement>(".tool-row").forEach((row) => {
+          if (row.dataset.toolKey && openKeys.has(row.dataset.toolKey)) row.classList.add("open");
+        });
+      }
+      attachToolHandlers(slot);
+    }
+  }
+
+  if (streamingDirty.text) {
+    const now = performance.now();
+    // Markdown is re-rendered at ~30 fps max; tokens keep accumulating in memory
+    // and a trailing timer guarantees the final paint even if the stream pauses.
+    if (now - lastTextPaint < 32) {
+      if (pendingTextPaintTimer === null) {
+        pendingTextPaintTimer = window.setTimeout(() => {
+          pendingTextPaintTimer = null;
+          if (currentStream) scheduleStreamingUpdate("text");
+        }, Math.max(1, 32 - (now - lastTextPaint)));
+      }
+    } else {
+      streamingDirty.text = false;
+      lastTextPaint = now;
+      const slot = body.querySelector<HTMLElement>(".streaming-text-slot");
+      if (slot) {
+        if (stream.text) {
+          slot.classList.add("has-text");
+          slot.innerHTML = renderMarkdown(stream.text);
+        } else {
+          slot.classList.remove("has-text");
+          slot.innerHTML = `<div class="status-line"><span class="pulse"></span><span>${stream.reasoning.trim() ? "Размышляю…" : "Думаю…"}</span></div>`;
+        }
+      }
+    }
+  }
+
+  if (stickToBottom) {
+    const distance = thread.scrollHeight - thread.scrollTop - thread.clientHeight;
+    if (distance > 1) thread.scrollTop = thread.scrollHeight;
+  }
 }
 
 function providerModels(provider: Json): string[] {
@@ -402,6 +511,16 @@ async function refreshProviders(): Promise<void> {
 }
 
 async function refreshMessages(): Promise<void> {
+  if (streamingFrame !== null) {
+    cancelAnimationFrame(streamingFrame);
+    streamingFrame = null;
+  }
+  if (pendingTextPaintTimer !== null) {
+    window.clearTimeout(pendingTextPaintTimer);
+    pendingTextPaintTimer = null;
+  }
+  streamingDirty = { text: false, reasoning: false, tools: false };
+  lastTextPaint = 0;
   messages = await invoke<Json[]>("list_messages", { limit: MESSAGE_PAGE_SIZE });
   hasOlderMessages = messages.length >= MESSAGE_PAGE_SIZE;
   loadingOlder = false;
@@ -474,9 +593,16 @@ async function sendMessage(): Promise<void> {
   slashHints.classList.add("hidden");
   streaming = true;
   currentStream = { text: "", reasoning: "", tools: [] };
+  streamingDirty = { text: false, reasoning: false, tools: false };
+  lastTextPaint = 0;
+  if (pendingTextPaintTimer !== null) {
+    window.clearTimeout(pendingTextPaintTimer);
+    pendingTextPaintTimer = null;
+  }
   btnSend.classList.add("hidden");
   btnStop.classList.remove("hidden");
   messages.push({ id: `local-${Date.now()}`, role: "user", text });
+  stickToBottom = true;
   renderThread();
   try {
     await invoke("send_chat", { request: { text, plan: planMode } });
@@ -895,11 +1021,16 @@ function focusSearch(): void {
   $("#search-count").textContent = `${searchIndex + 1}/${searchMatches.length}`;
 }
 
+async function getCommands(): Promise<[string, string][]> {
+  if (!commandsCache) commandsCache = await invoke<[string, string][]>("list_commands");
+  return commandsCache;
+}
+
 async function refreshSlashHints(): Promise<void> {
   const value = composer.value;
   if (!value.startsWith("/")) { slashHints.classList.add("hidden"); return; }
   try {
-    const commands = await invoke<[string, string][]>("list_commands");
+    const commands = await getCommands();
     const query = value.split(/\s/)[0].toLowerCase();
     const matches = commands.filter(([name]) => name.startsWith(query));
     if (matches.length === 0) { slashHints.classList.add("hidden"); return; }
@@ -917,6 +1048,8 @@ async function refreshSlashHints(): Promise<void> {
 
 function wire(): void {
   thread.addEventListener("scroll", () => {
+    const distanceFromBottom = thread.scrollHeight - thread.scrollTop - thread.clientHeight;
+    stickToBottom = distanceFromBottom <= 90;
     if (thread.scrollTop <= 80 && hasOlderMessages && !loadingOlder) void loadOlderMessages();
   });
   composer.addEventListener("input", () => {
@@ -950,7 +1083,14 @@ function wire(): void {
     if (event.key === "Enter") { event.preventDefault(); executePalette(paletteIndex); }
     if (event.key === "Escape") paletteOverlay.classList.add("hidden");
   });
-  $<HTMLInputElement>("#memory-search").addEventListener("input", (event) => { void renderMemoryList((event.target as HTMLInputElement).value); });
+  $<HTMLInputElement>("#memory-search").addEventListener("input", (event) => {
+    if (memorySearchTimer !== null) window.clearTimeout(memorySearchTimer);
+    const query = (event.target as HTMLInputElement).value;
+    memorySearchTimer = window.setTimeout(() => {
+      memorySearchTimer = null;
+      void renderMemoryList(query);
+    }, 180);
+  });
   $("#memory-add-btn").addEventListener("click", async () => {
     const input = $<HTMLInputElement>("#memory-new");
     const content = input.value.trim();
@@ -967,7 +1107,13 @@ function wire(): void {
     await renderMemoryList($<HTMLInputElement>("#memory-search").value);
     await refreshMemoryStats();
   });
-  $<HTMLInputElement>("#search-input").addEventListener("input", performSearch);
+  $<HTMLInputElement>("#search-input").addEventListener("input", () => {
+    if (transcriptSearchTimer !== null) window.clearTimeout(transcriptSearchTimer);
+    transcriptSearchTimer = window.setTimeout(() => {
+      transcriptSearchTimer = null;
+      performSearch();
+    }, 90);
+  });
   $("#search-next").addEventListener("click", () => { searchIndex += 1; focusSearch(); });
   $("#search-prev").addEventListener("click", () => { searchIndex -= 2; focusSearch(); });
   $("#search-close").addEventListener("click", () => searchBar.classList.add("hidden"));
@@ -997,8 +1143,14 @@ async function wireEvents(): Promise<void> {
     const payload = event.payload;
     if (!currentStream) return;
     switch (payload.type) {
-      case "delta": currentStream.text += payload.text ?? ""; break;
-      case "reasoning": currentStream.reasoning += payload.text ?? ""; break;
+      case "delta":
+        currentStream.text += payload.text ?? "";
+        scheduleStreamingUpdate("text");
+        break;
+      case "reasoning":
+        currentStream.reasoning += payload.text ?? "";
+        scheduleStreamingUpdate("reasoning");
+        break;
       case "toolStarted":
         currentStream.tools.push({
           key: `pending-${currentStream.tools.length}`,
@@ -1009,6 +1161,7 @@ async function wireEvents(): Promise<void> {
           isError: false,
           running: true,
         });
+        scheduleStreamingUpdate("tools");
         break;
       case "toolFinished": {
         const argumentsText = String(payload.arguments ?? "");
@@ -1024,11 +1177,11 @@ async function wireEvents(): Promise<void> {
         let index = currentStream.tools.findIndex((tool) => tool.running && tool.name === payload.name);
         if (index < 0) index = currentStream.tools.findIndex((tool) => tool.key === entry.key);
         if (index >= 0) currentStream.tools[index] = entry; else currentStream.tools.push(entry);
+        scheduleStreamingUpdate("tools");
         break;
       }
       default: break;
     }
-    updateStreaming();
   });
 }
 
