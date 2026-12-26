@@ -1,44 +1,28 @@
-# AGENTS.md — HARNES-S
+# AGENTS.md — HARNES-S (Tauri 2)
 
-Native macOS Swift AI agent app. Data folder is `~/HARNES_S_DATA/`, never inside the repo.
+Основной проект — Tauri 2: Rust-ядро (`src-tauri/`) + web-интерфейс (`src/`).
+Старая Swift-версия лежит в `SWIFT_OLD/` только для истории — её не развивать и не трогать.
 
-## Pushing
+## Сборка: только release, никакого debug
 
-Single remote: GitHub.
+**Всегда собирать только релизную версию. Debug-сборки не нужны — они занимают много места.**
 
-| remote | URL |
-|---|---|
-| `origin` | `https://github.com/mibazarow/harnes-s-macos.git` |
+- Сборка приложения и бандла: `pnpm tauri build` (release).
+- Если нужен только Rust: `cargo build --release`.
+- Тесты запускать в release-профиле: `cargo test --release` (из `src-tauri/`), чтобы не создавать `target/debug`.
+- Не запускать `pnpm tauri dev`, `cargo build` без `--release`, `cargo test` без `--release` и не оставлять `src-tauri/target/debug`.
+- Каталог `src-tauri/target/debug` и `SWIFT_OLD/.build` — мусор, удалять при появлении.
 
-When the user asks to push: `git push origin master` (or plain `git push`).
-Do not add a second remote or a mirror.
+## Данные
 
-The GitHub token lives in `DOCS/github-token.md` (gitignored, mode 0600) and is read
-by `/Users/mb/.config/github/credential-helper.sh`. Never print it, never commit it.
+Боевая база: `~/HARNES_S_DATA/database/harness.db`, общая со Swift-версией; схему не менять.
+Для разработки/тестов использовать копию или `HARNESS_DATA_DIR`, секреты не печатать.
+Эмбеддинги — локальная Ollama (`embeddinggemma`), `POST /api/embed`.
 
-## Commit messages
+## Архитектура
 
-Write every new commit message in Russian. History before this rule stays in English
-and is not rewritten.
-
-- Subject: imperative, Russian, no trailing period — `Починить здоровье браузера`.
-- Body: Russian, wrapped at ~90 characters, explaining why, not restating the diff.
-
-## Build and test
-
-```bash
-xcodegen generate
-xcodebuild -project Harness.xcodeproj -scheme Harness -configuration Debug \
-  -derivedDataPath .build -destination 'platform=macOS' test
-```
-
-Release install:
-
-```bash
-xcodebuild -project Harness.xcodeproj -scheme Harness -configuration Release \
-  -derivedDataPath .build -destination 'platform=macOS' build
-codesign --verify --deep --strict .build/Build/Products/Release/Harness.app
-pkill -f "/Applications/Harness.app/Contents/MacOS/Harness"
-rm -rf /Applications/Harness.app && cp -R .build/Build/Products/Release/Harness.app /Applications/
-xattr -dr com.apple.quarantine /Applications/Harness.app
-```
+- Ядро и инструменты платформонезависимы; всё системное — только через `PlatformOps`.
+- Нативные бэкенды под Windows/macOS/Linux добавляются отдельно, без macOS-кода в общем ядре.
+- Схемы 88 инструментов генерируются `python3 scripts/gen_catalog.py` из `SWIFT_OLD/Core/Agent/ToolDefinitions.swift`.
+- Карта переноса — `python3 scripts/gen_mapping.py` → `NOTES.md`.
+- UI: светлая тема «Пузыри», Nordwand Mono, группировка вызовов инструментов, ленивая подгрузка истории по 30 сообщений.

@@ -1,0 +1,1037 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import "./styles.css";
+
+type Json = Record<string, any>;
+
+const $ = <T extends HTMLElement>(selector: string): T => {
+  const el = document.querySelector(selector);
+  if (!el) throw new Error(`missing element ${selector}`);
+  return el as T;
+};
+
+let settings: Json = {};
+let providers: Json[] = [];
+let messages: Json[] = [];
+let streaming = false;
+let planMode = false;
+let editingProvider: Json | null = null;
+let settingsTab = "providers";
+let secrets: Json[] = [];
+let schedules: Json[] = [];
+interface ToolTrace {
+  key: string;
+  name: string;
+  summary: string;
+  arguments: string;
+  output: string;
+  isError: boolean;
+  running: boolean;
+}
+
+let currentStream: { text: string; reasoning: string; tools: ToolTrace[] } | null = null;
+let paletteIndex = 0;
+let paletteItems: Json[] = [];
+let searchMatches: HTMLElement[] = [];
+let searchIndex = 0;
+const MESSAGE_PAGE_SIZE = 30;
+let hasOlderMessages = false;
+let loadingOlder = false;
+
+const thread = $("#thread");
+const composer = $<HTMLTextAreaElement>("#composer-input");
+const btnSend = $<HTMLButtonElement>("#btn-send");
+const btnStop = $<HTMLButtonElement>("#btn-stop");
+const settingsOverlay = $("#settings-overlay");
+const memoryOverlay = $("#memory-overlay");
+const paletteOverlay = $("#palette-overlay");
+const searchBar = $("#search-bar");
+const slashHints = $("#slash-hints");
+const paletteInput = $<HTMLInputElement>("#palette-input");
+
+const PALETTE = [
+  { title: "Память…", hint: "⌘⇧M", action: "memory" },
+  { title: "Настройки", hint: "⌘,", action: "settings" },
+  { title: "Режим плана", hint: "⌘⇧P", action: "plan" },
+  { title: "Очистить вид", hint: "⌘⇧K", action: "clear" },
+  { title: "Остановить", hint: "Esc", action: "stop" },
+  { title: "/compact — сжать историю", hint: "команда", command: "/compact" },
+  { title: "/memory — статистика памяти", hint: "команда", command: "/memory" },
+  { title: "/remember — запомнить факт", hint: "команда", command: "/remember " },
+  { title: "/secret — секреты (маски)", hint: "команда", command: "/secret" },
+  { title: "/skills — скиллы", hint: "команда", command: "/skills" },
+  { title: "/help — все команды", hint: "команда", command: "/help" },
+];
+
+function escapeHtml(text: string): string {
+  return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+
+function highlightCode(code: string): string {
+  let html = escapeHtml(code);
+  html = html.replace(/(\/\/[^\n]*|#[^\n]*)/g, '<span class="tok-c">$1</span>');
+  html = html.replace(/(&quot;[^&\n]*?&quot;|'[^'\n]*')/g, '<span class="tok-s">$1</span>');
+  html = html.replace(/\b(fn|let|mut|pub|struct|enum|impl|use|mod|return|if|else|match|for|while|true|false|null|nil|function|const|async|await|def|class|import|from|SELECT|CREATE|TABLE|INSERT|UPDATE|DELETE|FROM|WHERE)\b/g, '<span class="tok-k">$1</span>');
+  html = html.replace(/\b(\d+(?:\.\d+)?)\b/g, '<span class="tok-n">$1</span>');
+  return html;
+}
+
+function inlineMarkdown(text: string): string {
+  let html = escapeHtml(text);
+  html = html.replace(/`([^`]+)`/g, "<code>$1</code>");
+  html = html.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+  html = html.replace(/\*([^*]+)\*/g, "<em>$1</em>");
+  html = html.replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g, '<a href="$2" target="_blank" rel="noreferrer">$1</a>');
+  return html;
+}
+
+function renderMarkdown(text: string): string {
+  const parts = text.split("```");
+  let html = "";
+  for (let index = 0; index < parts.length; index += 1) {
+    const chunk = parts[index];
+    if (index % 2 === 1) {
+      const newline = chunk.indexOf("\n");
+      const code = newline >= 0 ? chunk.slice(newline + 1) : chunk;
+      html += `<pre><code>${highlightCode(code.replace(/\n$/, ""))}</code></pre>`;
+      continue;
+    }
+    const paragraphs = chunk.split(/\n{2,}/).map((part) => part.trim()).filter(Boolean);
+    for (const paragraph of paragraphs) {
+      const lines = paragraph.split("\n");
+      if (lines.every((line) => /^\s*[-*]\s+/.test(line))) {
+        html += `<ul>${lines.map((line) => `<li>${inlineMarkdown(line.replace(/^\s*[-*]\s+/, ""))}</li>`).join("")}</ul>`;
+      } else if (lines.every((line) => /^\s*\d+[.)]\s+/.test(line))) {
+        html += `<ol>${lines.map((line) => `<li>${inlineMarkdown(line.replace(/^\s*\d+[.)]\s+/, ""))}</li>`).join("")}</ol>`;
+      } else {
+        html += `<p>${lines.map(inlineMarkdown).join("<br>")}</p>`;
+      }
+    }
+  }
+  return html;
+}
+
+function parseList(raw: unknown): string[] {
+  if (Array.isArray(raw)) return raw.map(String);
+  if (typeof raw === "string") {
+    try {
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed.map(String) : [];
+    } catch { return []; }
+  }
+  return [];
+}
+
+function summaryFromArgs(name: string, rawArguments: string): string {
+  let args: Json = {};
+  try { args = rawArguments ? JSON.parse(rawArguments) : {}; } catch { args = {}; }
+  const text = (key: string): string => typeof args[key] === "string" ? args[key].trim() : "";
+  const first = (): string => {
+    for (const key of ["command", "query", "path", "url", "source", "name", "title", "alias", "id", "message"]) {
+      const value = text(key);
+      if (value) return value;
+    }
+    return "";
+  };
+  let value = "";
+  if (name === "bash") value = text("command").replace(/\s+/g, " ");
+  else if (["fs_read", "fs_write", "edit_file", "apply_patch", "doc_read", "doc_write", "image_read", "ocr", "fs_mkdir", "file_versions", "restore_version", "watch"].includes(name)) value = text("path");
+  else if (["fs_list", "fs_tree", "index_workspace"].includes(name)) value = text("path") || ".";
+  else if (name === "fs_glob" || name === "fs_grep") value = [text("pattern"), text("path")].filter(Boolean).join(" · ");
+  else if (name === "fs_copy" || name === "fs_move") value = `${text("from")} → ${text("to")}`;
+  else if (name === "webfetch") value = text("url");
+  else if (name === "browser") value = [text("action"), text("url")].filter(Boolean).join(": ");
+  else if (["websearch", "memory_search", "secret_search", "history_search", "search_code"].includes(name)) value = text("query");
+  else if (["secret_get", "secret_save"].includes(name)) value = text("alias");
+  else if (name === "memory_add") value = text("text");
+  else if (["skill_read", "skill_remove", "skill_install"].includes(name)) value = text("source") || text("name");
+  else if (["git_stash", "workspace", "settings", "files", "apps", "windows", "display", "power", "network", "launchd", "observe", "skill_learn", "todowrite"].includes(name)) value = [text("action"), first()].filter((part, index, list) => part && (index === 0 || part !== list[0])).join(": ");
+  else if (name === "process") value = [text("action"), text("command") || text("id")].filter(Boolean).join(": ");
+  else if (name === "git_commit") value = text("message") ? `commit: ${text("message")}` : "commit";
+  else if (name === "schedule_add") value = text("title");
+  else if (name === "schedule_remove") value = text("id");
+  else value = first();
+  if (!value) {
+    const flat = rawArguments.replace(/\s+/g, " ").trim();
+    value = flat && flat !== "{}" ? flat : name;
+  }
+  return value.length > 180 ? `${value.slice(0, 179)}…` : value;
+}
+
+function prettySummary(name: string, summary: string | undefined, rawArguments: string): string {
+  const value = (summary ?? "").trim();
+  if (!value || value === name) return summaryFromArgs(name, rawArguments);
+  return value;
+}
+
+function normalizeTools(events: Json[]): ToolTrace[] {
+  const traces: ToolTrace[] = [];
+  let anonymous = 0;
+  for (const event of events) {
+    const type = String(event.type ?? "");
+    const name = String(event.name ?? "tool");
+    if (type === "toolStarted") {
+      traces.push({
+        key: `pending-${anonymous++}`, name, summary: prettySummary(name, event.summary, ""),
+        arguments: "", output: "", isError: false, running: true,
+      });
+      continue;
+    }
+    if (type === "toolFinished") {
+      const callID = String(event.call_id ?? event.callID ?? "");
+      let index = callID ? traces.findIndex((trace) => trace.key === callID) : -1;
+      if (index < 0) index = traces.findIndex((trace) => trace.running && trace.name === name);
+      const argumentsText = String(event.arguments ?? "");
+      const entry: ToolTrace = {
+        key: callID || `finished-${anonymous++}`,
+        name,
+        summary: prettySummary(name, event.summary, argumentsText),
+        arguments: argumentsText,
+        output: String(event.output ?? ""),
+        isError: Boolean(event.is_error ?? event.isError),
+        running: false,
+      };
+      if (index >= 0) traces[index] = entry; else traces.push(entry);
+      continue;
+    }
+    // Old persisted rows before event pairing: treat as a finished call.
+    if (!type && name) {
+      const argumentsText = String(event.arguments ?? "");
+      traces.push({
+        key: `legacy-${anonymous++}`,
+        name,
+        summary: prettySummary(name, event.summary, argumentsText),
+        arguments: argumentsText,
+        output: String(event.output ?? ""),
+        isError: Boolean(event.is_error ?? event.isError),
+        running: Boolean(event.running ?? false),
+      });
+    }
+  }
+  return traces;
+}
+
+function pluralRu(count: number, one: string, few: string, many: string): string {
+  const mod10 = count % 10;
+  const mod100 = count % 100;
+  if (mod10 === 1 && mod100 !== 11) return one;
+  if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) return few;
+  return many;
+}
+
+function toolIcon(name: string): string {
+  if (name === "bash" || name === "process" || name === "watch") return "❯";
+  if (name.startsWith("fs_") || name === "read_many" || name === "apply_patch" || name === "edit_file" || name === "doc_read" || name === "doc_write") return "▤";
+  if (name.startsWith("memory_") || name === "history_search" || name === "artifact_read") return "◈";
+  if (name.startsWith("secret_")) return "✶";
+  if (name.startsWith("skill_") || name === "tool_load") return "✦";
+  if (name.startsWith("mcp__") || name.startsWith("mcp_")) return "⇄";
+  if (name.startsWith("git")) return "⑂";
+  if (name === "webfetch" || name === "websearch" || name === "browser") return "↗";
+  if (name === "todowrite" || name === "todo_read") return "☑";
+  if (name === "image_read" || name === "ocr" || name === "screenshot") return "▧";
+  return "•";
+}
+
+function expandedCommand(trace: ToolTrace): string {
+  if (!trace.arguments) return "";
+  try {
+    const args = JSON.parse(trace.arguments) as Json;
+    if (trace.name === "bash" && typeof args.command === "string") return args.command;
+    if (trace.name === "process" && typeof args.command === "string") return args.command;
+  } catch { /* ignore */ }
+  return "";
+}
+
+function renderToolStack(tools: ToolTrace[]): string {
+  if (tools.length === 0) return "";
+  const errors = tools.filter((tool) => tool.isError).length;
+  const running = tools.some((tool) => tool.running);
+  const rows = tools.map((tool) => {
+    const open = tool.isError || tool.running;
+    const command = expandedCommand(tool);
+    const showCommand = command && command.replace(/\s+/g, " ").trim() !== tool.summary;
+    const output = tool.output || (tool.running ? "Выполняется…" : "Без вывода");
+    return `<div class="tool-row ${tool.isError ? "failed" : ""} ${tool.running ? "running" : ""} ${open ? "open" : ""}" data-tool-key="${escapeHtml(tool.key)}">
+      <div class="tool-row-head">
+        <span class="tool-icon">${toolIcon(tool.name)}</span>
+        <span class="tool-name">${escapeHtml(tool.name)}</span>
+        <span class="tool-summary" title="${escapeHtml(tool.summary)}">${escapeHtml(tool.summary)}</span>
+        ${tool.running ? `<span class="tool-state live"><span class="pulse"></span>идёт</span>` : tool.isError ? `<span class="tool-state bad">ошибка</span>` : `<span class="tool-state ok">готово</span>`}
+        <span class="tool-caret">▸</span>
+      </div>
+      <div class="tool-row-body">
+        ${showCommand ? `<div class="tool-command"><span class="tool-prompt">$</span><span>${escapeHtml(command)}</span></div>` : ""}
+        <pre class="tool-output">${escapeHtml(output)}</pre>
+      </div>
+    </div>`;
+  }).join("");
+  return `<div class="tool-stack ${running ? "is-running" : ""} ${errors ? "has-errors" : ""}">
+    <div class="tool-stack-head">
+      <span class="stack-caret">▾</span>
+      <span class="stack-title">${tools.length} ${pluralRu(tools.length, "вызов", "вызова", "вызовов")}</span>
+      ${errors ? `<span class="stack-pill bad">${errors} ${pluralRu(errors, "ошибка", "ошибки", "ошибок")}</span>` : ""}
+      ${running ? `<span class="stack-pill live"><span class="pulse"></span>выполняется</span>` : `<span class="stack-pill ok">готово</span>`}
+    </div>
+    <div class="tool-rows">${rows}</div>
+  </div>`;
+}
+
+function renderTools(events: Json[]): string {
+  return renderToolStack(normalizeTools(events));
+}
+
+function attachToolHandlers(root: ParentNode): void {
+  root.querySelectorAll<HTMLElement>(".tool-stack-head").forEach((head) => {
+    head.addEventListener("click", (event) => {
+      event.stopPropagation();
+      head.parentElement?.classList.toggle("collapsed");
+    });
+  });
+  root.querySelectorAll<HTMLElement>(".tool-row-head").forEach((head) => {
+    head.addEventListener("click", (event) => {
+      event.stopPropagation();
+      head.parentElement?.classList.toggle("open");
+    });
+  });
+}
+
+function renderReasoning(reasoning: string): string {
+  if (!reasoning.trim()) return "";
+  return `<div class="reasoning collapsed">
+    <div class="rhead"><span class="caret">▾</span><span>Размышления</span></div>
+    <div class="rtext">${inlineMarkdown(reasoning)}</div></div>`;
+}
+
+function parseToolEvents(raw: unknown): Json[] {
+  if (Array.isArray(raw)) return raw as Json[];
+  if (typeof raw === "string") {
+    try {
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed as Json[] : [];
+    } catch { return []; }
+  }
+  return [];
+}
+
+function messageHtml(message: Json): string {
+  const role = message.role === "user" ? "user" : "assistant";
+  const tools = parseToolEvents(message.tools);
+  const body = role === "user"
+    ? `<p>${escapeHtml(message.text || "").replace(/\n/g, "<br>")}</p>`
+    : `${renderReasoning(message.reasoning || "")}${renderTools(tools)}${renderMarkdown(message.text || "")}`;
+  return `<div class="msg ${role}" data-id="${message.id ?? ""}"><div class="body">${body}</div></div>`;
+}
+
+function renderThread(stickToBottom = true): void {
+  const visible = messages;
+  if (visible.length === 0 && !currentStream) {
+    thread.innerHTML = `<div class="empty">Один чат, одна память. Напиши сообщение — или нажми <code>⌘K</code>, чтобы открыть палитру команд.</div>`;
+    return;
+  }
+  let html = "";
+  if (messages.length > 0 && (hasOlderMessages || loadingOlder)) {
+    html += `<div class="older-sentinel" id="older-sentinel">${loadingOlder ? "Загружаю ранние сообщения…" : "↑ прокрутите вверх, чтобы загрузить ещё"}</div>`;
+  }
+  html += visible.map(messageHtml).join("");
+  if (currentStream) {
+    const stream = currentStream;
+    html += `<div class="msg assistant" id="streaming-msg"><div class="body">
+      ${renderReasoning(stream.reasoning)}
+      ${renderToolStack(stream.tools)}
+      ${stream.text ? renderMarkdown(stream.text) : `<div class="status-line"><span class="pulse"></span><span>Думаю…</span></div>`}
+    </div></div>`;
+  }
+  thread.innerHTML = html;
+  thread.querySelectorAll<HTMLElement>(".reasoning .rhead").forEach((head) => {
+    head.addEventListener("click", () => head.parentElement?.classList.toggle("collapsed"));
+  });
+  attachToolHandlers(thread);
+  thread.querySelector<HTMLElement>("#older-sentinel")?.addEventListener("click", () => void loadOlderMessages());
+  if (stickToBottom) thread.scrollTop = thread.scrollHeight;
+}
+
+function updateStreaming(): void {
+  const existing = document.querySelector<HTMLElement>("#streaming-msg");
+  if (!existing && currentStream) { renderThread(); return; }
+  if (!existing || !currentStream) return;
+  const stream = currentStream;
+  const body = existing.querySelector(".body")!;
+  body.innerHTML =
+    `${renderReasoning(stream.reasoning)}${renderToolStack(stream.tools)}${stream.text ? renderMarkdown(stream.text) : `<div class="status-line"><span class="pulse"></span><span>Думаю…</span></div>`}`;
+  attachToolHandlers(body);
+  body.querySelectorAll<HTMLElement>(".reasoning .rhead").forEach((head) => {
+    head.addEventListener("click", () => head.parentElement?.classList.toggle("collapsed"));
+  });
+  thread.scrollTop = thread.scrollHeight;
+}
+
+function providerModels(provider: Json): string[] {
+  return parseList(provider.models_json);
+}
+
+function selectedModelLabel(): string {
+  const raw: string = settings.selectedMainModel || "";
+  const sep = raw.indexOf("\u001F");
+  if (sep > 0) {
+    const id = raw.slice(0, sep);
+    const model = raw.slice(sep + 1);
+    const provider = providers.find((item) => item.id === id);
+    return provider ? `${provider.name} · ${model}` : model;
+  }
+  const provider = providers.find((item) => item.is_default) ?? providers[0];
+  if (!provider) return "модель не выбрана";
+  const model = provider.default_model ?? providerModels(provider)[0] ?? "";
+  return model ? `${provider.name} · ${model}` : provider.name;
+}
+
+function updateChips(): void {
+  $("#chip-model").textContent = selectedModelLabel();
+  const provider = providers.find((item) => item.is_default) ?? providers[0];
+  const window = Number(provider?.context_window ?? 128000);
+  const chars = messages.reduce((sum, message) => sum + String(message.text || "").length, 0);
+  const percent = window > 0 ? Math.min(100, Math.round((chars / 3.2) / window * 100)) : 0;
+  $("#chip-context").textContent = `контекст ~${percent}%`;
+  $("#chip-plan").classList.toggle("hidden", !planMode);
+  $("#btn-plan").classList.toggle("active", planMode);
+}
+
+async function refreshProviders(): Promise<void> {
+  providers = await invoke<Json[]>("list_providers");
+  updateChips();
+}
+
+async function refreshMessages(): Promise<void> {
+  messages = await invoke<Json[]>("list_messages", { limit: MESSAGE_PAGE_SIZE });
+  hasOlderMessages = messages.length >= MESSAGE_PAGE_SIZE;
+  loadingOlder = false;
+  renderThread();
+  updateChips();
+}
+
+async function loadOlderMessages(): Promise<void> {
+  if (loadingOlder || !hasOlderMessages) return;
+  const oldestID = messages.reduce<number | null>((minimum, message) => {
+    if (String(message.id ?? "").startsWith("local-") || String(message.id ?? "").startsWith("err-")) return minimum;
+    const id = Number(message.id);
+    if (!Number.isFinite(id)) return minimum;
+    return minimum === null || id < minimum ? id : minimum;
+  }, null);
+  if (oldestID === null) {
+    hasOlderMessages = false;
+    return;
+  }
+  loadingOlder = true;
+  const previousHeight = thread.scrollHeight;
+  const previousTop = thread.scrollTop;
+  renderThread(false);
+  try {
+    const older = await invoke<Json[]>("list_messages", { limit: MESSAGE_PAGE_SIZE, beforeId: oldestID });
+    loadingOlder = false;
+    const existing = new Set(messages.map((message) => String(message.id)));
+    const fresh = older.filter((message) => !existing.has(String(message.id)));
+    messages = fresh.concat(messages);
+    hasOlderMessages = older.length >= MESSAGE_PAGE_SIZE;
+  } catch (error) {
+    loadingOlder = false;
+    hasOlderMessages = false;
+    console.error("load older messages failed", error);
+  }
+  renderThread(false);
+  thread.scrollTop = previousTop + (thread.scrollHeight - previousHeight);
+}
+
+async function refreshMemoryStats(): Promise<void> {
+  try {
+    const stats = await invoke<Json>("memory_stats");
+    $("#memory-stats").textContent = `записей ${stats.total} · закреплено ${stats.pinned} · архив ${stats.archived}`;
+  } catch { /* database may not be created yet */ }
+}
+
+async function boot(): Promise<void> {
+  try {
+    settings = await invoke<Json>("get_settings");
+    await refreshProviders();
+    const status = await invoke<Json>("storage_status");
+    if (status.exists) {
+      await refreshMessages();
+    } else {
+      renderThread();
+    }
+    await refreshMemoryStats();
+    updateChips();
+    if (settings["onboarding.completed"] === false) showOnboarding();
+  } catch (error) {
+    thread.innerHTML = `<div class="empty">Ошибка запуска: ${escapeHtml(String(error))}</div>`;
+  }
+}
+
+async function sendMessage(): Promise<void> {
+  const text = composer.value.trim();
+  if (!text || streaming) return;
+  composer.value = "";
+  composer.style.height = "auto";
+  slashHints.classList.add("hidden");
+  streaming = true;
+  currentStream = { text: "", reasoning: "", tools: [] };
+  btnSend.classList.add("hidden");
+  btnStop.classList.remove("hidden");
+  messages.push({ id: `local-${Date.now()}`, role: "user", text });
+  renderThread();
+  try {
+    await invoke("send_chat", { request: { text, plan: planMode } });
+    streaming = false;
+    currentStream = null;
+    await refreshMessages();
+    await refreshMemoryStats();
+  } catch (error) {
+    streaming = false;
+    currentStream = null;
+    messages.push({ id: `err-${Date.now()}`, role: "assistant", text: `Ошибка: ${String(error)}` });
+    await refreshMessages();
+  } finally {
+    streaming = false;
+    currentStream = null;
+    btnSend.classList.remove("hidden");
+    btnStop.classList.add("hidden");
+    updateChips();
+  }
+}
+
+async function stopGeneration(): Promise<void> {
+  await invoke("abort_chat").catch(() => undefined);
+}
+
+function openSettings(tab = settingsTab): void {
+  settingsTab = tab;
+  editingProvider = null;
+  settingsOverlay.classList.remove("hidden");
+  document.querySelectorAll<HTMLElement>("#settings-tabs button").forEach((button) => {
+    button.classList.toggle("active", button.dataset.tab === tab);
+  });
+  void renderSettings();
+}
+
+function closeSettings(): void {
+  settingsOverlay.classList.add("hidden");
+  editingProvider = null;
+}
+
+async function renderSettings(): Promise<void> {
+  const body = $("#settings-body");
+  if (settingsTab === "providers") {
+    await refreshProviders();
+    const modelChoices: { provider: Json; model: string }[] = [];
+    for (const provider of providers) {
+      const models = providerModels(provider);
+      if (provider.default_model && !models.includes(provider.default_model)) models.unshift(provider.default_model);
+      for (const model of models) modelChoices.push({ provider, model });
+    }
+    let html = `<div class="section"><h3>Модели</h3>`;
+    if (modelChoices.length === 0) {
+      html += `<div class="muted">Сначала добавь провайдера и загрузи его модели.</div>`;
+    } else {
+      html += `<div class="model-list">`;
+      for (const choice of modelChoices) {
+        const raw = `${choice.provider.id}\u001F${choice.model}`;
+        const selected = settings.selectedMainModel === raw;
+        html += `<div class="model-row ${selected ? "selected" : ""}" data-action="select-main" data-id="${choice.provider.id}" data-model="${escapeHtml(choice.model)}">
+          <span class="radio">${selected ? "◉" : "○"}</span><span class="mono">${escapeHtml(choice.model)}</span>
+          <span class="muted">${escapeHtml(choice.provider.name)}</span></div>`;
+      }
+      html += `</div>`;
+    }
+    html += `</div><div class="section"><h3>Провайдеры</h3>`;
+    if (providers.length === 0) html += `<div class="muted">Провайдеров нет. Добавь OpenAI-совместимый endpoint.</div>`;
+    for (const provider of providers) {
+      const count = providerModels(provider).length;
+      html += `<div class="provider-row"><div class="row">
+        <span class="name">${escapeHtml(provider.name)}</span>
+        ${provider.is_default ? `<span class="muted">по умолчанию</span>` : ""}
+        <span class="spacer" style="flex:1"></span>
+        <button class="btn small" data-action="edit-provider" data-id="${provider.id}">Изменить</button>
+        <button class="btn small" data-action="default-provider" data-id="${provider.id}">По умолчанию</button>
+        <button class="btn small danger" data-action="delete-provider" data-id="${provider.id}">Удалить</button>
+      </div><div class="muted">${escapeHtml(provider.base_url)} · ${count} моделей · ${escapeHtml(provider.default_model ?? "—")}</div></div>`;
+    }
+    html += `<div class="row"><button class="btn primary" data-action="new-provider">Добавить провайдера</button></div></div>`;
+    html += renderProviderEditor();
+    body.innerHTML = html;
+  } else if (settingsTab === "data") {
+    const [status, stats, secretList, scheduleList] = await Promise.all([
+      invoke<Json>("storage_status"),
+      invoke<Json>("memory_stats"),
+      invoke<Json[]>("list_secrets").catch(() => []),
+      invoke<Json[]>("list_schedules").catch(() => []),
+    ]);
+    secrets = secretList;
+    schedules = scheduleList;
+    body.innerHTML = `<div class="section"><h3>База данных</h3><div class="kv">
+      <span class="k">Файл</span><span>${escapeHtml(status.database_path ?? "")}</span>
+      <span class="k">Папка данных</span><span>${escapeHtml(status.data_dir ?? "")}</span>
+      <span class="k">Состояние</span><span>${status.exists ? `открыта · схема v${status.schema_version} · таблиц ${status.tables}` : "ещё не создана"}</span>
+      <span class="k">Память</span><span>${stats.total} записей · закреплено ${stats.pinned} · архив ${stats.archived} · tombstone ${stats.tombstones}</span>
+    </div><div class="muted">Swift-версия и порт читают один и тот же файл; резервные копии и восстановление — через backup-слой.</div></div>
+    <div class="section"><h3>Секреты (${secrets.length})</h3>
+      <div class="row"><input class="inline-input" id="secret-alias" placeholder="alias" /><input class="inline-input" id="secret-value" type="password" placeholder="значение" /><button class="btn small" data-action="save-secret">Сохранить</button></div>
+      ${secrets.map((item) => `<div class="provider-row"><div class="row"><strong>${escapeHtml(item.alias)}</strong><span class="muted">${escapeHtml(item.masked)}</span><span class="spacer" style="flex:1"></span><button class="btn small danger" data-action="delete-secret" data-alias="${escapeHtml(item.alias)}">Удалить</button></div><div class="muted">${escapeHtml(item.note ?? "")}</div></div>`).join("")}
+    </div>
+    <div class="section"><h3>Расписания (${schedules.length})</h3>
+      ${schedules.map((item) => `<div class="provider-row"><div class="row"><strong>${escapeHtml(item.title)}</strong><span class="muted">каждые ${item.interval_minutes} мин · ${escapeHtml(item.next_run_at)}</span></div><div class="muted">${escapeHtml(item.prompt)}</div></div>`).join("") || `<div class="muted">Расписаний нет.</div>`}
+    </div>`;
+  } else if (settingsTab === "style") {
+    const style = settings.style ?? { mode: "auto", profanity_enabled: true, manual_card: "", card: "" };
+    body.innerHTML = `<div class="section"><h3>Стиль речи</h3>
+      <div class="row">${["auto", "neutral", "manual"].map((mode) => `<button class="btn small ${style.mode === mode ? "primary" : ""}" data-action="style-mode" data-mode="${mode}">${mode === "auto" ? "Авто" : mode === "neutral" ? "Нейтрально" : "Вручную"}</button>`).join("")}</div>
+      <div class="muted" style="margin-top:8px">Форма только: факты, безопасность и инструменты всегда выше стиля.</div>
+      <div class="field" style="margin-top:14px"><label><input type="checkbox" id="style-profanity" ${style.profanity_enabled ? "checked" : ""} /> Разрешить крепкие выражения из профиля</label></div>
+      <div class="field"><label>Карточка стиля вручную (режим «Вручную»)</label><textarea id="style-manual" rows="4">${escapeHtml(style.manual_card ?? "")}</textarea></div>
+      <div class="field"><label>Автокарточка (из сообщений)</label><input class="inline-input" value="${escapeHtml(style.card ?? "")}" disabled /></div>
+      <div class="row"><button class="btn primary" data-action="save-style">Сохранить стиль</button></div>
+      <div class="muted" style="margin-top:8px">Наблюдений: ${style.samples ?? 0}; блок в промпте ограничен 360 символами.</div>
+    </div>`;
+  } else {
+    body.innerHTML = `<div class="section"><h3>Основные</h3>
+      <div class="field"><label>Порог автокомпактации, % окна</label><input class="inline-input" type="number" min="10" max="100" id="general-threshold" value="${Number(settings.compactionThresholdPercent ?? 85)}" /></div>
+      <div class="field"><label><input type="checkbox" id="general-autopilot" ${settings.autopilot ? "checked" : ""} /> Автопилот</label></div>
+      <div class="field"><label>Размер шрифта</label><input class="inline-input" type="number" min="11" max="20" id="general-font" value="${Number(settings.fontSize ?? 14)}" /></div>
+      <div class="field"><label>Стрим-провайдер</label><div class="muted">${providers.length} подключений · основная модель: ${escapeHtml(selectedModelLabel())}</div></div>
+      <div class="row"><button class="btn primary" data-action="save-general">Сохранить</button><button class="btn" data-action="restart-onboarding">Повторить онбординг</button></div>
+    </div>`;
+  }
+}
+
+function renderProviderEditor(): string {
+  if (!editingProvider) return "";
+  const provider = editingProvider;
+  const models = providerModels(provider);
+  return `<div class="section"><h3>${provider._new ? "Новый провайдер" : "Редактирование"}</h3>
+    <div class="field"><label>Название</label><input class="inline-input" id="edit-name" value="${escapeHtml(provider.name ?? "")}" /></div>
+    <div class="field"><label>Base URL</label><input class="inline-input" id="edit-url" placeholder="https://api.example.com/v1" value="${escapeHtml(provider.base_url ?? "")}" /></div>
+    <div class="field"><label>Токен ${provider._new ? "" : "(пусто — оставить текущий)"}</label><input class="inline-input" id="edit-key" type="password" value="" /></div>
+    <div class="row"><button class="btn" data-action="fetch-models">${provider._fetching ? "Загружаю…" : "Проверить и загрузить модели"}</button>
+      <span class="muted">${escapeHtml(provider._message ?? "")}</span></div>
+    <div class="field" style="margin-top:12px"><label>Модель по умолчанию ${models.length ? `(${models.length})` : ""}</label>
+      ${models.length ? `<div class="model-list">${models.map((model) => `<div class="model-row ${provider.default_model === model ? "selected" : ""}" data-action="pick-model" data-model="${escapeHtml(model)}"><span class="radio">${provider.default_model === model ? "◉" : "○"}</span><span class="mono">${escapeHtml(model)}</span></div>`).join("")}</div>` : `<input class="inline-input" id="edit-model" value="${escapeHtml(provider.default_model ?? "")}" placeholder="Имя модели" /><div class="muted">Можно ввести вручную или загрузить список кнопкой выше.</div>`}
+    </div>
+    <div class="field"><label>Окно контекста</label><input class="inline-input" id="edit-window" type="number" value="${Number(provider.context_window ?? 128000)}" /></div>
+    <div class="field"><label>Уровень размышлений</label><select id="edit-reasoning">${["off", "minimal", "medium", "maximum"].map((level) => `<option value="${level}" ${provider.reasoning_level === level ? "selected" : ""}>${level}</option>`).join("")}</select></div>
+    <div class="field"><label>Температура</label><input id="edit-temp" type="range" min="0" max="2" step="0.05" value="${Number(provider.temperature ?? 0.2)}" /></div>
+    <div class="row"><button class="btn primary" data-action="save-provider">Сохранить</button><button class="btn" data-action="cancel-provider">Отмена</button></div>
+  </div>`;
+}
+
+function collectProviderEditor(): Json | null {
+  if (!editingProvider) return null;
+  const provider = { ...editingProvider };
+  provider.name = $<HTMLInputElement>("#edit-name").value;
+  provider.base_url = $<HTMLInputElement>("#edit-url").value;
+  const key = $<HTMLInputElement>("#edit-key").value;
+  if (key) provider.api_key = key;
+  const manualModel = document.querySelector<HTMLInputElement>("#edit-model");
+  if (manualModel) provider.default_model = manualModel.value;
+  provider.context_window = Number($<HTMLInputElement>("#edit-window").value);
+  provider.reasoning_level = $<HTMLSelectElement>("#edit-reasoning").value;
+  provider.temperature = Number($<HTMLInputElement>("#edit-temp").value);
+  delete provider._new; delete provider._message; delete provider._fetching;
+  return provider;
+}
+
+async function handleSettingsClick(event: Event): Promise<void> {
+  const target = (event.target as HTMLElement).closest<HTMLElement>("[data-action]");
+  if (!target) return;
+  const action = target.dataset.action;
+  if (action === "new-provider") {
+    editingProvider = { id: crypto.randomUUID(), name: "", kind: "openai_compatible", base_url: "", auth_kind: "bearer", api_key: "", models_json: "[]", context_window: 128000, reasoning_level: "off", temperature: 0.2, enabled: true, is_default: false, health: "unknown", _new: true };
+    await renderSettings();
+  } else if (action === "edit-provider") {
+    const provider = providers.find((item) => item.id === target.dataset.id);
+    editingProvider = provider ? { ...provider } : null;
+    await renderSettings();
+  } else if (action === "cancel-provider") {
+    editingProvider = null;
+    await renderSettings();
+  } else if (action === "pick-model") {
+    if (editingProvider) editingProvider.default_model = target.dataset.model;
+    await renderSettings();
+  } else if (action === "fetch-models") {
+    const provider = collectProviderEditor();
+    if (!provider) return;
+    provider._message = "";
+    if (!provider.id || !providers.some((item) => item.id === provider.id)) {
+      provider._message = "Сначала сохрани провайдера, затем загрузи модели.";
+      editingProvider = provider;
+      await renderSettings();
+      return;
+    }
+    provider._fetching = true;
+    editingProvider = provider;
+    await renderSettings();
+    try {
+      const models = await invoke<string[]>("fetch_models", { providerId: provider.id });
+      const updated = await invoke<Json[]>("list_providers");
+      const fresh = updated.find((item) => item.id === provider.id);
+      editingProvider = fresh ? { ...fresh, _message: `Найдено моделей: ${models.length}` } : provider;
+      await refreshProviders();
+    } catch (error) {
+      editingProvider = { ...provider, _fetching: false, _message: String(error) };
+    }
+    await renderSettings();
+  } else if (action === "save-provider") {
+    const provider = collectProviderEditor();
+    if (!provider) return;
+    try {
+      await invoke("save_provider", { provider });
+      editingProvider = null;
+      await refreshProviders();
+      await renderSettings();
+    } catch (error) {
+      provider._message = String(error);
+      editingProvider = provider;
+      await renderSettings();
+    }
+  } else if (action === "delete-provider") {
+    await invoke("delete_provider", { id: target.dataset.id });
+    await refreshProviders();
+    await renderSettings();
+  } else if (action === "default-provider") {
+    await invoke("set_default_provider", { id: target.dataset.id });
+    await refreshProviders();
+    await renderSettings();
+  } else if (action === "select-main") {
+    settings.selectedMainModel = `${target.dataset.id}\u001F${target.dataset.model}`;
+    await invoke("save_settings", { settings });
+    updateChips();
+    await renderSettings();
+  } else if (action === "save-style") {
+    const style = settings.style ?? {};
+    style.profanity_enabled = $<HTMLInputElement>("#style-profanity").checked;
+    style.manual_card = $<HTMLTextAreaElement>("#style-manual").value;
+    settings.style = style;
+    await invoke("save_settings", { settings });
+    await renderSettings();
+  } else if (action === "style-mode") {
+    settings.style = { ...(settings.style ?? {}), mode: target.dataset.mode };
+    await renderSettings();
+  } else if (action === "save-general") {
+    settings.compactionThresholdPercent = Number($<HTMLInputElement>("#general-threshold").value);
+    settings.autopilot = $<HTMLInputElement>("#general-autopilot").checked;
+    settings.fontSize = Number($<HTMLInputElement>("#general-font").value);
+    await invoke("save_settings", { settings });
+    document.documentElement.style.fontSize = `${settings.fontSize}px`;
+    await renderSettings();
+  } else if (action === "restart-onboarding") {
+    settings["onboarding.completed"] = false;
+    await invoke("save_settings", { settings });
+    closeSettings();
+    showOnboarding();
+  } else if (action === "save-secret") {
+    const alias = $<HTMLInputElement>("#secret-alias").value.trim();
+    const value = $<HTMLInputElement>("#secret-value").value;
+    if (alias && value) {
+      await invoke("save_secret", { alias, value });
+      await renderSettings();
+    }
+  } else if (action === "delete-secret") {
+    await invoke("delete_secret", { alias: target.dataset.alias });
+    await renderSettings();
+  }
+}
+
+async function openMemory(): Promise<void> {
+  memoryOverlay.classList.remove("hidden");
+  await refreshMemoryStats();
+  await renderMemoryList();
+}
+
+async function renderMemoryList(query = ""): Promise<void> {
+  const list = $("#memory-list");
+  try {
+    if (query.trim()) {
+      const hits = await invoke<Json[]>("search_memories", { query, limit: 50 });
+      list.innerHTML = hits.map((hit) => `<div class="memory-item"><span class="area">${escapeHtml(hit.item.area)} · #${hit.item.id}</span>
+        <div class="content">${escapeHtml(hit.item.content)}<div class="meta">score ${Number(hit.score).toFixed(3)} · ${hit.item.pinned ? "📌 " : ""}${escapeHtml(hit.item.trust)}</div></div>
+        <button class="btn small danger" data-memory-del="${hit.item.id}">Удалить</button></div>`).join("") || `<div class="muted">Ничего не найдено.</div>`;
+    } else {
+      const items = await invoke<Json[]>("list_memories", { includeArchived: true });
+      list.innerHTML = items.map((item) => `<div class="memory-item"><span class="area">${escapeHtml(item.area)} · #${item.id}</span>
+        <div class="content">${escapeHtml(item.content)}<div class="meta">${item.pinned ? "📌 · " : ""}${escapeHtml(item.trust)} · hits ${item.hits}${item.archived ? " · архив" : ""}${item.local_only ? " · local" : ""}</div></div>
+        <button class="btn small danger" data-memory-del="${item.id}">Удалить</button></div>`).join("") || `<div class="muted">Память пуста.</div>`;
+    }
+  } catch (error) {
+    list.innerHTML = `<div class="alert error">${escapeHtml(String(error))}</div>`;
+  }
+}
+
+async function refreshOllamaStatus(): Promise<void> {
+  const target = document.querySelector<HTMLElement>("#ollama-status");
+  if (!target) return;
+  target.textContent = "Проверяю Ollama…";
+  try {
+    const status = await invoke<Json>("ollama_status");
+    if (status.available && status.has_model) {
+      target.innerHTML = `<span style="color:var(--ok)">●</span> Ollama работает: ${escapeHtml(status.endpoint)} · модель <code>${escapeHtml(status.model)}</code> найдена.`;
+    } else if (status.available) {
+      target.innerHTML = `<span style="color:var(--bad)">●</span> Ollama запущена (${escapeHtml(status.endpoint)}), но модели <code>${escapeHtml(status.model)}</code> нет.<br>Выполни в терминале: <code>ollama pull embeddinggemma</code>`;
+    } else {
+      target.innerHTML = `<span style="color:var(--bad)">●</span> Ollama не отвечает на <code>${escapeHtml(status.endpoint)}</code>.<br>Установи её отдельно, запусти и скачай модель: <code>ollama pull embeddinggemma</code><br><span class="muted">Без Ollama чат работает, но поиск по памяти останется только по точным словам.</span>`;
+    }
+  } catch (error) {
+    target.textContent = `Не удалось проверить Ollama: ${String(error)}`;
+  }
+}
+
+function showOnboarding(): void {
+  const overlay = $("#onboarding-overlay");
+  overlay.classList.remove("hidden");
+  const steps: { title: string; html: string }[] = [
+    {
+      title: "HARNES-S",
+      html: `<p>Один чат, одна память. Порт на Tauri 2 читает ту же базу, что и Swift-версия.</p>`,
+    },
+    {
+      title: "Что уходит модели",
+      html: `<p>В запрос уходят только выбранные записи памяти, последние сообщения и результаты инструментов этого хода. Память и история лежат локально.</p>`,
+    },
+    {
+      title: "Ollama для поиска по памяти",
+      html: `<p><strong>Ollama нужно установить отдельно</strong> — она не входит в HARNES-S и работает как локальный сервис на твоей машине.</p>
+        <p>Она нужна для <strong>семантического поиска по памяти</strong>: Ollama считает эмбеддинги модели <code>embeddinggemma</code> (768 чисел), по которым агент находит факты по смыслу, а не только по точным словам. Это происходит локально, без облака и без ключей.</p>
+        <p>Установи Ollama с <code>ollama.com/download</code>, запусти её и скачай модель один раз:</p>
+        <pre><code>ollama pull embeddinggemma
+ollama serve</code></pre>
+        <div class="alert" id="ollama-status">Проверяю Ollama…</div>
+        <div class="row"><button class="btn small" id="ollama-recheck">Проверить ещё раз</button><span class="muted">Без Ollama чат и остальные инструменты работают; поиск по памяти будет только текстовым (FTS).</span></div>`,
+    },
+    {
+      title: "Провайдер",
+      html: `<p>Добавь OpenAI-совместимый endpoint и выбери основную модель в настройках. Ollama-провайдер для чата — по желанию, если хочешь локальную модель.</p>`,
+    },
+  ];
+  let index = 0;
+  const render = () => {
+    const step = steps[index];
+    $("#onboarding-body").innerHTML = `<h2>${step.title}</h2>${step.html}<div class="row" style="margin-top:18px">
+      ${index > 0 ? `<button class="btn" id="onboard-prev">Назад</button>` : ""}
+      <button class="btn primary" id="onboard-next">${index === steps.length - 1 ? "Начать" : "Дальше"}</button></div>`;
+    $("#onboard-prev")?.addEventListener("click", () => { index -= 1; render(); });
+    $("#onboard-next")!.addEventListener("click", async () => {
+      if (index < steps.length - 1) { index += 1; render(); return; }
+      settings["onboarding.completed"] = true;
+      await invoke("save_settings", { settings }).catch(() => undefined);
+      overlay.classList.add("hidden");
+    });
+    if (index === 2) {
+      $("#ollama-recheck")?.addEventListener("click", () => void refreshOllamaStatus());
+      void refreshOllamaStatus();
+    }
+  };
+  render();
+}
+
+function openPalette(): void {
+  paletteOverlay.classList.remove("hidden");
+  paletteInput.value = "";
+  paletteIndex = 0;
+  renderPalette();
+  paletteInput.focus();
+}
+
+function renderPalette(): void {
+  const query = paletteInput.value.toLowerCase();
+  paletteItems = PALETTE.filter((item) => item.title.toLowerCase().includes(query));
+  paletteIndex = Math.min(paletteIndex, Math.max(paletteItems.length - 1, 0));
+  $("#palette-list").innerHTML = paletteItems.map((item, index) => `<div class="palette-item ${index === paletteIndex ? "active" : ""}" data-index="${index}">
+    <span>${escapeHtml(item.title)}</span><span class="hint">${escapeHtml(item.hint ?? "")}</span></div>`).join("") || `<div class="muted" style="padding:10px">Ничего не найдено</div>`;
+  document.querySelectorAll<HTMLElement>(".palette-item").forEach((element) => {
+    element.addEventListener("click", () => executePalette(Number(element.dataset.index)));
+  });
+}
+
+function executePalette(index: number): void {
+  const item = paletteItems[index];
+  if (!item) return;
+  paletteOverlay.classList.add("hidden");
+  if (item.command) {
+    composer.value = item.command;
+    composer.focus();
+    return;
+  }
+  if (item.action === "memory") void openMemory();
+  if (item.action === "settings") openSettings();
+  if (item.action === "plan") togglePlan();
+  if (item.action === "clear") { messages = []; hasOlderMessages = false; renderThread(); }
+  if (item.action === "stop") void stopGeneration();
+}
+
+function togglePlan(): void {
+  planMode = !planMode;
+  updateChips();
+}
+
+function openSearch(): void {
+  searchBar.classList.remove("hidden");
+  $<HTMLInputElement>("#search-input").focus();
+  $<HTMLInputElement>("#search-input").select();
+}
+
+function performSearch(): void {
+  const query = $<HTMLInputElement>("#search-input").value.trim().toLowerCase();
+  searchMatches = [];
+  searchIndex = 0;
+  if (query) {
+    thread.querySelectorAll<HTMLElement>(".msg").forEach((element) => {
+      if ((element.textContent ?? "").toLowerCase().includes(query)) searchMatches.push(element);
+    });
+  }
+  $("#search-count").textContent = `${searchMatches.length ? 1 : 0}/${searchMatches.length}`;
+  focusSearch();
+}
+
+function focusSearch(): void {
+  if (searchMatches.length === 0) return;
+  searchIndex = (searchIndex + searchMatches.length) % searchMatches.length;
+  searchMatches[searchIndex].scrollIntoView({ block: "center", behavior: "smooth" });
+  $("#search-count").textContent = `${searchIndex + 1}/${searchMatches.length}`;
+}
+
+async function refreshSlashHints(): Promise<void> {
+  const value = composer.value;
+  if (!value.startsWith("/")) { slashHints.classList.add("hidden"); return; }
+  try {
+    const commands = await invoke<[string, string][]>("list_commands");
+    const query = value.split(/\s/)[0].toLowerCase();
+    const matches = commands.filter(([name]) => name.startsWith(query));
+    if (matches.length === 0) { slashHints.classList.add("hidden"); return; }
+    slashHints.innerHTML = matches.map(([name, hint]) => `<div class="hint" data-command="${name}"><strong>${name}</strong><span>${escapeHtml(hint)}</span></div>`).join("");
+    slashHints.classList.remove("hidden");
+    slashHints.querySelectorAll<HTMLElement>(".hint").forEach((element) => {
+      element.addEventListener("click", () => {
+        composer.value = `${element.dataset.command} `;
+        slashHints.classList.add("hidden");
+        composer.focus();
+      });
+    });
+  } catch { slashHints.classList.add("hidden"); }
+}
+
+function wire(): void {
+  thread.addEventListener("scroll", () => {
+    if (thread.scrollTop <= 80 && hasOlderMessages && !loadingOlder) void loadOlderMessages();
+  });
+  composer.addEventListener("input", () => {
+    composer.style.height = "auto";
+    composer.style.height = `${Math.min(composer.scrollHeight, 180)}px`;
+    void refreshSlashHints();
+  });
+  composer.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); void sendMessage(); }
+  });
+  btnSend.addEventListener("click", () => void sendMessage());
+  btnStop.addEventListener("click", () => void stopGeneration());
+  $("#btn-settings").addEventListener("click", () => openSettings());
+  $("#btn-memory").addEventListener("click", () => void openMemory());
+  $("#btn-palette").addEventListener("click", openPalette);
+  $("#btn-plan").addEventListener("click", togglePlan);
+  $("#btn-search").addEventListener("click", openSearch);
+  $("#settings-close").addEventListener("click", closeSettings);
+  settingsOverlay.addEventListener("click", (event) => { if (event.target === settingsOverlay) closeSettings(); });
+  $("#memory-close").addEventListener("click", () => memoryOverlay.classList.add("hidden"));
+  memoryOverlay.addEventListener("click", (event) => { if (event.target === memoryOverlay) memoryOverlay.classList.add("hidden"); });
+  paletteOverlay.addEventListener("click", (event) => { if (event.target === paletteOverlay) paletteOverlay.classList.add("hidden"); });
+  document.querySelectorAll<HTMLElement>("#settings-tabs button").forEach((button) => {
+    button.addEventListener("click", () => { settingsTab = button.dataset.tab ?? "providers"; openSettings(settingsTab); });
+  });
+  $("#settings-body").addEventListener("click", (event) => void handleSettingsClick(event));
+  paletteInput.addEventListener("input", () => { paletteIndex = 0; renderPalette(); });
+  paletteInput.addEventListener("keydown", (event) => {
+    if (event.key === "ArrowDown") { event.preventDefault(); paletteIndex = Math.min(paletteIndex + 1, paletteItems.length - 1); renderPalette(); }
+    if (event.key === "ArrowUp") { event.preventDefault(); paletteIndex = Math.max(paletteIndex - 1, 0); renderPalette(); }
+    if (event.key === "Enter") { event.preventDefault(); executePalette(paletteIndex); }
+    if (event.key === "Escape") paletteOverlay.classList.add("hidden");
+  });
+  $<HTMLInputElement>("#memory-search").addEventListener("input", (event) => { void renderMemoryList((event.target as HTMLInputElement).value); });
+  $("#memory-add-btn").addEventListener("click", async () => {
+    const input = $<HTMLInputElement>("#memory-new");
+    const content = input.value.trim();
+    if (!content) return;
+    await invoke("add_memory", { content, area: $<HTMLSelectElement>("#memory-area").value, pinned: $<HTMLInputElement>("#memory-pinned").checked });
+    input.value = "";
+    await renderMemoryList();
+    await refreshMemoryStats();
+  });
+  $("#memory-list").addEventListener("click", async (event) => {
+    const button = (event.target as HTMLElement).closest<HTMLElement>("[data-memory-del]");
+    if (!button) return;
+    await invoke("delete_memory", { id: Number(button.dataset.memoryDel) });
+    await renderMemoryList($<HTMLInputElement>("#memory-search").value);
+    await refreshMemoryStats();
+  });
+  $<HTMLInputElement>("#search-input").addEventListener("input", performSearch);
+  $("#search-next").addEventListener("click", () => { searchIndex += 1; focusSearch(); });
+  $("#search-prev").addEventListener("click", () => { searchIndex -= 2; focusSearch(); });
+  $("#search-close").addEventListener("click", () => searchBar.classList.add("hidden"));
+  window.addEventListener("keydown", (event) => {
+    const meta = event.metaKey || event.ctrlKey;
+    if (event.key === "Escape") {
+      if (!paletteOverlay.classList.contains("hidden")) paletteOverlay.classList.add("hidden");
+      else if (!settingsOverlay.classList.contains("hidden")) closeSettings();
+      else if (!memoryOverlay.classList.contains("hidden")) memoryOverlay.classList.add("hidden");
+      else if (streaming) void stopGeneration();
+      return;
+    }
+    if (!meta) return;
+    const key = event.key.toLowerCase();
+    if (key === "k") { event.preventDefault(); openPalette(); }
+    else if (key === "f") { event.preventDefault(); openSearch(); }
+    else if (key === ",") { event.preventDefault(); openSettings(); }
+    else if (key === "m" && event.shiftKey) { event.preventDefault(); void openMemory(); }
+    else if (key === "p" && event.shiftKey) { event.preventDefault(); togglePlan(); }
+    else if (key === "k" && event.shiftKey) { event.preventDefault(); messages = []; hasOlderMessages = false; renderThread(); }
+    else if (key === "g") { event.preventDefault(); searchIndex += event.shiftKey ? -1 : 1; focusSearch(); }
+  });
+}
+
+async function wireEvents(): Promise<void> {
+  await listen<Json>("chat-event", (event) => {
+    const payload = event.payload;
+    if (!currentStream) return;
+    switch (payload.type) {
+      case "delta": currentStream.text += payload.text ?? ""; break;
+      case "reasoning": currentStream.reasoning += payload.text ?? ""; break;
+      case "toolStarted":
+        currentStream.tools.push({
+          key: `pending-${currentStream.tools.length}`,
+          name: payload.name,
+          summary: prettySummary(payload.name, payload.summary, ""),
+          arguments: "",
+          output: "",
+          isError: false,
+          running: true,
+        });
+        break;
+      case "toolFinished": {
+        const argumentsText = String(payload.arguments ?? "");
+        const entry: ToolTrace = {
+          key: String(payload.call_id ?? payload.callID ?? `finished-${currentStream.tools.length}`),
+          name: payload.name,
+          summary: prettySummary(payload.name, payload.summary, argumentsText),
+          arguments: argumentsText,
+          output: String(payload.output ?? ""),
+          isError: Boolean(payload.is_error ?? payload.isError),
+          running: false,
+        };
+        let index = currentStream.tools.findIndex((tool) => tool.running && tool.name === payload.name);
+        if (index < 0) index = currentStream.tools.findIndex((tool) => tool.key === entry.key);
+        if (index >= 0) currentStream.tools[index] = entry; else currentStream.tools.push(entry);
+        break;
+      }
+      default: break;
+    }
+    updateStreaming();
+  });
+}
+
+wire();
+void wireEvents();
+void boot();

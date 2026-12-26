@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>HARNES-S</title>
+    <script type="module" src="/src/main.ts" defer></script>
+  </head>
+  <body>
+    <div class="win">
+      <div class="toolbar">
+        <span class="brand">HARNES-S</span>
+        <span class="spacer"></span>
+        <button class="tb" id="btn-memory" title="Память (⌘⇧M)">Память</button>
+        <button class="tb" id="btn-plan" title="Режим плана (⌘⇧P)">План</button>
+        <button class="tb" id="btn-search" title="Найти в чате (⌘F)">Поиск</button>
+        <button class="tb" id="btn-palette" title="Палитра команд (⌘K)">⌘K</button>
+        <button class="tb" id="btn-settings" title="Настройки (⌘,)">Настройки</button>
+      </div>
+
+      <div class="search-bar hidden" id="search-bar">
+        <input id="search-input" placeholder="Найти в чате…" />
+        <span id="search-count">0/0</span>
+        <button id="search-prev">↑</button>
+        <button id="search-next">↓</button>
+        <button id="search-close">✕</button>
+      </div>
+
+      <div class="thread" id="thread"></div>
+
+      <div class="composer-wrap">
+        <div class="slash-hints hidden" id="slash-hints"></div>
+        <div class="composer">
+          <textarea id="composer-input" rows="1" placeholder="Напиши сообщение…"></textarea>
+          <div class="composer-meta">
+            <span class="chip" id="chip-model" title="Основная модель">модель не выбрана</span>
+            <span class="chip" id="chip-context" title="Заполнение окна">0%</span>
+            <span class="chip plan hidden" id="chip-plan">режим плана</span>
+          </div>
+          <div class="composer-actions">
+            <button class="stop hidden" id="btn-stop" title="Остановить (Esc)">■</button>
+            <button class="send" id="btn-send" title="Отправить (↵)">↑</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="overlay hidden" id="settings-overlay">
+      <div class="modal settings-modal">
+        <div class="modal-head">
+          <div class="tabs" id="settings-tabs">
+            <button data-tab="providers" class="active">Провайдеры</button>
+            <button data-tab="data">Данные</button>
+            <button data-tab="style">Стиль</button>
+            <button data-tab="general">Основные</button>
+          </div>
+          <button class="close" id="settings-close">✕</button>
+        </div>
+        <div class="modal-body" id="settings-body"></div>
+      </div>
+    </div>
+
+    <div class="overlay hidden" id="memory-overlay">
+      <div class="modal memory-modal">
+        <div class="modal-head">
+          <strong>Память</strong>
+          <span class="muted" id="memory-stats"></span>
+          <span class="spacer"></span>
+          <input id="memory-search" placeholder="Поиск по памяти…" />
+          <button class="close" id="memory-close">✕</button>
+        </div>
+        <div class="modal-body">
+          <div class="memory-add">
+            <input id="memory-new" placeholder="Новый факт…" />
+            <select id="memory-area">
+              <option value="fact">fact</option>
+              <option value="preferences">preferences</option>
+              <option value="people">people</option>
+              <option value="routines">routines</option>
+              <option value="lessons">lessons</option>
+              <option value="decision">decision</option>
+              <option value="about">about</option>
+            </select>
+            <label><input type="checkbox" id="memory-pinned" /> 📌</label>
+            <button id="memory-add-btn">Добавить</button>
+          </div>
+          <div id="memory-list" class="memory-list"></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="overlay hidden" id="palette-overlay">
+      <div class="palette">
+        <input id="palette-input" placeholder="Команда или действие…" />
+        <div id="palette-list" class="palette-list"></div>
+      </div>
+    </div>
+
+    <div class="overlay hidden" id="onboarding-overlay">
+      <div class="modal onboarding-modal" id="onboarding-body"></div>
+    </div>
+
+    <div class="context-menu hidden" id="context-menu"></div>
+  </body>
+</html>
