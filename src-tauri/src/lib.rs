@@ -246,19 +246,31 @@ fn task_label(task: &storage::repo::SubagentTask) -> String {
     clipped
 }
 
+fn active_tasks_block(storage: &Storage) -> Option<String> {
+    let tasks = storage.list_subagent_tasks(50).ok()?;
+    let running: Vec<_> = tasks.into_iter().filter(|task| task.status == "running").collect();
+    if running.is_empty() {
+        return None;
+    }
+    let mut block = String::from(
+        "# Фоновые задачи\nСейчас в фоне выполняются задачи субагентов (они не блокируют этот чат):\n",
+    );
+    for task in running.iter().take(10) {
+        block.push_str(&format!("- «{}»\n", task_label(task)));
+    }
+    block.push_str(
+        "Ты знаешь об этих задачах. Если пользователь пишет, пока задача ещё идёт, или спрашивает о статусе — коротко упомяни, что субагент продолжает работать в фоне (одной фразой, если это уместно). Отчёты появятся в истории после завершения. Не выполняй задачу повторно.\n",
+    );
+    Some(block)
+}
+
 /// Tells the main model which background subagent tasks are still running, so
 /// it can answer "как там задача?" without redoing the work.
 fn append_active_tasks_prompt(system: &mut String, storage: &Storage) {
-    let tasks = storage.list_subagent_tasks(50).unwrap_or_default();
-    let running: Vec<_> = tasks.into_iter().filter(|task| task.status == "running").collect();
-    if running.is_empty() {
-        return;
+    if let Some(block) = active_tasks_block(storage) {
+        system.push_str("\n\n");
+        system.push_str(&block);
     }
-    system.push_str("\n\n# Фоновые задачи\nСейчас в фоне выполняются задачи субагентов (они не блокируют этот чат):\n");
-    for task in running.iter().take(10) {
-        system.push_str(&format!("- {}\n", task_label(task)));
-    }
-    system.push_str("Отчёты появятся в истории после завершения. Ты можешь сказать пользователю, что задача ещё идёт; не выполняй её повторно.\n");
 }
 
 /// Adds project instructions (`AGENTS.md`, `CLAUDE.md`), stable project
@@ -569,6 +581,18 @@ fn build_provider_history(
         if let Some(converted) = provider_message_from_context(&message) {
             history.push(converted);
         }
+    }
+    // Put the live background-task status right before the newest user turn:
+    // models pay much more attention to it there than to the tail of a long
+    // system prompt, especially when the user talks to the main chat while a
+    // subagent is still working.
+    if let Some(block) = active_tasks_block(storage) {
+        let note = format!("<system-injection>\n{block}</system-injection>");
+        let insert_at = history
+            .iter()
+            .rposition(|message| message.role == Role::User)
+            .unwrap_or(history.len());
+        history.insert(insert_at, ProviderMessage::new(Role::System, note));
     }
     if let Some(turn) = current
         && !turn.images.is_empty()
@@ -2561,6 +2585,61 @@ mod settings_tests {
         let context = context_message_from_row(&report).unwrap();
         assert!(context.text.contains("Отчёт фоновой задачи субагента"));
         assert!(context.text.contains("сделано"));
+    }
+
+    #[test]
+    fn active_subagent_tasks_are_injected_before_the_current_user_turn() {
+        let storage = Storage::open_in_memory().unwrap();
+        storage
+            .add_message(NewMessage { role: "user".into(), text: "старое".into(), ..Default::default() })
+            .unwrap();
+        storage
+            .add_message(NewMessage { role: "user".into(), text: "как там субагент?".into(), ..Default::default() })
+            .unwrap();
+        storage
+            .add_subagent_task(SubagentTask {
+                id: "t1".into(),
+                prompt: "сделай отчёт".into(),
+                summary: "сделать отчёт".into(),
+                status: "running".into(),
+                error: None,
+                request_message_id: None,
+                report_message_id: None,
+                created_at: "2026-01-01T00:00:00Z".into(),
+                updated_at: "2026-01-01T00:00:00Z".into(),
+                finished_at: None,
+            })
+            .unwrap();
+        let mut provider = Provider::new("Stub", "http://127.0.0.1:9/v1");
+        provider.context_window = 100_000;
+        let history = build_provider_history(
+            "system",
+            &storage,
+            &provider,
+            &AppSettings::default(),
+            None,
+        )
+        .unwrap();
+        let last_user = history.iter().rposition(|message| message.role == Role::User).unwrap();
+        let injection = &history[last_user - 1];
+        assert_eq!(injection.role, Role::System);
+        assert!(injection.content.contains("Фоновые задачи"));
+        assert!(injection.content.contains("сделать отчёт"));
+        assert!(injection.content.contains("продолжает работать в фоне"));
+
+        storage
+            .finish_subagent_task("t1", "complete", None, None, "2026-01-01T00:00:01Z")
+            .unwrap();
+        let history = build_provider_history(
+            "system",
+            &storage,
+            &provider,
+            &AppSettings::default(),
+            None,
+        )
+        .unwrap();
+        let joined: String = history.iter().map(|message| message.content.clone()).collect();
+        assert!(!joined.contains("Фоновые задачи"));
     }
 
     #[test]
