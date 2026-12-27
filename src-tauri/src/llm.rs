@@ -356,7 +356,7 @@ impl ProviderClient {
         let ceiling = if ReasoningLevel::parse(&provider.reasoning_level) == ReasoningLevel::Off {
             8_192
         } else {
-            16_384
+            32_768
         };
         let full = SamplingOptions::full(provider.temperature, Some(ceiling));
         let mut options = full.clone();

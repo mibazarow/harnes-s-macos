@@ -34,9 +34,9 @@ interface StreamBlock {
   text: string;
   tools: ToolTrace[];
 }
-let currentStream: { reasoning: string; blocks: StreamBlock[] } | null = null;
+let currentStream: { reasoning: string; blocks: StreamBlock[]; warning: string } | null = null;
 let streamingFrame: number | null = null;
-let streamingDirty = { text: false, reasoning: false, tools: false };
+let streamingDirty = { text: false, reasoning: false, tools: false, warning: false };
 let stickToBottom = true;
 let lastTextPaint = 0;
 let pendingTextPaintTimer: number | null = null;
@@ -555,12 +555,24 @@ function parseToolEvents(raw: unknown): Json[] {
   return [];
 }
 
+function renderWarning(warning: string): string {
+  if (!warning.trim()) return "";
+  return `<div class="msg-warning"><span class="msg-warning-icon">⚠</span><span>${escapeHtml(warning)}</span></div>`;
+}
+
+function truncationWarningText(reason: string): string {
+  if (reason.toLowerCase() === "content_filter") {
+    return "Провайдер остановил ответ по своему фильтру содержимого. Продолжение с этого места невозможно.";
+  }
+  return "Ответ обрезан по лимиту вывода провайдера, а не закончен. Продолжить с этого места нельзя: следующий запрос начнётся заново. Попроси разбить задачу на части или скажи «продолжи» — тогда я перескажу сделанное и пойду дальше.";
+}
+
 function messageHtml(message: Json): string {
   const role = message.role === "user" ? "user" : "assistant";
   const tools = parseToolEvents(message.tools);
   const body = role === "user"
     ? `<p>${escapeHtml(message.text || "").replace(/\n/g, "<br>")}</p>`
-    : `${renderReasoning(message.reasoning || "")}${messageBlocksHtml(tools, message.text || "")}`;
+    : `${renderReasoning(message.reasoning || "")}${messageBlocksHtml(tools, message.text || "")}${renderWarning(message.warning || "")}`;
   return `<div class="msg ${role}" data-id="${message.id ?? ""}"><div class="body">${body}</div></div>`;
 }
 
@@ -597,9 +609,10 @@ function renderStreamBlocks(stream: { reasoning: string; blocks: StreamBlock[] }
   return html + (hasText ? "" : statusLineHtml(stream.reasoning));
 }
 
-function streamingBodyHtml(stream: { reasoning: string; blocks: StreamBlock[] }): string {
+function streamingBodyHtml(stream: { reasoning: string; blocks: StreamBlock[]; warning: string }): string {
   return `<div class="reasoning-slot">${renderReasoning(stream.reasoning)}</div>
-    <div class="stream-blocks" data-rendered-blocks="${stream.blocks.length}">${renderStreamBlocks(stream)}</div>`;
+    <div class="stream-blocks" data-rendered-blocks="${stream.blocks.length}">${renderStreamBlocks(stream)}</div>
+    <div class="warning-slot">${renderWarning(stream.warning)}</div>`;
 }
 
 function renderThread(scrollToBottom = true): void {
@@ -633,7 +646,7 @@ function ensureStepParagraph(text: string): string {
   return `${text}\n\n`;
 }
 
-function scheduleStreamingUpdate(part: "text" | "reasoning" | "tools"): void {
+function scheduleStreamingUpdate(part: "text" | "reasoning" | "tools" | "warning"): void {
   streamingDirty[part] = true;
   if (streamingFrame !== null) return;
   streamingFrame = requestAnimationFrame(() => {
@@ -689,6 +702,12 @@ function flushStreaming(): void {
   if (streamingDirty.tools) {
     streamingDirty.tools = false;
     renderBlocks();
+  }
+
+  if (streamingDirty.warning) {
+    streamingDirty.warning = false;
+    const slot = body.querySelector<HTMLElement>(".warning-slot");
+    if (slot) slot.innerHTML = renderWarning(stream.warning);
   }
 
   if (streamingDirty.text) {
@@ -779,7 +798,7 @@ async function refreshMessages(): Promise<void> {
     window.clearTimeout(pendingTextPaintTimer);
     pendingTextPaintTimer = null;
   }
-  streamingDirty = { text: false, reasoning: false, tools: false };
+  streamingDirty = { text: false, reasoning: false, tools: false, warning: false };
   lastTextPaint = 0;
   messages = await invoke<Json[]>("list_messages", { limit: MESSAGE_PAGE_SIZE });
   hasOlderMessages = messages.length >= MESSAGE_PAGE_SIZE;
@@ -943,8 +962,8 @@ async function drainMessageQueue(): Promise<void> {
 async function sendNow(item: QueuedMessage): Promise<void> {
   const text = item.text;
   streaming = true;
-  currentStream = { reasoning: "", blocks: [] };
-  streamingDirty = { text: false, reasoning: false, tools: false };
+  currentStream = { reasoning: "", blocks: [], warning: "" };
+  streamingDirty = { text: false, reasoning: false, tools: false, warning: false };
   lastTextPaint = 0;
   if (pendingTextPaintTimer !== null) {
     window.clearTimeout(pendingTextPaintTimer);
@@ -1600,6 +1619,11 @@ async function wireEvents(): Promise<void> {
           currentStream.blocks.push({ kind: "tools", text: "", tools: [entry] });
         }
         scheduleStreamingUpdate("tools");
+        break;
+      }
+      case "truncated": {
+        currentStream.warning = truncationWarningText(String(payload.reason ?? ""));
+        scheduleStreamingUpdate("warning");
         break;
       }
       default: break;

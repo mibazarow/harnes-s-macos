@@ -398,6 +398,13 @@ mark.search-hit { background: #F3D8A9; color: inherit; border-radius: 2px; }
 .msg-text-block > :last-child, .stream-text-block > :last-child { margin-bottom: 0; }
 .msg-tools-block .tool-stack, .stream-tools-block .tool-stack { margin: 0; }
 .stream-blocks { display: flex; flex-direction: column; gap: 10px; }
+.msg-warning {
+  display: flex; align-items: flex-start; gap: 7px; margin-top: 10px;
+  padding: 8px 10px; border: 1px solid var(--alert-line); border-radius: var(--radius-code);
+  background: var(--alert-bg); color: var(--alert-fg); font-size: calc(var(--chat-fs) - 1.5px); line-height: 1.45;
+}
+.msg-warning-icon { flex: none; line-height: 1.45; }
+.warning-slot:not(:empty) { margin-top: 10px; }
 .msg.assistant .body > .msg-text-block + .msg-tools-block,
 .msg.assistant .body > .msg-tools-block + .msg-text-block,
 .msg.assistant .body > .msg-text-block + .msg-text-block,

@@ -4,7 +4,7 @@
 
 use crate::context::{catalog_tokens, json_tokens, tokens_in, ToolSchema};
 use crate::llm::{ProviderClient, ProviderError, ProviderEvent, ProviderMessage, Role, ToolCall};
-use crate::safety::{irreversible_refusal, LoopGuard, UntrustedContent};
+use crate::safety::{irreversible_refusal, LoopGuard, NoAttemptGuard, RepetitionGuard, UntrustedContent};
 use crate::storage::repo::Provider;
 use crate::storage::Storage;
 use crate::tools::{ToolRegistry, ToolResult};
@@ -128,12 +128,19 @@ impl<'a> AgentLoop<'a> {
             .and_then(|value| value.get(&self.model).and_then(|caps| caps.get("tools")).and_then(|tools| tools.as_bool()))
             .unwrap_or(true);
         let schemas = if can_use_tools { &all_schemas[..] } else { &[] };
+        let request_text = history
+            .iter()
+            .rev()
+            .find(|message| message.role == Role::User)
+            .map(|message| message.content.clone());
         let mut messages = history;
         let mut step = 0usize;
         let mut guard = LoopGuard::new(8, 24, 5, 20);
         let mut run_output_chars = 0usize;
         let mut saw_todo = false;
         let mut calls_since_todo_update = 0usize;
+        let mut corrected = false;
+        let mut tool_calls_in_run = 0usize;
 
         loop {
             if self.is_aborted() {
@@ -141,41 +148,109 @@ impl<'a> AgentLoop<'a> {
                 return Ok(());
             }
             emit(AgentEvent::StepStarted { step });
-            let mut streamed_text = String::new();
-            let mut calls: Vec<ToolCall> = Vec::new();
-            let mut finish_reason: Option<String> = None;
-            let mut stream_error: Option<ProviderError> = None;
-            let result = self.client.stream_cancellable(
-                &self.provider, &self.model, &messages, schemas,
-                self.cache_key.as_deref(), self.running.clone(),
-                |event| match event {
-                    ProviderEvent::Delta(text) => { streamed_text.push_str(&text); emit(AgentEvent::Delta { text }); }
-                    ProviderEvent::Reasoning(text) => emit(AgentEvent::Reasoning { text }),
-                    ProviderEvent::ToolCall { id, name, arguments } => calls.push(ToolCall { id, name, arguments }),
-                    ProviderEvent::Usage { prompt_tokens, completion_tokens, cache_hit, cache_miss } => {
-                        emit(AgentEvent::Usage { prompt_tokens, completion_tokens, cache_hit, cache_miss });
-                    }
-                    ProviderEvent::Finished(reason) => finish_reason = Some(reason),
-                },
-            ).await;
-            if let Err(error) = result { stream_error = Some(error); }
-            if self.is_aborted() {
+            let mut length_retry_used = false;
+
+            let (streamed_text, calls, finish_reason, repetition_stopped) = loop {
+                let mut attempt_text = String::new();
+                let mut attempt_reasoning = String::new();
+                let mut attempt_calls: Vec<ToolCall> = Vec::new();
+                let mut attempt_finish: Option<String> = None;
+                let mut attempt_error: Option<ProviderError> = None;
+                let mut attempt_repetition = false;
+                let mut last_text_check = 0usize;
+                let mut last_reasoning_check = 0usize;
+                let suppress_reasoning = length_retry_used;
+                let result = self.client.stream_cancellable(
+                    &self.provider, &self.model, &messages, schemas,
+                    self.cache_key.as_deref(), self.running.clone(),
+                    |event| match event {
+                        ProviderEvent::Delta(text) => {
+                            if attempt_repetition {
+                                return;
+                            }
+                            attempt_text.push_str(&text);
+                            emit(AgentEvent::Delta { text });
+                            if attempt_text.len().saturating_sub(last_text_check) >= 250 {
+                                last_text_check = attempt_text.len();
+                                if RepetitionGuard::is_looping(&attempt_text) {
+                                    attempt_repetition = true;
+                                }
+                            }
+                        }
+                        ProviderEvent::Reasoning(text) => {
+                            if attempt_repetition {
+                                return;
+                            }
+                            attempt_reasoning.push_str(&text);
+                            if !suppress_reasoning {
+                                emit(AgentEvent::Reasoning { text });
+                            }
+                            if attempt_reasoning.len().saturating_sub(last_reasoning_check) >= 400 {
+                                last_reasoning_check = attempt_reasoning.len();
+                                if RepetitionGuard::is_looping(&attempt_reasoning) {
+                                    attempt_repetition = true;
+                                }
+                            }
+                        }
+                        ProviderEvent::ToolCall { id, name, arguments } => {
+                            attempt_calls.push(ToolCall { id, name, arguments });
+                        }
+                        ProviderEvent::Usage { prompt_tokens, completion_tokens, cache_hit, cache_miss } => {
+                            emit(AgentEvent::Usage { prompt_tokens, completion_tokens, cache_hit, cache_miss });
+                        }
+                        ProviderEvent::Finished(reason) => attempt_finish = Some(reason),
+                    },
+                ).await;
+                if let Err(error) = result { attempt_error = Some(error); }
+                if self.is_aborted() {
+                    emit(AgentEvent::Completed);
+                    return Ok(());
+                }
+                if let Some(error) = attempt_error {
+                    return Err(error);
+                }
+                let reason_lower = attempt_finish.as_deref().unwrap_or("").to_lowercase();
+                if !length_retry_used
+                    && reason_lower == "length"
+                    && attempt_text.trim().is_empty()
+                    && !attempt_reasoning.is_empty()
+                    && !attempt_repetition
+                {
+                    length_retry_used = true;
+                    continue;
+                }
+                break (attempt_text, attempt_calls, attempt_finish, attempt_repetition);
+            };
+
+            if repetition_stopped {
                 emit(AgentEvent::Completed);
                 return Ok(());
             }
-            if let Some(error) = stream_error {
-                return Err(error);
-            }
-
             if let Some(reason) = finish_reason.as_deref().filter(|reason| Self::is_truncation(reason)) {
                 emit(AgentEvent::Truncated { reason: reason.to_string() });
                 emit(AgentEvent::Completed);
                 return Ok(());
             }
             if calls.is_empty() {
+                if !corrected
+                    && NoAttemptGuard::should_correct(
+                        request_text.as_deref(),
+                        tool_calls_in_run,
+                        &streamed_text,
+                    )
+                {
+                    corrected = true;
+                    messages.push(ProviderMessage::new(
+                        Role::System,
+                        NoAttemptGuard::CORRECTIVE_MESSAGE,
+                    ));
+                    step += 1;
+                    continue;
+                }
                 emit(AgentEvent::Completed);
                 return Ok(());
             }
+            tool_calls_in_run += calls.len();
             messages.push(ProviderMessage::assistant(streamed_text, calls.clone()));
             let mut outcomes: Vec<(String, bool, String)> = Vec::new();
             for call in &calls {

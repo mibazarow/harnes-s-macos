@@ -1,0 +1,548 @@
+[
+  [
+    "index",
+    "actions_at",
+    "actions",
+    "CREATE INDEX actions_at ON actions (at)"
+  ],
+  [
+    "index",
+    "artifact_scope",
+    "artifacts",
+    "CREATE INDEX artifact_scope ON artifacts (scope, workspace_root)"
+  ],
+  [
+    "index",
+    "artifacts_hash",
+    "artifacts",
+    "CREATE INDEX artifacts_hash ON artifacts (sha256)"
+  ],
+  [
+    "index",
+    "grants_task",
+    "grants",
+    "CREATE INDEX grants_task ON grants (task_id, revoked_at)"
+  ],
+  [
+    "index",
+    "idx_embeddings_hash",
+    "embeddings",
+    "CREATE INDEX idx_embeddings_hash\n    ON embeddings(ref_kind, text_hash)"
+  ],
+  [
+    "index",
+    "idx_memory_hash",
+    "memory",
+    "CREATE INDEX idx_memory_hash ON memory(content_hash)"
+  ],
+  [
+    "index",
+    "idx_memory_importance",
+    "memory",
+    "CREATE INDEX idx_memory_importance\n    ON memory(importance, last_used_at)"
+  ],
+  [
+    "index",
+    "idx_memory_links_to",
+    "memory_links",
+    "CREATE INDEX idx_memory_links_to ON memory_links(to_id)"
+  ],
+  [
+    "index",
+    "idx_memory_pin_id",
+    "memory",
+    "CREATE INDEX idx_memory_pin_id\n    ON memory(pinned DESC, id ASC)"
+  ],
+  [
+    "index",
+    "idx_memory_source",
+    "memory",
+    "CREATE INDEX idx_memory_source ON memory(source)"
+  ],
+  [
+    "index",
+    "idx_memory_supersedes",
+    "memory",
+    "CREATE INDEX idx_memory_supersedes\n    ON memory(supersedes_id)"
+  ],
+  [
+    "index",
+    "idx_providers_default",
+    "providers",
+    "CREATE UNIQUE INDEX idx_providers_default\n    ON providers(is_default) WHERE is_default = 1"
+  ],
+  [
+    "index",
+    "idx_trash_restored",
+    "trash",
+    "CREATE INDEX idx_trash_restored ON trash(restored)"
+  ],
+  [
+    "index",
+    "idx_versions_path",
+    "file_versions",
+    "CREATE INDEX idx_versions_path\n    ON file_versions(path, id DESC)"
+  ],
+  [
+    "index",
+    "knowledge_url",
+    "knowledge_observations",
+    "CREATE INDEX knowledge_url ON knowledge_observations (url, created_at)"
+  ],
+  [
+    "index",
+    "memory_entity",
+    "memory",
+    "CREATE INDEX memory_entity ON memory (entity_id)"
+  ],
+  [
+    "index",
+    "memory_events_memory",
+    "memory_events",
+    "CREATE INDEX memory_events_memory\n    ON memory_events (memory_id, kind, at)"
+  ],
+  [
+    "index",
+    "memory_merged_into",
+    "memory",
+    "CREATE INDEX memory_merged_into ON memory(merged_into)"
+  ],
+  [
+    "index",
+    "memory_scope_root",
+    "memory",
+    "CREATE INDEX memory_scope_root\n    ON memory (scope, workspace_root)"
+  ],
+  [
+    "index",
+    "memory_source",
+    "memory",
+    "CREATE INDEX memory_source ON memory (source_client_id, quote_hash)"
+  ],
+  [
+    "index",
+    "memory_tombstones_hash",
+    "memory_tombstones",
+    "CREATE INDEX memory_tombstones_hash\n    ON memory_tombstones (content_hash)"
+  ],
+  [
+    "index",
+    "memory_tombstones_source",
+    "memory_tombstones",
+    "CREATE INDEX memory_tombstones_source\n    ON memory_tombstones (source_client_id, quote_hash)"
+  ],
+  [
+    "index",
+    "messages_client_id",
+    "messages",
+    "CREATE UNIQUE INDEX messages_client_id\n    ON messages (client_id)"
+  ],
+  [
+    "index",
+    "messages_project",
+    "messages",
+    "CREATE INDEX messages_project ON messages (project_id, id)"
+  ],
+  [
+    "index",
+    "occurrence_status",
+    "schedule_occurrences",
+    "CREATE INDEX occurrence_status\n    ON schedule_occurrences (status, due_at)"
+  ],
+  [
+    "index",
+    "operations_lookup",
+    "operations",
+    "CREATE INDEX operations_lookup\n    ON operations (tool, args_hash, claimed_at)"
+  ],
+  [
+    "index",
+    "sqlite_autoindex_app_state_1",
+    "app_state",
+    ""
+  ],
+  [
+    "index",
+    "sqlite_autoindex_artifact_chunks_1",
+    "artifact_chunks",
+    ""
+  ],
+  [
+    "index",
+    "sqlite_autoindex_artifacts_1",
+    "artifacts",
+    ""
+  ],
+  [
+    "index",
+    "sqlite_autoindex_embeddings_1",
+    "embeddings",
+    ""
+  ],
+  [
+    "index",
+    "sqlite_autoindex_entities_1",
+    "entities",
+    ""
+  ],
+  [
+    "index",
+    "sqlite_autoindex_entity_aliases_1",
+    "entity_aliases",
+    ""
+  ],
+  [
+    "index",
+    "sqlite_autoindex_extraction_jobs_1",
+    "extraction_jobs",
+    ""
+  ],
+  [
+    "index",
+    "sqlite_autoindex_grants_1",
+    "grants",
+    ""
+  ],
+  [
+    "index",
+    "sqlite_autoindex_grdb_migrations_1",
+    "grdb_migrations",
+    ""
+  ],
+  [
+    "index",
+    "sqlite_autoindex_indexed_files_1",
+    "indexed_files",
+    ""
+  ],
+  [
+    "index",
+    "sqlite_autoindex_knowledge_observations_1",
+    "knowledge_observations",
+    ""
+  ],
+  [
+    "index",
+    "sqlite_autoindex_memory_links_1",
+    "memory_links",
+    ""
+  ],
+  [
+    "index",
+    "sqlite_autoindex_providers_1",
+    "providers",
+    ""
+  ],
+  [
+    "index",
+    "sqlite_autoindex_schedule_occurrences_1",
+    "schedule_occurrences",
+    ""
+  ],
+  [
+    "index",
+    "sqlite_autoindex_schedule_occurrences_2",
+    "schedule_occurrences",
+    ""
+  ],
+  [
+    "index",
+    "sqlite_autoindex_secrets_1",
+    "secrets",
+    ""
+  ],
+  [
+    "index",
+    "sqlite_autoindex_tasks_1",
+    "tasks",
+    ""
+  ],
+  [
+    "table",
+    "actions",
+    "actions",
+    "CREATE TABLE actions (\n    id                INTEGER PRIMARY KEY AUTOINCREMENT,\n    session_id        TEXT NOT NULL,\n    message_id        TEXT NOT NULL,\n    step              INTEGER NOT NULL DEFAULT 0,\n    at                TEXT NOT NULL,\n    tool              TEXT NOT NULL,\n    args_summary      TEXT NOT NULL DEFAULT '',\n    outcome           TEXT NOT NULL DEFAULT 'done',\n    model             TEXT NOT NULL DEFAULT '',\n    prompt_tokens     INTEGER NOT NULL DEFAULT 0,\n    completion_tokens INTEGER NOT NULL DEFAULT 0,\n    cost_usd          REAL NOT NULL DEFAULT 0,\n    because_kind      TEXT NOT NULL DEFAULT 'message',\n    because_quote     TEXT NOT NULL DEFAULT ''\n, error TEXT, kind TEXT NOT NULL DEFAULT 'tool')"
+  ],
+  [
+    "table",
+    "app_state",
+    "app_state",
+    "CREATE TABLE app_state (\n    key   TEXT PRIMARY KEY,\n    value TEXT NOT NULL\n)"
+  ],
+  [
+    "table",
+    "artifact_chunks",
+    "artifact_chunks",
+    "CREATE TABLE artifact_chunks (\n    artifact_id TEXT NOT NULL,\n    ordinal INTEGER NOT NULL,\n    page INTEGER,\n    start_offset INTEGER NOT NULL,\n    end_offset INTEGER NOT NULL,\n    text TEXT NOT NULL,\n    PRIMARY KEY (artifact_id, ordinal)\n)"
+  ],
+  [
+    "table",
+    "artifacts",
+    "artifacts",
+    "CREATE TABLE artifacts (\n    id TEXT PRIMARY KEY,\n    sha256 TEXT NOT NULL,\n    name TEXT NOT NULL,\n    mime TEXT NOT NULL,\n    bytes INTEGER NOT NULL,\n    scope TEXT NOT NULL,\n    workspace_root TEXT,\n    source TEXT NOT NULL,\n    stored_path TEXT NOT NULL,\n    created_at TEXT NOT NULL,\n    deleted_at TEXT\n)"
+  ],
+  [
+    "table",
+    "chat_state",
+    "chat_state",
+    "CREATE TABLE chat_state (\n    id              INTEGER PRIMARY KEY CHECK (id = 1),\n    summarized_up_to INTEGER NOT NULL DEFAULT 0,\n    updated_at      TEXT NOT NULL DEFAULT ''\n, covered_message_count INTEGER NOT NULL DEFAULT 0)"
+  ],
+  [
+    "table",
+    "embeddings",
+    "embeddings",
+    "CREATE TABLE embeddings (\n    ref_kind   TEXT NOT NULL,\n    ref_id     TEXT NOT NULL,\n    model      TEXT NOT NULL,\n    dim        INTEGER NOT NULL,\n    vector     BLOB NOT NULL,\n    text_hash  TEXT,\n    updated_at TEXT NOT NULL,\n    PRIMARY KEY (ref_kind, ref_id, model)\n)"
+  ],
+  [
+    "table",
+    "entities",
+    "entities",
+    "CREATE TABLE entities (\n    id INTEGER PRIMARY KEY AUTOINCREMENT,\n    canonical TEXT NOT NULL,\n    scope TEXT NOT NULL,\n    workspace_root TEXT,\n    created_at TEXT NOT NULL,\n    UNIQUE (canonical, scope, workspace_root)\n)"
+  ],
+  [
+    "table",
+    "entity_aliases",
+    "entity_aliases",
+    "CREATE TABLE entity_aliases (\n    alias TEXT NOT NULL,\n    entity_id INTEGER NOT NULL,\n    PRIMARY KEY (alias, entity_id)\n)"
+  ],
+  [
+    "table",
+    "extraction_jobs",
+    "extraction_jobs",
+    "CREATE TABLE extraction_jobs (\n    source_ids TEXT NOT NULL PRIMARY KEY,\n    error TEXT,\n    attempts INTEGER NOT NULL DEFAULT 0,\n    status TEXT NOT NULL DEFAULT 'pending',\n    created_at TEXT NOT NULL,\n    updated_at TEXT NOT NULL\n)"
+  ],
+  [
+    "table",
+    "file_versions",
+    "file_versions",
+    "CREATE TABLE file_versions (\n    id         INTEGER PRIMARY KEY AUTOINCREMENT,\n    path       TEXT NOT NULL,\n    stored_at  TEXT NOT NULL,\n    created_at TEXT NOT NULL\n, content_hash TEXT)"
+  ],
+  [
+    "table",
+    "grants",
+    "grants",
+    "CREATE TABLE grants (\n    id INTEGER PRIMARY KEY AUTOINCREMENT,\n    approval_id TEXT NOT NULL UNIQUE,\n    task_id TEXT,\n    tool TEXT NOT NULL,\n    action TEXT,\n    target TEXT,\n    workspace TEXT,\n    args_hash TEXT,\n    scope TEXT NOT NULL DEFAULT 'once',\n    source TEXT NOT NULL,\n    created_at TEXT NOT NULL,\n    expires_at TEXT NOT NULL,\n    used_at TEXT,\n    revoked_at TEXT\n)"
+  ],
+  [
+    "table",
+    "grdb_migrations",
+    "grdb_migrations",
+    "CREATE TABLE grdb_migrations (identifier TEXT NOT NULL PRIMARY KEY)"
+  ],
+  [
+    "table",
+    "indexed_files",
+    "indexed_files",
+    "CREATE TABLE indexed_files (\n    path       TEXT PRIMARY KEY,\n    hash       TEXT NOT NULL,\n    updated_at TEXT NOT NULL\n)"
+  ],
+  [
+    "table",
+    "knowledge_observations",
+    "knowledge_observations",
+    "CREATE TABLE knowledge_observations (\n    id TEXT PRIMARY KEY,\n    query TEXT,\n    kind TEXT NOT NULL,\n    statement TEXT NOT NULL,\n    url TEXT NOT NULL,\n    final_url TEXT,\n    title TEXT,\n    retrieved_at TEXT NOT NULL,\n    published_at TEXT,\n    quote TEXT,\n    text_hash TEXT NOT NULL,\n    scope TEXT NOT NULL,\n    workspace_root TEXT,\n    ttl_seconds INTEGER NOT NULL,\n    revision_of TEXT,\n    created_at TEXT NOT NULL\n)"
+  ],
+  [
+    "table",
+    "memory",
+    "memory",
+    "CREATE TABLE memory (\n    id             INTEGER PRIMARY KEY AUTOINCREMENT,\n    scope          TEXT NOT NULL DEFAULT 'user',\n    workspace_root TEXT,\n    content        TEXT NOT NULL,\n    kind           TEXT NOT NULL DEFAULT 'fact',\n    tags           TEXT NOT NULL DEFAULT '[]',\n    source         TEXT,\n    confidence     REAL NOT NULL DEFAULT 1.0,\n    created_at     TEXT NOT NULL,\n    updated_at     TEXT NOT NULL\n, pinned INTEGER NOT NULL DEFAULT 0, hits INTEGER NOT NULL DEFAULT 0, last_used_at TEXT, content_hash TEXT, area TEXT NOT NULL DEFAULT 'fact', quote TEXT, quote_message_id TEXT, quote_verified INTEGER NOT NULL DEFAULT 0, supersedes_id INTEGER, importance INTEGER NOT NULL DEFAULT 1, merged_into INTEGER REFERENCES memory(id), archived INTEGER NOT NULL DEFAULT 0, trust TEXT NOT NULL DEFAULT 'unverified', source_client_id TEXT, quote_start INTEGER, quote_end INTEGER, quote_hash TEXT, subject TEXT, acquisition TEXT NOT NULL DEFAULT 'legacy', meaning_verified INTEGER NOT NULL DEFAULT 0, local_only INTEGER NOT NULL DEFAULT 0, observed_at TEXT, valid_from TEXT, valid_to TEXT, claim_type TEXT NOT NULL DEFAULT 'fact', entity_id INTEGER, line_start INTEGER, line_end INTEGER, chunk_ordinal INTEGER)"
+  ],
+  [
+    "table",
+    "memory_events",
+    "memory_events",
+    "CREATE TABLE memory_events (\n    id INTEGER PRIMARY KEY AUTOINCREMENT,\n    memory_id INTEGER NOT NULL,\n    kind TEXT NOT NULL,\n    request_id TEXT,\n    at TEXT NOT NULL,\n    reason TEXT\n)"
+  ],
+  [
+    "table",
+    "memory_fts",
+    "memory_fts",
+    "CREATE VIRTUAL TABLE memory_fts USING fts5(\n    content,\n    content='memory',\n    content_rowid='id',\n    tokenize='unicode61 remove_diacritics 2'\n)"
+  ],
+  [
+    "table",
+    "memory_fts_config",
+    "memory_fts_config",
+    "CREATE TABLE 'memory_fts_config'(k PRIMARY KEY, v) WITHOUT ROWID"
+  ],
+  [
+    "table",
+    "memory_fts_data",
+    "memory_fts_data",
+    "CREATE TABLE 'memory_fts_data'(id INTEGER PRIMARY KEY, block BLOB)"
+  ],
+  [
+    "table",
+    "memory_fts_docsize",
+    "memory_fts_docsize",
+    "CREATE TABLE 'memory_fts_docsize'(id INTEGER PRIMARY KEY, sz BLOB)"
+  ],
+  [
+    "table",
+    "memory_fts_idx",
+    "memory_fts_idx",
+    "CREATE TABLE 'memory_fts_idx'(segid, term, pgno, PRIMARY KEY(segid, term)) WITHOUT ROWID"
+  ],
+  [
+    "table",
+    "memory_links",
+    "memory_links",
+    "CREATE TABLE memory_links (\n    from_id    INTEGER NOT NULL,\n    to_id      INTEGER NOT NULL,\n    relation   TEXT NOT NULL DEFAULT 'related',\n    created_at TEXT NOT NULL,\n    PRIMARY KEY (from_id, to_id)\n)"
+  ],
+  [
+    "table",
+    "memory_tombstones",
+    "memory_tombstones",
+    "CREATE TABLE memory_tombstones (\n    id INTEGER PRIMARY KEY AUTOINCREMENT,\n    content_hash TEXT,\n    source_client_id TEXT,\n    quote_hash TEXT,\n    scope TEXT,\n    workspace_root TEXT,\n    reason TEXT,\n    created_at TEXT NOT NULL\n)"
+  ],
+  [
+    "table",
+    "messages",
+    "messages",
+    "CREATE TABLE messages (\n    id         INTEGER PRIMARY KEY AUTOINCREMENT,\n    role       TEXT NOT NULL,\n    text       TEXT NOT NULL,\n    reasoning  TEXT,\n    created_at TEXT NOT NULL\n, exchanges TEXT, tools TEXT, client_id TEXT, run_id TEXT, status TEXT NOT NULL DEFAULT 'complete', sequence INTEGER, updated_at TEXT, project_id TEXT, memory_receipt TEXT, warning TEXT)"
+  ],
+  [
+    "table",
+    "messages_fts",
+    "messages_fts",
+    "CREATE VIRTUAL TABLE messages_fts USING fts5(\n    text, content = 'messages', content_rowid = 'id',\n    tokenize = 'unicode61 remove_diacritics 2'\n)"
+  ],
+  [
+    "table",
+    "messages_fts_config",
+    "messages_fts_config",
+    "CREATE TABLE 'messages_fts_config'(k PRIMARY KEY, v) WITHOUT ROWID"
+  ],
+  [
+    "table",
+    "messages_fts_data",
+    "messages_fts_data",
+    "CREATE TABLE 'messages_fts_data'(id INTEGER PRIMARY KEY, block BLOB)"
+  ],
+  [
+    "table",
+    "messages_fts_docsize",
+    "messages_fts_docsize",
+    "CREATE TABLE 'messages_fts_docsize'(id INTEGER PRIMARY KEY, sz BLOB)"
+  ],
+  [
+    "table",
+    "messages_fts_idx",
+    "messages_fts_idx",
+    "CREATE TABLE 'messages_fts_idx'(segid, term, pgno, PRIMARY KEY(segid, term)) WITHOUT ROWID"
+  ],
+  [
+    "table",
+    "messages_fts_vocab",
+    "messages_fts_vocab",
+    "CREATE VIRTUAL TABLE messages_fts_vocab\n    USING fts5vocab(messages_fts, 'row')"
+  ],
+  [
+    "table",
+    "operations",
+    "operations",
+    "CREATE TABLE operations (\n    id         INTEGER PRIMARY KEY AUTOINCREMENT,\n    tool       TEXT NOT NULL,\n    args_hash  TEXT NOT NULL,\n    claimed_at TEXT NOT NULL,\n    outcome    TEXT NOT NULL DEFAULT 'done'\n, state TEXT NOT NULL DEFAULT 'legacy', operation_id TEXT, workspace TEXT, target TEXT, hash_version INTEGER NOT NULL DEFAULT 0, finished_at TEXT, note TEXT)"
+  ],
+  [
+    "table",
+    "providers",
+    "providers",
+    "CREATE TABLE providers (\n    id             TEXT PRIMARY KEY,\n    name           TEXT NOT NULL,\n    kind           TEXT NOT NULL DEFAULT 'openai_compatible',\n    base_url       TEXT NOT NULL,\n    auth_kind      TEXT NOT NULL DEFAULT 'bearer',\n    auth_header    TEXT,\n    api_key        TEXT,\n    models_json    TEXT,\n    default_model  TEXT,\n    cheap_model    TEXT,\n    embed_model    TEXT,\n    headers_json   TEXT,\n    context_window INTEGER NOT NULL DEFAULT 128000,\n    input_price    REAL,\n    output_price   REAL,\n    enabled        INTEGER NOT NULL DEFAULT 1,\n    is_default     INTEGER NOT NULL DEFAULT 0,\n    health         TEXT NOT NULL DEFAULT 'unknown',\n    last_check_at  TEXT,\n    created_at     TEXT NOT NULL,\n    updated_at     TEXT NOT NULL\n, reasoning_level TEXT NOT NULL DEFAULT 'off', temperature REAL NOT NULL DEFAULT 0.2, subagent_model TEXT, capabilities_json TEXT)"
+  ],
+  [
+    "table",
+    "schedule_occurrences",
+    "schedule_occurrences",
+    "CREATE TABLE schedule_occurrences (\n    id TEXT PRIMARY KEY,\n    schedule_id INTEGER NOT NULL,\n    due_at TEXT NOT NULL,\n    status TEXT NOT NULL,\n    kind TEXT NOT NULL,\n    title TEXT NOT NULL,\n    prompt TEXT NOT NULL,\n    workspace TEXT,\n    task_id TEXT,\n    result TEXT,\n    claimed_at TEXT,\n    finished_at TEXT,\n    UNIQUE (schedule_id, due_at)\n)"
+  ],
+  [
+    "table",
+    "schedules",
+    "schedules",
+    "CREATE TABLE schedules (\n    id               INTEGER PRIMARY KEY AUTOINCREMENT,\n    title            TEXT NOT NULL,\n    prompt           TEXT NOT NULL,\n    interval_minutes INTEGER NOT NULL,\n    last_run_at      TEXT,\n    next_run_at      TEXT NOT NULL,\n    enabled          INTEGER NOT NULL DEFAULT 1,\n    last_result      TEXT\n, fires_at TEXT, kind TEXT NOT NULL DEFAULT 'action', workspace TEXT, missed_policy TEXT NOT NULL DEFAULT 'skip')"
+  ],
+  [
+    "table",
+    "secrets",
+    "secrets",
+    "CREATE TABLE secrets (\n    id         INTEGER PRIMARY KEY AUTOINCREMENT,\n    alias      TEXT NOT NULL COLLATE NOCASE UNIQUE,\n    value      TEXT NOT NULL,\n    note       TEXT,\n    created_at TEXT NOT NULL,\n    updated_at TEXT NOT NULL\n)"
+  ],
+  [
+    "table",
+    "sqlite_sequence",
+    "sqlite_sequence",
+    "CREATE TABLE sqlite_sequence(name,seq)"
+  ],
+  [
+    "table",
+    "tasks",
+    "tasks",
+    "CREATE TABLE tasks (\n    id TEXT PRIMARY KEY,\n    goal TEXT NOT NULL,\n    constraints_json TEXT NOT NULL DEFAULT '[]',\n    workspace TEXT NOT NULL,\n    status TEXT NOT NULL,\n    last_step TEXT,\n    waiting_for TEXT,\n    next_step TEXT,\n    checkpoint TEXT,\n    run_id TEXT,\n    evidence TEXT,\n    created_at TEXT NOT NULL,\n    updated_at TEXT NOT NULL\n, criteria_json TEXT NOT NULL DEFAULT '[]')"
+  ],
+  [
+    "table",
+    "todos",
+    "todos",
+    "CREATE TABLE todos (\n    id         INTEGER PRIMARY KEY CHECK (id = 1),\n    payload    TEXT NOT NULL,\n    updated_at TEXT NOT NULL\n)"
+  ],
+  [
+    "table",
+    "trash",
+    "trash",
+    "CREATE TABLE trash (\n    id            INTEGER PRIMARY KEY AUTOINCREMENT,\n    original_path TEXT NOT NULL,\n    stored_path   TEXT NOT NULL,\n    created_at    TEXT NOT NULL,\n    restored      INTEGER NOT NULL DEFAULT 0\n)"
+  ],
+  [
+    "trigger",
+    "embeddings_version_delete",
+    "embeddings",
+    "CREATE TRIGGER embeddings_version_delete\nAFTER DELETE ON embeddings BEGIN\n    UPDATE app_state SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)\n    WHERE key = 'embeddings.version';\nEND"
+  ],
+  [
+    "trigger",
+    "embeddings_version_insert",
+    "embeddings",
+    "CREATE TRIGGER embeddings_version_insert\nAFTER INSERT ON embeddings BEGIN\n    UPDATE app_state SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)\n    WHERE key = 'embeddings.version';\nEND"
+  ],
+  [
+    "trigger",
+    "embeddings_version_update",
+    "embeddings",
+    "CREATE TRIGGER embeddings_version_update\nAFTER UPDATE ON embeddings BEGIN\n    UPDATE app_state SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)\n    WHERE key = 'embeddings.version';\nEND"
+  ],
+  [
+    "trigger",
+    "memory_ad",
+    "memory",
+    "CREATE TRIGGER memory_ad AFTER DELETE ON memory BEGIN\n    INSERT INTO memory_fts(memory_fts, rowid, content)\n    VALUES ('delete', old.id, old.content);\nEND"
+  ],
+  [
+    "trigger",
+    "memory_ai",
+    "memory",
+    "CREATE TRIGGER memory_ai AFTER INSERT ON memory BEGIN\n    INSERT INTO memory_fts(rowid, content)\n    VALUES (new.id, new.content);\nEND"
+  ],
+  [
+    "trigger",
+    "memory_au",
+    "memory",
+    "CREATE TRIGGER memory_au AFTER UPDATE ON memory BEGIN\n    INSERT INTO memory_fts(memory_fts, rowid, content)\n    VALUES ('delete', old.id, old.content);\n    INSERT INTO memory_fts(rowid, content)\n    VALUES (new.id, new.content);\nEND"
+  ],
+  [
+    "trigger",
+    "messages_fts_ad",
+    "messages",
+    "CREATE TRIGGER messages_fts_ad AFTER DELETE ON messages BEGIN\n    INSERT INTO messages_fts(messages_fts, rowid, text)\n    VALUES ('delete', old.id, old.text);\nEND"
+  ],
+  [
+    "trigger",
+    "messages_fts_ai",
+    "messages",
+    "CREATE TRIGGER messages_fts_ai AFTER INSERT ON messages BEGIN\n    INSERT INTO messages_fts(rowid, text) VALUES (new.id, new.text);\nEND"
+  ],
+  [
+    "trigger",
+    "messages_fts_au",
+    "messages",
+    "CREATE TRIGGER messages_fts_au AFTER UPDATE OF text ON messages\nBEGIN\n    INSERT INTO messages_fts(messages_fts, rowid, text)\n    VALUES ('delete', old.id, old.text);\n    INSERT INTO messages_fts(rowid, text) VALUES (new.id, new.text);\nEND"
+  ]
+]

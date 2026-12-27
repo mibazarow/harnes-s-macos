@@ -191,6 +191,71 @@ fn record_tool_event(events: &mut Vec<Value>, event: &AgentEvent, text: &str) {
     events.push(value);
 }
 
+/// Finalizes an assistant turn and collects the honest warning block:
+/// truncation / repetition / false-success / impossible capability claims.
+#[allow(clippy::too_many_arguments)]
+fn finish_assistant_output(
+    full_text: &mut String,
+    reasoning: &mut String,
+    result_error: Option<&str>,
+    aborted: bool,
+    truncated_reason: Option<&str>,
+    user_text: &str,
+    tool_call_count: usize,
+    last_tool_errored: bool,
+    has_tools: bool,
+) -> (String, Option<String>) {
+    *full_text = safety::AssistantTextSanitizer::sanitize_realtime(full_text);
+    let mut looped = false;
+    if safety::RepetitionGuard::is_looping(full_text) {
+        *full_text = safety::RepetitionGuard::trimmed(full_text);
+        looped = true;
+    }
+    if safety::RepetitionGuard::is_looping(reasoning) {
+        *reasoning = safety::RepetitionGuard::trimmed(reasoning);
+        looped = true;
+    }
+    let reasoning_present = !reasoning.trim().is_empty();
+    let text = if full_text.trim().is_empty() {
+        if aborted {
+            "_Остановлено._".to_string()
+        } else if let Some(error) = result_error {
+            format!("Ошибка: {error}")
+        } else if reasoning_present || has_tools {
+            String::new()
+        } else {
+            "_Пустой ответ._".to_string()
+        }
+    } else {
+        full_text.clone()
+    };
+    let mut warnings: Vec<String> = Vec::new();
+    if !aborted {
+        if looped {
+            warnings.push(safety::loop_warning());
+        } else if let Some(reason) = truncated_reason {
+            warnings.push(safety::truncation_warning(reason));
+        }
+        if let Some(note) = safety::FalseSuccessGuard::note(
+            user_text,
+            &text,
+            tool_call_count,
+            last_tool_errored,
+        ) {
+            warnings.push(note);
+        }
+        if let Some(note) = safety::CapabilityClaimGuard::note(&text) {
+            warnings.push(format!("{note}."));
+        }
+    }
+    let warning = if warnings.is_empty() {
+        None
+    } else {
+        Some(warnings.join(" "))
+    };
+    (text, warning)
+}
+
 fn build_provider_history(
     system: &str,
     storage: &Storage,
@@ -749,10 +814,14 @@ async fn run_scheduled_agent(
     let mut full_text = String::new();
     let mut reasoning = String::new();
     let mut tool_events: Vec<Value> = Vec::new();
+    let mut truncated_reason: Option<String> = None;
+    let mut tool_call_count = 0usize;
+    let mut last_tool_errored = false;
     let cache_key = format!("scheduled-{}", occurrence.id);
     let running = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let result = {
         let mut agent = AgentLoop::new(provider.clone(), &model, &mut registry, storage);
+        agent.max_steps = None;
         agent.cache_key = Some(cache_key.clone());
         agent.running = Some(running);
         agent.run(history, |event| {
@@ -765,8 +834,16 @@ async fn run_scheduled_agent(
                 }
                 AgentEvent::Delta { text } => full_text.push_str(text),
                 AgentEvent::Reasoning { text } => reasoning.push_str(text),
-                AgentEvent::ToolStarted { .. } | AgentEvent::ToolFinished { .. } => {
+                AgentEvent::ToolStarted { .. } => {
+                    tool_call_count += 1;
                     record_tool_event(&mut tool_events, &event, &full_text);
+                }
+                AgentEvent::ToolFinished { is_error, .. } => {
+                    last_tool_errored = *is_error;
+                    record_tool_event(&mut tool_events, &event, &full_text);
+                }
+                AgentEvent::Truncated { reason } => {
+                    truncated_reason = Some(reason.clone());
                 }
                 _ => {}
             }
@@ -774,18 +851,23 @@ async fn run_scheduled_agent(
     };
     let mut todo_store = todos::TodoStore::load(storage);
     let _ = todo_store.clear_if_finished(storage);
-    let assistant_text = if full_text.trim().is_empty() {
-        match &result {
-            Ok(()) => "_Пустой ответ._".to_string(),
-            Err(error) => format!("Ошибка: {error}"),
-        }
-    } else {
-        full_text
-    };
+    let result_error = result.as_ref().err().cloned();
+    let (assistant_text, warning) = finish_assistant_output(
+        &mut full_text,
+        &mut reasoning,
+        result_error.as_deref(),
+        false,
+        truncated_reason.as_deref(),
+        &text,
+        tool_call_count,
+        last_tool_errored,
+        !tool_events.is_empty(),
+    );
     let assistant = storage.add_message(NewMessage {
         role: "assistant".into(),
         text: assistant_text.clone(),
         reasoning: if reasoning.is_empty() { None } else { Some(reasoning) },
+        warning,
         run_id: Some(cache_key),
         ..Default::default()
     }).map_err(|error| error.to_string())?;
@@ -924,10 +1006,14 @@ async fn send_chat_core(
     let mut full_text = String::new();
     let mut reasoning = String::new();
     let mut tool_events: Vec<Value> = Vec::new();
+    let mut truncated_reason: Option<String> = None;
+    let mut tool_call_count = 0usize;
+    let mut last_tool_errored = false;
     let cache_key = format!("tauri-{}", std::process::id());
     state.running.store(true, std::sync::atomic::Ordering::SeqCst);
     let result = {
         let mut agent = AgentLoop::new(provider.clone(), &model, &mut registry, storage);
+        agent.max_steps = None;
         agent.cache_key = Some(cache_key.clone());
         agent.running = Some(state.running.clone());
         let app_events = app.cloned();
@@ -943,8 +1029,16 @@ async fn send_chat_core(
                 }
                 AgentEvent::Delta { text } => full_text.push_str(text),
                 AgentEvent::Reasoning { text } => reasoning.push_str(text),
-                AgentEvent::ToolStarted { .. } | AgentEvent::ToolFinished { .. } => {
+                AgentEvent::ToolStarted { .. } => {
+                    tool_call_count += 1;
                     record_tool_event(&mut tool_events, &event, &full_text);
+                }
+                AgentEvent::ToolFinished { is_error, .. } => {
+                    last_tool_errored = *is_error;
+                    record_tool_event(&mut tool_events, &event, &full_text);
+                }
+                AgentEvent::Truncated { reason } => {
+                    truncated_reason = Some(reason.clone());
                 }
                 _ => {}
             }
@@ -957,20 +1051,23 @@ async fn send_chat_core(
     state.running.store(false, std::sync::atomic::Ordering::SeqCst);
     let mut todo_store = todos::TodoStore::load(storage);
     let _ = todo_store.clear_if_finished(storage);
-    let assistant_text = if full_text.trim().is_empty() {
-        if aborted {
-            "_Остановлено._".to_string()
-        } else {
-            match result {
-                Ok(()) => "_Пустой ответ._".to_string(),
-                Err(error) => format!("Ошибка: {error}"),
-            }
-        }
-    } else { full_text };
+    let result_error = result.as_ref().err().map(|error| error.to_string());
+    let (assistant_text, warning) = finish_assistant_output(
+        &mut full_text,
+        &mut reasoning,
+        result_error.as_deref(),
+        aborted,
+        truncated_reason.as_deref(),
+        &text,
+        tool_call_count,
+        last_tool_errored,
+        !tool_events.is_empty(),
+    );
     let assistant = storage.add_message(NewMessage {
         role: "assistant".into(),
         text: assistant_text.clone(),
         reasoning: if reasoning.is_empty() { None } else { Some(reasoning) },
+        warning,
         run_id: Some(cache_key),
         ..Default::default()
     }).map_err(|e| e.to_string())?;
@@ -1415,6 +1512,89 @@ mod scheduler_execution_tests {
         assert!(failed_row.result.as_deref().unwrap_or("").contains("модель"));
         assert_eq!(reminder_row.status, "succeeded");
         assert_eq!(reminder_row.result.as_deref(), Some("доставлено"));
+    }
+}
+
+#[cfg(test)]
+mod assistant_warning_tests {
+    use super::*;
+
+    #[test]
+    fn truncation_with_reasoning_has_warning_and_no_empty_placeholder() {
+        let mut text = String::new();
+        let mut reasoning = "длинные размышления".to_string();
+        let (answer, warning) = finish_assistant_output(
+            &mut text,
+            &mut reasoning,
+            None,
+            false,
+            Some("length"),
+            "сделай задачу",
+            0,
+            false,
+            false,
+        );
+        assert_eq!(answer, "", "reasoning present: not an empty answer");
+        assert!(warning.as_deref().unwrap_or("").contains("Ответ обрезан по лимиту вывода"));
+    }
+
+    #[test]
+    fn truncation_without_anything_is_empty_placeholder() {
+        let mut text = String::new();
+        let mut reasoning = String::new();
+        let (answer, warning) = finish_assistant_output(
+            &mut text,
+            &mut reasoning,
+            None,
+            false,
+            Some("length"),
+            "сделай",
+            0,
+            false,
+            false,
+        );
+        assert_eq!(answer, "_Пустой ответ._");
+        assert!(warning.is_some());
+    }
+
+    #[test]
+    fn truncation_with_tools_has_warning_and_no_empty_placeholder() {
+        let mut text = String::new();
+        let mut reasoning = String::new();
+        let (answer, warning) = finish_assistant_output(
+            &mut text,
+            &mut reasoning,
+            None,
+            false,
+            Some("length"),
+            "сделай",
+            2,
+            false,
+            true,
+        );
+        assert_eq!(answer, "");
+        assert!(warning.as_deref().unwrap_or("").contains("Ответ обрезан по лимиту вывода"));
+    }
+
+    #[test]
+    fn content_filter_has_its_own_warning_text() {
+        let mut text = "часть ответа".to_string();
+        let mut reasoning = String::new();
+        let (answer, warning) = finish_assistant_output(
+            &mut text,
+            &mut reasoning,
+            None,
+            false,
+            Some("content_filter"),
+            "сделай",
+            0,
+            false,
+            false,
+        );
+        assert_eq!(answer, "часть ответа");
+        let warning = warning.unwrap();
+        assert!(warning.contains("фильтру содержимого"), "{warning}");
+        assert!(!warning.contains("лимиту вывода"), "{warning}");
     }
 }
 

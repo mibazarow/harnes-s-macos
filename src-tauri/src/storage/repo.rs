@@ -123,6 +123,7 @@ pub struct Message {
     pub updated_at: Option<String>,
     pub project_id: Option<String>,
     pub memory_receipt: Option<String>,
+    pub warning: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -133,6 +134,7 @@ pub struct NewMessage {
     pub client_id: Option<String>,
     pub run_id: Option<String>,
     pub project_id: Option<String>,
+    pub warning: Option<String>,
 }
 
 fn message_from_row(row: &Row<'_>) -> rusqlite::Result<Message> {
@@ -151,6 +153,7 @@ fn message_from_row(row: &Row<'_>) -> rusqlite::Result<Message> {
         updated_at: row.get("updated_at")?,
         project_id: row.get("project_id")?,
         memory_receipt: row.get("memory_receipt")?,
+        warning: row.get("warning")?,
     })
 }
 
@@ -673,8 +676,8 @@ impl Storage {
         self.conn.execute(
             r#"INSERT INTO messages (
                 role, text, reasoning, created_at, client_id, run_id, status,
-                sequence, updated_at, project_id
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'complete', ?7, ?4, ?8)"#,
+                sequence, updated_at, project_id, warning
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'complete', ?7, ?4, ?8, ?9)"#,
             params![
                 message.role,
                 message.text,
@@ -684,6 +687,7 @@ impl Storage {
                 message.run_id,
                 next_sequence,
                 message.project_id,
+                message.warning,
             ],
         )?;
         let id = self.conn.last_insert_rowid();
