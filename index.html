@@ -39,7 +39,13 @@
             <span class="chip plan hidden" id="chip-plan">режим плана</span>
           </div>
           <div class="composer-actions">
-            <button class="stop hidden" id="btn-stop" title="Остановить (Esc)">■</button>
+            <button class="stop hidden" id="btn-stop" title="Идёт работа · нажми, чтобы остановить (Esc)" aria-label="Остановить ответ">
+              <svg class="stop-ring" viewBox="0 0 24 24" aria-hidden="true">
+                <circle class="stop-track" cx="12" cy="12" r="10.6" />
+                <circle class="stop-arc" cx="12" cy="12" r="10.6" pathLength="100" />
+              </svg>
+              <span class="stop-square" aria-hidden="true"></span>
+            </button>
             <button class="send" id="btn-send" title="Отправить (↵)">↑</button>
           </div>
         </div>

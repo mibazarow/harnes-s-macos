@@ -2,7 +2,10 @@
 //! embeddings) are layered on top in later phases; this module owns the exact SQL
 //! seams and keeps the Swift-compatible fields and defaults intact.
 
-use super::{now_iso8601, sha256_hex, Result, Storage, StorageError};
+use super::{
+    iso8601_from_epoch, now_epoch_seconds, now_iso8601, parse_iso8601, sha256_hex, Result, Storage,
+    StorageError,
+};
 use rusqlite::{params, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 
@@ -311,6 +314,41 @@ pub struct Schedule {
     pub kind: String,
     pub workspace: Option<String>,
     pub missed_policy: String,
+}
+
+impl Schedule {
+    /// One-shot schedules carry zero interval (Swift v11/v44 contract).
+    pub fn is_one_shot(&self) -> bool {
+        self.interval_minutes == 0
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ScheduleInput {
+    pub title: String,
+    pub prompt: String,
+    pub interval_minutes: i64,
+    pub next_run_at: String,
+    pub fires_at: Option<String>,
+    pub kind: String,
+    pub workspace: Option<String>,
+    pub missed_policy: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ScheduleOccurrence {
+    pub id: String,
+    pub schedule_id: i64,
+    pub due_at: String,
+    pub status: String,
+    pub kind: String,
+    pub title: String,
+    pub prompt: String,
+    pub workspace: Option<String>,
+    pub task_id: Option<String>,
+    pub result: Option<String>,
+    pub claimed_at: Option<String>,
+    pub finished_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1048,14 +1086,232 @@ impl Storage {
         interval_minutes: i64,
         next_run_at: &str,
     ) -> Result<Schedule> {
+        self.add_schedule_full(ScheduleInput {
+            title: title.to_string(),
+            prompt: prompt.to_string(),
+            interval_minutes,
+            next_run_at: next_run_at.to_string(),
+            fires_at: None,
+            kind: "action".into(),
+            workspace: None,
+            missed_policy: "skip".into(),
+        })
+    }
+
+    pub fn add_schedule_full(&self, input: ScheduleInput) -> Result<Schedule> {
         self.conn.execute(
-            "INSERT INTO schedules (title, prompt, interval_minutes, next_run_at)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![title, prompt, interval_minutes, next_run_at],
+            "INSERT INTO schedules (title, prompt, interval_minutes, next_run_at, enabled,
+                fires_at, kind, workspace, missed_policy)
+             VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7, ?8)",
+            params![
+                input.title,
+                input.prompt,
+                input.interval_minutes,
+                input.next_run_at,
+                input.fires_at,
+                input.kind,
+                input.workspace,
+                input.missed_policy,
+            ],
         )?;
         let id = self.conn.last_insert_rowid();
         self.get_schedule(id)?
             .ok_or_else(|| StorageError::Invalid("расписание не создалось".into()))
+    }
+
+    pub fn set_schedule_enabled(&self, id: i64, enabled: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE schedules SET enabled = ?1 WHERE id = ?2",
+            params![if enabled { 1 } else { 0 }, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn due_schedules(&self, now: &str) -> Result<Vec<Schedule>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, title, prompt, interval_minutes, last_run_at, next_run_at,
+             enabled, last_result, fires_at, kind, workspace, missed_policy
+             FROM schedules
+             WHERE enabled = 1
+               AND (
+                 (fires_at IS NOT NULL AND fires_at <> '' AND fires_at <= ?1)
+                 OR ((fires_at IS NULL OR fires_at = '') AND next_run_at <= ?1)
+               )
+             ORDER BY next_run_at, id",
+        )?;
+        let rows = stmt.query_map([now], schedule_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn claim_enqueued_occurrences(&mut self, now: &str, limit: usize) -> Result<Vec<ScheduleOccurrence>> {
+        let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut rows = {
+            let mut stmt = tx.prepare(
+                "SELECT id, schedule_id, due_at, status, kind, title, prompt, workspace,
+                        task_id, result, claimed_at, finished_at
+                 FROM schedule_occurrences
+                 WHERE status = 'enqueued'
+                 ORDER BY due_at, id
+                 LIMIT ?1",
+            )?;
+            let mapped = stmt.query_map([limit as i64], occurrence_from_row)?;
+            mapped.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for row in &mut rows {
+            tx.execute(
+                "UPDATE schedule_occurrences SET status = 'running', claimed_at = ?1
+                 WHERE id = ?2 AND status = 'enqueued'",
+                params![now, row.id],
+            )?;
+            row.status = "running".into();
+            row.claimed_at = Some(now.to_string());
+        }
+        tx.commit()?;
+        Ok(rows)
+    }
+
+    pub fn enqueue_schedule_occurrence(
+        &mut self,
+        task: &Schedule,
+        now: &str,
+    ) -> Result<Option<ScheduleOccurrence>> {
+        let now_epoch = parse_iso8601(now).unwrap_or_else(now_epoch_seconds);
+        let due_reference = task
+            .fires_at
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(&task.next_run_at);
+        let due_epoch = parse_iso8601(due_reference).unwrap_or(now_epoch);
+        let late = now_epoch - due_epoch;
+        let missed = task.is_one_shot() && late > 10 * 60;
+        let status = if missed { "missed" } else { "enqueued" };
+        let result = missed.then(|| "Пропущено, пока приложение не работало".to_string());
+        let occurrence = ScheduleOccurrence {
+            id: uuid_like(),
+            schedule_id: task.id,
+            due_at: due_reference.to_string(),
+            status: status.into(),
+            kind: task.kind.clone(),
+            title: task.title.clone(),
+            prompt: task.prompt.clone(),
+            workspace: task.workspace.clone(),
+            task_id: None,
+            result: result.clone(),
+            claimed_at: (!missed).then(|| now.to_string()),
+            finished_at: missed.then(|| now.to_string()),
+        };
+        let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let inserted = tx.execute(
+            "INSERT OR IGNORE INTO schedule_occurrences (id, schedule_id, due_at, status,
+                kind, title, prompt, workspace, claimed_at, finished_at, result)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                occurrence.id,
+                occurrence.schedule_id,
+                occurrence.due_at,
+                occurrence.status,
+                occurrence.kind,
+                occurrence.title,
+                occurrence.prompt,
+                occurrence.workspace,
+                occurrence.claimed_at,
+                occurrence.finished_at,
+                occurrence.result,
+            ],
+        )?;
+        if inserted > 0 && missed {
+            tx.execute(
+                "UPDATE schedules SET enabled = 0, last_run_at = ?1, last_result = 'missed'
+                 WHERE id = ?2",
+                params![now, task.id],
+            )?;
+        }
+        tx.commit()?;
+        Ok((inserted > 0).then_some(occurrence))
+    }
+
+    pub fn mark_occurrence_running(&self, id: &str, now: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE schedule_occurrences
+             SET status = 'running', claimed_at = ?1, finished_at = NULL
+             WHERE id = ?2",
+            params![now, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_occurrence_task(&self, id: &str, task_id: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE schedule_occurrences SET task_id = ?1 WHERE id = ?2",
+            params![task_id, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn finish_occurrence(
+        &self,
+        id: &str,
+        status: &str,
+        task_id: Option<&str>,
+        result: Option<&str>,
+        now: &str,
+    ) -> Result<()> {
+        let trimmed: Option<String> = result.map(|text| text.chars().take(500).collect());
+        self.conn.execute(
+            "UPDATE schedule_occurrences
+             SET status = ?1, task_id = ?2, result = ?3, finished_at = ?4
+             WHERE id = ?5",
+            params![status, task_id, trimmed, now, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_occurrences(
+        &self,
+        status: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ScheduleOccurrence>> {
+        let limit = limit.clamp(1, 500) as i64;
+        if let Some(status) = status {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, schedule_id, due_at, status, kind, title, prompt, workspace,
+                        task_id, result, claimed_at, finished_at
+                 FROM schedule_occurrences WHERE status = ?1
+                 ORDER BY due_at DESC, id DESC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![status, limit], occurrence_from_row)?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, schedule_id, due_at, status, kind, title, prompt, workspace,
+                        task_id, result, claimed_at, finished_at
+                 FROM schedule_occurrences
+                 ORDER BY due_at DESC, id DESC LIMIT ?1",
+            )?;
+            let rows = stmt.query_map([limit], occurrence_from_row)?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        }
+    }
+
+    pub fn schedule_next(&self, task: &Schedule, now: &str) -> Result<()> {
+        if task.is_one_shot() {
+            self.conn.execute(
+                "UPDATE schedules SET enabled = 0, last_run_at = ?1, last_result = 'enqueued'
+                 WHERE id = ?2",
+                params![now, task.id],
+            )?;
+            return Ok(());
+        }
+        let now_epoch = parse_iso8601(now).unwrap_or_else(now_epoch_seconds);
+        let next = iso8601_from_epoch(now_epoch + task.interval_minutes.max(1) * 60);
+        self.conn.execute(
+            "UPDATE schedules
+             SET last_run_at = ?1, next_run_at = ?2, last_result = 'enqueued', fires_at = NULL
+             WHERE id = ?3",
+            params![now, next, task.id],
+        )?;
+        Ok(())
     }
 
     pub fn get_schedule(&self, id: i64) -> Result<Option<Schedule>> {
@@ -1217,6 +1473,22 @@ impl Storage {
             .ok_or_else(|| StorageError::Invalid("операция не создалась".into()))
     }
 
+    pub fn find_active_operation(&self, tool: &str, args_hash: &str) -> Result<Option<Operation>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, tool, args_hash, claimed_at, outcome, state, operation_id,
+                        workspace, target, hash_version, finished_at, note
+                 FROM operations
+                 WHERE tool = ?1 AND args_hash = ?2
+                   AND state IN ('prepared', 'running', 'unknown')
+                 ORDER BY id DESC LIMIT 1",
+                params![tool, args_hash],
+                operation_from_row,
+            )
+            .optional()?)
+    }
+
     pub fn get_operation(&self, id: i64) -> Result<Option<Operation>> {
         Ok(self
             .conn
@@ -1300,6 +1572,78 @@ impl Storage {
         )?;
         let rows = stmt.query_map([limit], action_from_row)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_knowledge_observation(
+        &self,
+        query: Option<&str>,
+        kind: &str,
+        statement: &str,
+        url: &str,
+        final_url: Option<&str>,
+        title: Option<&str>,
+        published_at: Option<&str>,
+        quote: Option<&str>,
+        text_hash: &str,
+        scope: &str,
+        workspace_root: Option<&str>,
+    ) -> Result<String> {
+        let existing: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM knowledge_observations WHERE url = ?1 AND text_hash = ?2
+                 ORDER BY created_at DESC LIMIT 1",
+                params![url, text_hash],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(id) = existing {
+            return Ok(id);
+        }
+        let previous: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM knowledge_observations WHERE url = ?1
+                 ORDER BY created_at DESC LIMIT 1",
+                [url],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let ttl_seconds: i64 = match kind {
+            "price" => 6 * 3_600,
+            "api" => 7 * 86_400,
+            "version" => 30 * 86_400,
+            "event" => 24 * 3_600,
+            _ => 30 * 86_400,
+        };
+        let id = uuid_like();
+        let now = now_iso8601();
+        self.conn.execute(
+            r#"INSERT INTO knowledge_observations (id, query, kind, statement, url,
+                final_url, title, retrieved_at, published_at, quote, text_hash,
+                scope, workspace_root, ttl_seconds, revision_of, created_at)
+               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)"#,
+            params![
+                id,
+                query,
+                kind,
+                statement,
+                url,
+                final_url,
+                title,
+                now,
+                published_at,
+                quote,
+                text_hash,
+                scope,
+                workspace_root,
+                ttl_seconds,
+                previous,
+                now,
+            ],
+        )?;
+        Ok(id)
     }
 
     // ----- tasks / todos / grants -----
@@ -1525,6 +1869,23 @@ fn schedule_from_row(row: &Row<'_>) -> rusqlite::Result<Schedule> {
     })
 }
 
+fn occurrence_from_row(row: &Row<'_>) -> rusqlite::Result<ScheduleOccurrence> {
+    Ok(ScheduleOccurrence {
+        id: row.get("id")?,
+        schedule_id: row.get("schedule_id")?,
+        due_at: row.get("due_at")?,
+        status: row.get("status")?,
+        kind: row.get("kind")?,
+        title: row.get("title")?,
+        prompt: row.get("prompt")?,
+        workspace: row.get("workspace")?,
+        task_id: row.get("task_id")?,
+        result: row.get("result")?,
+        claimed_at: row.get("claimed_at")?,
+        finished_at: row.get("finished_at")?,
+    })
+}
+
 fn artifact_from_row(row: &Row<'_>) -> rusqlite::Result<Artifact> {
     Ok(Artifact {
         id: row.get(0)?,
@@ -1617,7 +1978,7 @@ fn grant_from_row(row: &Row<'_>) -> rusqlite::Result<Grant> {
     })
 }
 
-fn uuid_like() -> String {
+pub(crate) fn uuid_like() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
     static COUNTER: AtomicU64 = AtomicU64::new(0);

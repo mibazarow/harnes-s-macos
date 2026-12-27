@@ -2,22 +2,34 @@
 //! registry/dispatcher. Core file, shell, git, memory, secret, schedule, skill and
 //! platform tools run on the shared schema; OS-specific ones go through PlatformOps.
 
+pub mod browser_cdp;
 pub mod catalog;
+pub mod macro_lang;
 pub mod portable;
+pub mod workspace_index;
 
+use crate::audit;
 use crate::context::ToolSchema;
 use crate::embeddings::{Embedder, EmbeddingsService};
 use crate::llm::ToolCall;
 use crate::memory::{MemoryService, SearchFilter};
 use crate::platform;
-use crate::storage::repo::{Artifact, MemoryInput, NewMessage};
+use crate::storage::repo::{Artifact, MemoryInput, NewAction, NewMessage, ScheduleInput};
 use crate::storage::Storage;
 use catalog::{Exposure, DEFINITIONS};
 use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+pub fn operation_hash(tool: &str, workspace: &Path, arguments: &str) -> String {
+    let args: Value = serde_json::from_str(arguments).unwrap_or_else(|_| json!({}));
+    let canonical = serde_json::to_string(&args).unwrap_or_else(|_| arguments.to_string());
+    crate::storage::sha256_hex(
+        format!("v1\u{1F}{}\u{1F}{}\u{1F}{}", tool, workspace.display(), canonical).as_bytes(),
+    )
+}
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ToolResult {
@@ -99,11 +111,164 @@ impl ToolRegistry {
         if Self::find(&call.name).is_none() && !call.name.starts_with("mcp__") {
             return ToolResult::err(format!("неизвестный инструмент: {}", call.name));
         }
-        let result = self.dispatch(storage, &call.name, &args).await;
-        match result {
-            Ok(output) => ToolResult::ok(output),
-            Err(error) => ToolResult::err(error),
+        let started_at = crate::storage::now_iso8601();
+        let started = Instant::now();
+        let workspace = self.workspace.to_string_lossy().into_owned();
+        let args_hash = operation_hash(&call.name, &self.workspace, &call.arguments);
+        if let Ok(Some(active)) = storage.find_active_operation(&call.name, &args_hash) {
+            let message = if active.state == "unknown" {
+                format!(
+                    "Эта операция ({}) уже отправлялась и осталась без ответа (operation #{}, outcome: unknown). Повтор запрещён, пока исход не проверен.",
+                    call.name, active.id
+                )
+            } else {
+                format!(
+                    "Операция {} #{} ещё выполняется ({}). Дождись результата или проверь состояние, а не запускай копию.",
+                    call.name, active.id, active.state
+                )
+            };
+            let mut action = NewAction::tool("tauri", "", &call.name);
+            action.args_summary = audit::summary(&call.name, &call.arguments);
+            action.outcome = "failed".into();
+            action.error = Some(audit::scrub(&message, Some(&call.name), 500));
+            let _ = storage.record_action(action);
+            audit::log_latency(&self.data_dir, &format!("tool={} outcome=refused reason=duplicate", call.name));
+            return ToolResult::err(message);
         }
+        let mut operation_id: Option<i64> = None;
+        match storage.claim_operation(
+            &call.name,
+            &args_hash,
+            &crate::storage::repo::uuid_like(),
+            Some(&workspace),
+            args.get("path").or_else(|| args.get("url")).and_then(Value::as_str),
+        ) {
+            Ok(operation) => operation_id = Some(operation.id),
+            Err(error) => audit::log_latency(
+                &self.data_dir,
+                &format!("journal_failed stage=claim tool={} err={error}", call.name),
+            ),
+        }
+        let result = if call.name == "macro" {
+            match self.macro_tool(storage, &args).await {
+                Ok(output) => ToolResult::ok(output),
+                Err(error) => ToolResult::err(error),
+            }
+        } else {
+            match self.dispatch(storage, &call.name, &args).await {
+                Ok(output) => ToolResult::ok(output),
+                Err(error) => ToolResult::err(error),
+            }
+        };
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        let secret_tool = call.name.starts_with("secret_");
+        let journal_result = if secret_tool {
+            "<redacted>".to_string()
+        } else {
+            audit::scrub(&result.output, Some(&call.name), 450)
+        };
+        if let Some(id) = operation_id {
+            let (state, outcome) = if result.is_error { ("failed", "failed") } else { ("succeeded", "done") };
+            let note = Some(format!("duration_ms={elapsed_ms}; {journal_result}"));
+            if let Err(error) = storage.finish_operation(id, state, outcome, note.as_deref()) {
+                audit::log_latency(
+                    &self.data_dir,
+                    &format!("journal_failed stage=finish op={id} tool={} err={error}", call.name),
+                );
+            }
+        }
+        let args_summary = audit::summary(&call.name, &call.arguments);
+        let mut action = NewAction::tool("tauri", "", &call.name);
+        action.args_summary = args_summary.clone();
+        action.outcome = if result.is_error { "failed" } else { "done" }.into();
+        action.error = if result.is_error { Some(journal_result.clone()) } else { None };
+        if let Err(error) = storage.record_action(action) {
+            audit::log_latency(
+                &self.data_dir,
+                &format!("journal_failed stage=action tool={} err={error}", call.name),
+            );
+        }
+        audit::log_latency(
+            &self.data_dir,
+            &format!(
+                "tool={} start={} end={} duration_ms={} outcome={}",
+                call.name,
+                started_at,
+                crate::storage::now_iso8601(),
+                elapsed_ms,
+                if result.is_error { "error" } else { "ok" }
+            ),
+        );
+        if ["ui", "mouse", "keyboard", "clipboard"].contains(&call.name.as_str()) {
+            audit::log_ui_action(
+                &self.data_dir,
+                &call.name,
+                &call.arguments,
+                result.is_error,
+                &result.output,
+            );
+        }
+        result
+    }
+
+    async fn macro_tool(&mut self, storage: &mut Storage, args: &Value) -> Result<String, String> {
+        let script = args.get("script").and_then(Value::as_str).unwrap_or("");
+        if script.trim().is_empty() {
+            return Err(macro_lang::MACRO_HELP.to_string());
+        }
+        let steps = macro_lang::parse_script(script).map_err(|error| {
+            format!(
+                "Строка {} не разобрана: «{}». {}",
+                error.line, error.text, macro_lang::MACRO_HELP
+            )
+        })?;
+        if steps.is_empty() {
+            return Err(macro_lang::MACRO_HELP.to_string());
+        }
+        if steps.len() > macro_lang::MACRO_STEP_LIMIT {
+            return Err(format!(
+                "В скрипте {} шагов, максимум {}. Длинную последовательность раздели на несколько вызовов.",
+                steps.len(),
+                macro_lang::MACRO_STEP_LIMIT
+            ));
+        }
+        let total = steps.len();
+        let mut outputs = Vec::with_capacity(total);
+        let mut executed = 0usize;
+        let mut failed_tool: Option<String> = None;
+        for step in &steps {
+            if step.call.name == "__wait" {
+                let wait_args: Value = serde_json::from_str(&step.call.arguments).unwrap_or_else(|_| json!({}));
+                let seconds = wait_args.get("seconds").and_then(Value::as_f64).unwrap_or(0.0).max(0.0);
+                tokio::time::sleep(Duration::from_secs_f64(seconds)).await;
+                executed += 1;
+                outputs.push(format!("wait {seconds}"));
+                continue;
+            }
+            let result = if let Some(reason) = crate::safety::irreversible_refusal(&step.call.name, &step.call.arguments) {
+                ToolResult::err(format!("ОТКАЗ: {reason}"))
+            } else {
+                Box::pin(self.execute(storage, &step.call)).await
+            };
+            outputs.push(result.output.clone());
+            executed += 1;
+            if result.is_error {
+                failed_tool = Some(step.call.name.clone());
+                break;
+            }
+        }
+        let mut head = format!("Выполнено {executed} из {total}.");
+        if let Some(tool) = &failed_tool {
+            head.push_str(&format!(" Остановился на шаге {executed} ({tool})."));
+        }
+        let numbered: Vec<String> = outputs
+            .iter()
+            .enumerate()
+            .map(|(index, output)| format!("{}. {output}", index + 1))
+            .collect();
+        let body = macro_lang::bounded_macro_output(&numbered);
+        let text = if body.is_empty() { head } else { format!("{head}\n{body}") };
+        if failed_tool.is_some() { Err(text) } else { Ok(text) }
     }
 
     async fn dispatch(&mut self, storage: &mut Storage, name: &str, args: &Value) -> Result<String, String> {
@@ -240,22 +405,8 @@ impl ToolRegistry {
                 Ok(format!("создано: {}", path.display()))
             }
             "fs_grep" => {
-                let pattern = args.get("pattern").and_then(Value::as_str).ok_or("pattern обязателен")?;
-                let regex = Regex::new(pattern).map_err(|e| e.to_string())?;
                 let root = self.path(args, "path");
-                let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(100).min(5000) as usize;
-                let mut out = Vec::new();
-                for file in collect_files(&root, 8_000) {
-                    if let Ok(text) = std::fs::read_to_string(&file) {
-                        for (index, line) in text.lines().enumerate() {
-                            if regex.is_match(line) {
-                                out.push(format!("{}:{}:{}", file.strip_prefix(&self.workspace).unwrap_or(&file).display(), index + 1, line));
-                                if out.len() >= limit { return Ok(out.join("\n")); }
-                            }
-                        }
-                    }
-                }
-                Ok(out.join("\n"))
+                fs_grep(&self.workspace, &root, args).await
             }
             "fs_glob" => {
                 let pattern = args.get("pattern").and_then(Value::as_str).ok_or("pattern обязателен")?;
@@ -282,33 +433,11 @@ impl ToolRegistry {
             "search_code" => {
                 let query = args.get("query").and_then(Value::as_str).ok_or("query обязателен")?;
                 let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(8) as usize;
-                let regex = Regex::new(&format!("(?i){}", regex::escape(query))).map_err(|e| e.to_string())?;
-                let mut hits = Vec::new();
-                for file in collect_files(&self.workspace, 4_000) {
-                    if let Ok(text) = std::fs::read_to_string(&file)
-                        && regex.is_match(&text) {
-                            let line = text.lines().find(|line| regex.is_match(line)).unwrap_or("");
-                            hits.push(format!("{}: {}", file.display(), line.trim()));
-                            if hits.len() >= limit { break; }
-                        }
-                }
-                if hits.is_empty() { Ok("совпадений не найдено".into()) } else { Ok(hits.join("\n")) }
+                workspace_index::search_code(storage, self.embedder.as_deref(), &self.workspace, query, limit)
             }
             "index_workspace" => {
                 let root = self.path(args, "path");
-                let files = collect_files(&root, 20_000);
-                let mut indexed = 0usize;
-                for file in files {
-                    let Ok(text) = std::fs::read_to_string(&file) else { continue };
-                    let hash = crate::storage::sha256_hex(text.as_bytes());
-                    storage.conn.execute(
-                        "INSERT INTO indexed_files (path, hash, updated_at) VALUES (?1, ?2, ?3)
-                         ON CONFLICT(path) DO UPDATE SET hash = excluded.hash, updated_at = excluded.updated_at",
-                        rusqlite::params![file.to_string_lossy(), hash, crate::storage::now_iso8601()],
-                    ).map_err(|e| e.to_string())?;
-                    indexed += 1;
-                }
-                Ok(format!("проиндексировано файлов: {indexed}"))
+                workspace_index::index_workspace(storage, self.embedder.as_deref(), &root)
             }
             "bash" => {
                 let command = args.get("command").and_then(Value::as_str).ok_or("command обязателен")?;
@@ -531,15 +660,66 @@ impl ToolRegistry {
             "schedule_add" => {
                 let title = args.get("title").and_then(Value::as_str).ok_or("title обязателен")?;
                 let prompt = args.get("prompt").and_then(Value::as_str).ok_or("prompt обязателен")?;
-                let interval = args.get("interval_minutes").and_then(Value::as_i64).unwrap_or(1440);
-                let next = args.get("fires_at").and_then(Value::as_str).map(str::to_string)
-                    .unwrap_or_else(crate::storage::now_iso8601);
-                let schedule = storage.add_schedule(title, prompt, interval, &next).map_err(|e| e.to_string())?;
-                Ok(format!("расписание #{} добавлено: {}", schedule.id, schedule.title))
+                let raw_at = args.get("at").and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .or_else(|| args.get("fires_at").and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty()))
+                    .map(str::to_string);
+                let interval = match (args.get("interval_minutes").and_then(Value::as_i64), raw_at.is_some()) {
+                    (Some(value), _) => value,
+                    (None, true) => 0,
+                    (None, false) => 1440,
+                };
+                let kind = args.get("kind").and_then(Value::as_str).unwrap_or("action");
+                let missed_policy = args.get("missed_policy").and_then(Value::as_str).unwrap_or("skip");
+                let workspace = args.get("workspace").and_then(Value::as_str)
+                    .map(str::to_string)
+                    .filter(|value| !value.trim().is_empty())
+                    .or_else(|| Some(self.workspace.to_string_lossy().into_owned()));
+                let schedule = crate::scheduler::SchedulerService::add(storage, ScheduleInput {
+                    title: title.to_string(),
+                    prompt: prompt.to_string(),
+                    interval_minutes: interval,
+                    next_run_at: String::new(),
+                    fires_at: raw_at,
+                    kind: kind.to_string(),
+                    workspace,
+                    missed_policy: missed_policy.to_string(),
+                }).map_err(|e| e.to_string())?;
+                if schedule.interval_minutes == 0 {
+                    Ok(format!(
+                        "Одноразовая задача #{} «{}» на {}.",
+                        schedule.id,
+                        schedule.title,
+                        schedule.fires_at.as_deref().unwrap_or(&schedule.next_run_at)
+                    ))
+                } else {
+                    Ok(format!(
+                        "Расписание #{} создано: «{}», каждые {} мин, первое {}.",
+                        schedule.id, schedule.title, schedule.interval_minutes, schedule.next_run_at
+                    ))
+                }
             }
             "schedule_list" => {
                 let items = storage.list_schedules().map_err(|e| e.to_string())?;
-                Ok(items.into_iter().map(|s| format!("#{} {} · каждые {} мин · next {} · {}", s.id, s.title, s.interval_minutes, s.next_run_at, if s.enabled { "вкл" } else { "выкл" })).collect::<Vec<_>>().join("\n"))
+                Ok(items.into_iter().map(|s| {
+                    let fires = s.fires_at.as_deref().unwrap_or("—");
+                    let workspace = s.workspace.as_deref().map(|value| format!(" · workspace: {value}")).unwrap_or_default();
+                    format!(
+                        "#{} «{}» · каждые {} мин · next {} · fires_at: {} · missed_policy: {} · enabled: {} · kind: {}{}",
+                        s.id,
+                        s.title,
+                        s.interval_minutes,
+                        s.next_run_at,
+                        fires,
+                        s.missed_policy,
+                        if s.enabled { "вкл" } else { "выкл" },
+                        s.kind,
+                        workspace
+                    )
+                }).collect::<Vec<_>>().join("\n"))
             }
             "schedule_remove" => {
                 let id = args.get("id").and_then(Value::as_i64).ok_or("id обязателен")?;
@@ -641,13 +821,48 @@ impl ToolRegistry {
             }
             "webfetch" => {
                 let url = args.get("url").and_then(Value::as_str).ok_or("url обязателен")?;
-                let max = args.get("max_chars").and_then(Value::as_u64).unwrap_or(30_000) as usize;
+                let max = args.get("max_chars").or_else(|| args.get("limit")).and_then(Value::as_u64).unwrap_or(30_000) as usize;
                 let response = crate::services::http_client(30)?
                     .get(url).header("User-Agent", "HARNESS-S-Tauri/0.1").send().await.map_err(|e| e.to_string())?;
+                let final_url = response.url().to_string();
                 let status = response.status();
-                let text = response.text().await.map_err(|e| e.to_string())?;
-                let body: String = text.chars().take(max).collect();
-                if status.is_success() { Ok(body) } else { Err(format!("HTTP {}: {}", status.as_u16(), body.chars().take(400).collect::<String>())) }
+                let html = response.text().await.map_err(|e| e.to_string())?;
+                let body: String = html.chars().take(max).collect();
+                if !status.is_success() {
+                    return Err(format!("HTTP {}: {}", status.as_u16(), body.chars().take(400).collect::<String>()));
+                }
+                let mut output = body;
+                if args.get("remember").and_then(Value::as_bool) == Some(true) {
+                    let title = Regex::new(r"(?is)<title[^>]*>(.*?)</title>").ok()
+                        .and_then(|regex| regex.captures(&html))
+                        .map(|caps| portable::decode_entities(caps[1].trim()))
+                        .filter(|value| !value.is_empty());
+                    let plain = portable::html_to_text(&html);
+                    let statement = args.get("statement").and_then(Value::as_str)
+                        .map(str::to_string)
+                        .or_else(|| title.clone())
+                        .unwrap_or_else(|| plain.chars().take(400).collect());
+                    let kind = args.get("kind").and_then(Value::as_str).unwrap_or("general");
+                    let hash = crate::storage::sha256_hex(plain.as_bytes());
+                    let id = storage.save_knowledge_observation(
+                        args.get("query").and_then(Value::as_str),
+                        kind,
+                        &statement,
+                        url,
+                        Some(&final_url),
+                        title.as_deref(),
+                        None,
+                        Some(&plain.chars().take(600).collect::<String>()),
+                        &hash,
+                        "user",
+                        None,
+                    ).map_err(|error| error.to_string())?;
+                    output = format!(
+                        "[источник] url={final_url} title={} kind={kind} observation={id}\n\n{output}",
+                        title.as_deref().unwrap_or("без заголовка")
+                    );
+                }
+                Ok(output)
             }
             "websearch" => {
                 let query = args.get("query").and_then(Value::as_str).ok_or("query обязателен")?;
@@ -683,11 +898,10 @@ impl ToolRegistry {
                 portable::doc_write(&self.path(args, "path"), &content)
             }
             "image_read" => portable::image_read(&self.path(args, "path"), args, &self.data_dir.join("artifacts")),
-            "browser" => self.browser.execute(args).await,
+            "browser" => self.browser.execute_with_data_dir(args, &self.data_dir).await,
             "ui" => platform::current().ui(action, args).map_err(|e| e.to_string()),
             "mouse" => platform::current().mouse(action, args).map_err(|e| e.to_string()),
             "keyboard" => platform::current().keyboard(action, args).map_err(|e| e.to_string()),
-            "macro" => Ok(format!("macro: выполни команды по одной через registry: {}", args.get("script").and_then(Value::as_str).unwrap_or(""))),
             "clipboard" => platform::current().clipboard(action, args.get("text").and_then(Value::as_str)).map_err(|e| e.to_string()),
             "apps" => platform::current().apps(action, args).map_err(|e| e.to_string()),
             "windows" => platform::current().windows(action, args).map_err(|e| e.to_string()),
@@ -838,32 +1052,57 @@ impl ToolRegistry {
                 let meta = std::fs::metadata(&path).map_err(|e| e.to_string())?;
                 Ok(format!("{}: изменён {:?}, размер {} б", path.display(), meta.modified().ok(), meta.len()))
             }
-            "app_logs" => {
-                let file = self.data_dir.join("logs/latency.log");
-                let text = std::fs::read_to_string(file).unwrap_or_default();
-                let lines: Vec<&str> = text.lines().collect();
-                let count = args.get("limit").and_then(Value::as_u64).unwrap_or(200) as usize;
-                Ok(lines[lines.len().saturating_sub(count)..].join("\n"))
-            }
-            "activity" => {
-                let ops = storage.list_actions(50).map_err(|e| e.to_string())?;
-                Ok(ops.into_iter().map(|a| format!("#{} {} {} {}", a.id, a.at, a.tool, a.outcome)).collect::<Vec<_>>().join("\n"))
-            }
+            "app_logs" => app_logs(&self.data_dir, args),
+            "activity" => activity_tool(storage, &self.data_dir, args),
             "observe" => {
                 let file = self.data_dir.join("logs/ui_actions.log");
                 Ok(std::fs::read_to_string(file).unwrap_or_else(|_| "журнал наблюдений пуст".into()))
             }
             "knowledge_lookup" => {
-                let pattern = args.get("query").or_else(|| args.get("url")).and_then(Value::as_str).unwrap_or("").to_lowercase();
-                let mut stmt = storage.conn.prepare("SELECT statement, url, retrieved_at FROM knowledge_observations ORDER BY created_at DESC LIMIT 50").map_err(|e| e.to_string())?;
-                let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))).map_err(|e| e.to_string())?;
+                let query = args.get("query").and_then(Value::as_str).unwrap_or("").trim().to_lowercase();
+                let kind = args.get("kind").and_then(Value::as_str);
+                let url_filter = args.get("url").and_then(Value::as_str);
+                let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(8).clamp(1, 20) as usize;
+                let mut stmt = storage.conn.prepare(
+                    "SELECT id, kind, statement, url, title, retrieved_at, published_at, quote,
+                            ttl_seconds, revision_of
+                     FROM knowledge_observations ORDER BY retrieved_at DESC LIMIT 500",
+                ).map_err(|e| e.to_string())?;
+                let rows = stmt.query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?, row.get::<_, Option<String>>(4)?,
+                        row.get::<_, String>(5)?, row.get::<_, Option<String>>(6)?,
+                        row.get::<_, Option<String>>(7)?, row.get::<_, i64>(8)?,
+                        row.get::<_, Option<String>>(9)?,
+                    ))
+                }).map_err(|e| e.to_string())?;
+                let now_epoch = crate::storage::now_epoch_seconds();
                 let mut out = Vec::new();
                 for row in rows.flatten() {
-                    if pattern.is_empty() || row.0.to_lowercase().contains(&pattern) || row.1.to_lowercase().contains(&pattern) {
-                        out.push(format!("{} — {} ({})", row.0, row.1, row.2));
+                    let (id, row_kind, statement, url, title, retrieved_at, published_at, quote, ttl, revision) = row;
+                    if let Some(kind) = kind && row_kind != kind { continue; }
+                    if let Some(url_filter) = url_filter && url != url_filter { continue; }
+                    if !query.is_empty() {
+                        let hay = format!("{} {} {}", statement, title.clone().unwrap_or_default(), url).to_lowercase();
+                        if !hay.contains(&query) { continue; }
                     }
+                    let retrieved_epoch = crate::storage::parse_iso8601(&retrieved_at).unwrap_or(0);
+                    let fresh = now_epoch - retrieved_epoch <= ttl;
+                    let age = if now_epoch - retrieved_epoch < 3600 { "меньше часа".to_string() } else { format!("{} ч", (now_epoch - retrieved_epoch) / 3600) };
+                    let mut line = format!(
+                        "#{id} [{row_kind}, {}, {age}] {statement}\n  {url}\n  published: {}",
+                        if fresh { "свежо" } else { "устарело" },
+                        published_at.as_deref().unwrap_or("не указана")
+                    );
+                    if let Some(quote) = quote { line.push_str(&format!("\n  «{}»", quote.chars().take(300).collect::<String>())); }
+                    if let Some(revision) = revision { line.push_str(&format!("\n  предыдущая ревизия: #{revision}")); }
+                    out.push(line);
+                    if out.len() >= limit { break; }
                 }
-                Ok(if out.is_empty() { "наблюдений не найдено".into() } else { out.join("\n") })
+                Ok(if out.is_empty() {
+                    "Сохранённых наблюдений нет. Это не доказательство, что источников не существует.".into()
+                } else { out.join("\n\n") })
             }
             "trash_paths" => {
                 let paths = args.get("paths").and_then(Value::as_array).ok_or("paths обязателен")?;
@@ -1017,6 +1256,414 @@ fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
         if entry.file_type()?.is_dir() { copy_dir(&entry.path(), &dest)?; } else { std::fs::copy(entry.path(), dest)?; }
     }
     Ok(())
+}
+
+fn app_logs(data_dir: &Path, args: &Value) -> Result<String, String> {
+    let directory = data_dir.join("logs");
+    let names: Vec<String> = if let Some(name) = args.get("name").and_then(Value::as_str).filter(|value| !value.is_empty()) {
+        vec![name.to_string()]
+    } else {
+        let mut names: Vec<String> = std::fs::read_dir(&directory).ok()
+            .map(|entries| entries.flatten()
+                .filter_map(|entry| {
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    name.ends_with(".log").then_some(name)
+                })
+                .collect())
+            .unwrap_or_default();
+        names.sort();
+        names
+    };
+    if names.is_empty() {
+        return Ok("Логов нет.".into());
+    }
+    let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(200).clamp(1, 2_000) as usize;
+    let level = args.get("level").and_then(Value::as_str).map(str::to_lowercase);
+    let since = args.get("since").and_then(Value::as_str).and_then(audit::parse_since);
+    let mut out = Vec::new();
+    for name in names {
+        let path = directory.join(&name);
+        let Ok(text) = std::fs::read_to_string(&path) else { continue };
+        for (index, line) in text.lines().enumerate() {
+            if let Some(level) = &level && !line.to_lowercase().contains(level) { continue; }
+            if let Some(since) = since && audit::timestamp_of_line(line) < since { continue; }
+            out.push(format!("{name}:{}: {line}", index + 1));
+        }
+    }
+    if out.is_empty() {
+        return Ok("По фильтру ничего не найдено.".into());
+    }
+    let start = out.len().saturating_sub(limit);
+    Ok(out[start..].join("\n"))
+}
+
+fn csv_field(value: &str) -> String {
+    let mut text = value.to_string();
+    if let Some(first) = text.chars().next()
+        && ["=", "+", "-", "@", "\t", "\r"].contains(&first.to_string().as_str())
+    {
+        text = format!("'{text}");
+    }
+    if text.contains(',') || text.contains('"') || text.contains('\n') {
+        format!("\"{}\"", text.replace('"', "\"\""))
+    } else {
+        text
+    }
+}
+
+fn activity_tool(storage: &mut Storage, data_dir: &Path, args: &Value) -> Result<String, String> {
+    let action = args.get("action").and_then(Value::as_str).unwrap_or("list").to_lowercase();
+    match action.as_str() {
+        "list" => {
+            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(40).clamp(1, 500) as i64;
+            let entries = storage.list_actions(limit).map_err(|error| error.to_string())?;
+            if entries.is_empty() {
+                return Ok("Журнал пуст.".into());
+            }
+            let mut lines = Vec::new();
+            let mut day = String::new();
+            for entry in entries.into_iter().rev() {
+                let current: String = entry.at.chars().take(10).collect();
+                if current != day {
+                    day = current;
+                    lines.push(format!("## {day}"));
+                }
+                let mut line = format!("#{} {} {}", entry.id, entry.tool, entry.outcome);
+                if entry.prompt_tokens > 0 || entry.completion_tokens > 0 {
+                    line.push_str(&format!(" tokens={}/{}", entry.prompt_tokens, entry.completion_tokens));
+                }
+                if entry.cost_usd > 0.0 {
+                    line.push_str(&format!(" cost=${:.4}", entry.cost_usd));
+                }
+                line.push_str(&format!(" because={}", entry.because_kind));
+                if !entry.args_summary.is_empty() {
+                    line.push_str(&format!(" args={}", audit::summary(&entry.tool, &entry.args_summary)));
+                }
+                lines.push(line);
+            }
+            Ok(lines.join("\n"))
+        }
+        "show" => {
+            let id = args.get("id").and_then(Value::as_i64).ok_or("id обязателен")?;
+            let entry = storage.get_action(id).map_err(|error| error.to_string())?
+                .ok_or_else(|| format!("Записи #{id} нет."))?;
+            Ok(format!(
+                "id: {}\nat: {}\ntool: {}\noutcome: {}\nmodel: {}\ntokens: {}/{}\ncost_usd: {:.6}\nbecause: {} «{}»\nargs: {}\nerror: {}",
+                entry.id, entry.at, entry.tool, entry.outcome, entry.model,
+                entry.prompt_tokens, entry.completion_tokens, entry.cost_usd,
+                entry.because_kind, entry.because_quote,
+                audit::summary(&entry.tool, &entry.args_summary),
+                audit::scrub(entry.error.as_deref().unwrap_or(""), None, 500)
+            ))
+        }
+        "preview" | "export" => {
+            let from = args.get("from").and_then(Value::as_str).and_then(crate::storage::parse_iso8601);
+            let to = args.get("to").and_then(Value::as_str).and_then(crate::storage::parse_iso8601);
+            let entries = storage.list_actions(1000).map_err(|error| error.to_string())?;
+            let filtered: Vec<_> = entries.into_iter().rev().filter(|entry| {
+                let at = crate::storage::parse_iso8601(&entry.at).unwrap_or(0);
+                from.is_none_or(|value| at >= value) && to.is_none_or(|value| at <= value)
+            }).collect();
+            if action == "preview" {
+                let mut out = Vec::new();
+                for entry in filtered.iter().take(15) {
+                    out.push(csv_field(&entry.id.to_string()) + "," + &csv_field(&entry.tool) + "," +
+                        &csv_field(&audit::summary(&entry.tool, &entry.args_summary)) + "," +
+                        &csv_field(&audit::scrub(&entry.because_quote, None, 300)));
+                }
+                return Ok(if out.is_empty() { "В диапазоне записей нет.".into() } else { out.join("\n") });
+            }
+            let artifacts = data_dir.join("artifacts");
+            std::fs::create_dir_all(&artifacts).map_err(|error| error.to_string())?;
+            let path = artifacts.join(format!("actions-{}.csv", crate::storage::now_epoch_seconds()));
+            let mut csv = String::from("id,session,message,step,at,tool,args,outcome,model,prompt_tokens,completion_tokens,cost_usd,because_kind,because_quote,kind,error,csv_version\n");
+            for entry in filtered {
+                let tool_summary = audit::summary(&entry.tool, &entry.args_summary);
+                let error = audit::scrub(entry.error.as_deref().unwrap_or(""), Some(&entry.tool), 500);
+                let fields = [
+                    entry.id.to_string(), entry.session_id, entry.message_id, entry.step.to_string(),
+                    entry.at, entry.tool, tool_summary,
+                    entry.outcome, entry.model, entry.prompt_tokens.to_string(),
+                    entry.completion_tokens.to_string(), format!("{:.6}", entry.cost_usd),
+                    entry.because_kind, audit::scrub(&entry.because_quote, None, 300),
+                    entry.kind, error, "2".into(),
+                ];
+                csv.push_str(&fields.iter().map(|value| csv_field(value)).collect::<Vec<_>>().join(","));
+                csv.push('\n');
+            }
+            std::fs::write(&path, csv).map_err(|error| error.to_string())?;
+            Ok(format!("CSV: {}. Перед отправкой проверь preview: старые строки могли содержать секреты.", path.display()))
+        }
+        "scrub" => {
+            if args.get("confirm").and_then(Value::as_bool) != Some(true) {
+                return Err("activity scrub требует confirm: true: старые журналы будут очищены от известных секретов.".into());
+            }
+            let entries = storage.list_actions(1000).map_err(|error| error.to_string())?;
+            let mut changed = 0usize;
+            for entry in entries {
+                let args_summary = audit::summary(&entry.tool, &entry.args_summary);
+                let because_quote = audit::scrub(&entry.because_quote, None, 300);
+                let error = entry.error.as_ref().map(|value| audit::scrub(value, Some(&entry.tool), 500));
+                if args_summary == entry.args_summary && because_quote == entry.because_quote && error == entry.error {
+                    continue;
+                }
+                storage.conn.execute(
+                    "UPDATE actions SET args_summary = ?1, because_quote = ?2, error = ?3 WHERE id = ?4",
+                    rusqlite::params![args_summary, because_quote, error, entry.id],
+                ).map_err(|error| error.to_string())?;
+                changed += 1;
+            }
+            Ok(format!("Очищено строк: {changed}. CSV-копии и бэкапы нужно чистить отдельно."))
+        }
+        "prune" => {
+            if args.get("confirm").and_then(Value::as_bool) != Some(true) {
+                return Err("activity prune требует confirm: true: строки старше 30 дней удаляются из базы.".into());
+            }
+            let cutoff_epoch = crate::storage::now_epoch_seconds() - 30 * 86_400;
+            let removed = storage.conn.execute("DELETE FROM actions WHERE at < ?1", [crate::storage::iso8601_from_epoch(cutoff_epoch)])
+                .map_err(|error| error.to_string())?;
+            Ok(format!("Удалено строк: {removed}. CSV-архив делай до prune."))
+        }
+        other => Err(format!("action: list | show | preview | scrub | export | prune (получено {other})")),
+    }
+}
+
+fn find_executable(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        #[cfg(windows)]
+        {
+            let candidate = dir.join(format!("{name}.exe"));
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn display_relative(workspace: &Path, file: &Path) -> String {
+    file.strip_prefix(workspace).unwrap_or(file).display().to_string()
+}
+
+fn grep_glob_matches(glob: &Option<Regex>, root: &Path, file: &Path) -> bool {
+    let Some(glob) = glob else { return true };
+    let name = file.file_name().map(|value| value.to_string_lossy().to_string()).unwrap_or_default();
+    if glob.is_match(&name) {
+        return true;
+    }
+    let relative = file.strip_prefix(root).unwrap_or(file).to_string_lossy().replace('\\', "/");
+    glob.is_match(&relative)
+}
+
+fn grep_outline(workspace: &Path, root: &Path, glob: &Option<Regex>, limit: usize) -> Result<String, String> {
+    const EXTENSIONS: &[&str] = &["swift", "php", "md", "py", "ts", "tsx", "js", "jsx", "go", "rs", "java", "kt"];
+    let files: Vec<PathBuf> = if root.is_file() {
+        vec![root.to_path_buf()]
+    } else {
+        collect_files(root, 4_000)
+            .into_iter()
+            .filter(|file| {
+                let ext = file.extension().and_then(|value| value.to_str()).unwrap_or("").to_lowercase();
+                EXTENSIONS.contains(&ext.as_str()) && grep_glob_matches(glob, root, file)
+            })
+            .collect()
+    };
+    let heading = Regex::new(r"^\s{0,3}#{1,6}\s+\S").unwrap();
+    let declaration = Regex::new(
+        r"^\s*(?:[a-z@]+\s+)*(func|class|struct|enum|protocol|extension|actor|function|interface|trait|namespace|def|fn|impl|type)\s+\w+",
+    ).unwrap();
+    let mut out = Vec::new();
+    'files: for file in files {
+        let Ok(text) = std::fs::read_to_string(&file) else { continue };
+        let relative = display_relative(workspace, &file);
+        let mut header = false;
+        for (index, line) in text.lines().enumerate() {
+            if out.len() >= limit { break 'files; }
+            if !heading.is_match(line) && !declaration.is_match(line) { continue; }
+            if !header {
+                out.push(format!("{relative}:"));
+                header = true;
+                if out.len() >= limit { break 'files; }
+            }
+            let trimmed: String = line.trim().chars().take(120).collect();
+            out.push(format!("  {}: {trimmed}", index + 1));
+        }
+    }
+    if out.is_empty() {
+        return Ok("Структура не найдена.".into());
+    }
+    if out.len() >= limit {
+        out.push("[показаны первые строки структуры; сузь path или glob]".into());
+    }
+    Ok(out.join("\n"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn grep_fallback(
+    workspace: &Path,
+    root: &Path,
+    pattern: &str,
+    mode: &str,
+    ignore_case: bool,
+    literal: bool,
+    glob: &Option<Regex>,
+    before: usize,
+    after: usize,
+    limit: usize,
+) -> Result<String, String> {
+    let pattern = if literal { regex::escape(pattern) } else { pattern.to_string() };
+    let regex = regex::RegexBuilder::new(&pattern)
+        .case_insensitive(ignore_case)
+        .build()
+        .map_err(|error| error.to_string())?;
+    let files: Vec<PathBuf> = if root.is_file() {
+        vec![root.to_path_buf()]
+    } else {
+        collect_files(root, 8_000)
+            .into_iter()
+            .filter(|file| grep_glob_matches(glob, root, file))
+            .collect()
+    };
+    if mode == "count" {
+        let mut rows: Vec<(String, usize)> = Vec::new();
+        for file in files {
+            let Ok(text) = std::fs::read_to_string(&file) else { continue };
+            let count = text.lines().filter(|line| regex.is_match(line)).count();
+            if count > 0 {
+                rows.push((display_relative(workspace, &file), count));
+            }
+        }
+        if rows.is_empty() {
+            return Ok("Совпадений нет.".into());
+        }
+        let total: usize = rows.iter().map(|(_, count)| *count).sum();
+        let count_files = rows.len();
+        let mut out = vec![format!("Всего: {total} в {count_files} файлах")];
+        for (path, count) in rows.iter().take(limit) {
+            out.push(format!("{path}: {count}"));
+        }
+        if count_files > limit {
+            out.push(format!("[показаны {limit} из {count_files} файлов]"));
+        }
+        return Ok(out.join("\n"));
+    }
+    let mut lines = Vec::new();
+    let mut truncated = false;
+    'files: for file in files {
+        let Ok(text) = std::fs::read_to_string(&file) else { continue };
+        let relative = display_relative(workspace, &file);
+        let source: Vec<&str> = text.lines().collect();
+        let mut selected: std::collections::BTreeMap<usize, &str> = std::collections::BTreeMap::new();
+        for (index, line) in source.iter().enumerate() {
+            if !regex.is_match(line) { continue; }
+            let start = index.saturating_sub(before);
+            let end = (index + after + 1).min(source.len());
+            for (line_no, text) in source.iter().enumerate().take(end).skip(start) {
+                selected.entry(line_no).or_insert(*text);
+            }
+        }
+        for (index, line) in selected {
+            if lines.len() >= limit {
+                truncated = true;
+                break 'files;
+            }
+            lines.push(format!("{relative}:{}:{line}", index + 1));
+        }
+    }
+    if lines.is_empty() {
+        return Ok("Совпадений нет.".into());
+    }
+    let mut out = lines.join("\n");
+    if truncated {
+        out.push_str(&format!("\n[показаны первые {limit} строк; сузь pattern или увеличь limit]"));
+    }
+    Ok(out)
+}
+
+async fn fs_grep(workspace: &Path, root: &Path, args: &Value) -> Result<String, String> {
+    let pattern = args.get("pattern").and_then(Value::as_str).ok_or("pattern обязателен")?;
+    let mode = args.get("mode").and_then(Value::as_str).unwrap_or("matches").to_lowercase();
+    let ignore_case = args.get("ignore_case").and_then(Value::as_bool).unwrap_or(false);
+    let literal = args.get("literal").and_then(Value::as_bool).unwrap_or(false);
+    let before = args.get("before").and_then(Value::as_u64).unwrap_or(0).min(10) as usize;
+    let after = args.get("after").and_then(Value::as_u64).unwrap_or(0).min(20) as usize;
+    let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(100).clamp(1, 5000) as usize;
+    let glob_pattern = args.get("glob").and_then(Value::as_str).map(str::trim).filter(|value| !value.is_empty());
+    let glob = glob_pattern.map(glob_to_regex);
+    if mode == "outline" {
+        return grep_outline(workspace, root, &glob, limit);
+    }
+    if let Some(rg) = find_executable("rg") {
+        let mut command = tokio::process::Command::new(rg);
+        command.arg("--line-number").arg("--no-heading").arg("--color").arg("never");
+        if ignore_case { command.arg("-i"); }
+        if literal { command.arg("-F"); }
+        if mode == "count" { command.arg("-c"); }
+        if before > 0 { command.arg("-B").arg(before.to_string()); }
+        if after > 0 { command.arg("-A").arg(after.to_string()); }
+        if let Some(glob) = glob_pattern { command.arg("-g").arg(glob); }
+        command.arg("-e").arg(pattern).arg(root);
+        let output = match tokio::time::timeout(Duration::from_secs(30), command.output()).await {
+            Ok(Ok(output)) => output,
+            Ok(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                return grep_fallback(workspace, root, pattern, &mode, ignore_case, literal, &glob, before, after, limit);
+            }
+            Ok(Err(error)) => return Err(format!("rg: {error}")),
+            Err(_) => return Err("grep превысил таймаут 30 с".into()),
+        };
+        let status = output.status.code().unwrap_or(-1);
+        let body = String::from_utf8_lossy(&output.stdout).to_string();
+        if status == 1 || body.trim().is_empty() {
+            return Ok("Совпадений нет.".into());
+        }
+        if status > 1 {
+            let error = String::from_utf8_lossy(&output.stderr);
+            return Err(format!("grep завершился с кодом {status}: {}", error.chars().take(500).collect::<String>()));
+        }
+        let workspace_prefix = workspace.to_string_lossy().trim_end_matches('/').to_string();
+        let body = body.replace(&format!("{workspace_prefix}/"), "");
+        if mode == "count" {
+            let mut rows: Vec<(String, usize)> = Vec::new();
+            for line in body.lines() {
+                if let Some((path, count)) = line.rsplit_once(':')
+                    && let Ok(count) = count.trim().parse::<usize>()
+                {
+                    let path = path.trim_start_matches(['.', '/', '\\']).to_string();
+                    rows.push((path, count));
+                }
+            }
+            if rows.is_empty() {
+                return Ok("Совпадений нет.".into());
+            }
+            let total: usize = rows.iter().map(|(_, count)| *count).sum();
+            let mut out = vec![format!("Всего: {total} в {} файлах", rows.len())];
+            for (path, count) in rows.iter().take(limit) {
+                out.push(format!("{path}: {count}"));
+            }
+            if rows.len() > limit {
+                out.push(format!("[показаны {limit} из {} файлов]", rows.len()));
+            }
+            return Ok(out.join("\n"));
+        }
+        let mut lines: Vec<String> = body.lines().map(str::to_string).collect();
+        let mut note = None;
+        if lines.len() > limit {
+            note = Some(format!("[показаны первые {limit} совпадений из {}; сузь pattern или увеличь limit]", lines.len()));
+            lines.truncate(limit);
+        }
+        let mut out = lines.join("\n");
+        if let Some(note) = note {
+            out.push('\n');
+            out.push_str(&note);
+        }
+        return Ok(out);
+    }
+    grep_fallback(workspace, root, pattern, &mode, ignore_case, literal, &glob, before, after, limit)
 }
 
 fn collect_files(root: &Path, cap: usize) -> Vec<PathBuf> {

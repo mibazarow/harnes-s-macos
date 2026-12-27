@@ -146,12 +146,15 @@ fn set_private_permissions(path: &Path) {
 #[cfg(not(unix))]
 fn set_private_permissions(_path: &Path) {}
 
-pub fn now_iso8601() -> String {
+pub fn now_epoch_seconds() -> i64 {
     use std::time::{SystemTime, UNIX_EPOCH};
-    let seconds = SystemTime::now()
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs() as i64)
-        .unwrap_or(0);
+        .unwrap_or(0)
+}
+
+pub fn iso8601_from_epoch(seconds: i64) -> String {
     let days = seconds.div_euclid(86_400);
     let secs = seconds.rem_euclid(86_400);
     let (year, month, day) = civil_from_days(days);
@@ -159,6 +162,56 @@ pub fn now_iso8601() -> String {
     let minute = (secs % 3_600) / 60;
     let second = secs % 60;
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+pub fn now_iso8601() -> String {
+    iso8601_from_epoch(now_epoch_seconds())
+}
+
+/// Parses the ISO8601 forms Swift accepts (`...Z`, fractional seconds, offsets).
+pub fn parse_iso8601(text: &str) -> Option<i64> {
+    let raw = text.trim();
+    let (date, rest) = raw.split_once('T').or_else(|| raw.split_once(' '))?;
+    let mut date_parts = date.split('-');
+    let year: i64 = date_parts.next()?.parse().ok()?;
+    let month: i64 = date_parts.next()?.parse().ok()?;
+    let day: i64 = date_parts.next()?.parse().ok()?;
+    if date_parts.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let (time_part, offset_seconds) = if let Some(time) = rest.strip_suffix('Z').or_else(|| rest.strip_suffix('z')) {
+        (time, 0i64)
+    } else {
+        let split_at = rest.rfind(['+', '-'])?;
+        let (time, offset) = rest.split_at(split_at);
+        let sign = if offset.starts_with('-') { -1i64 } else { 1i64 };
+        let offset = &offset[1..];
+        let (hours, minutes) = offset.split_once(':')?;
+        let hours: i64 = hours.parse().ok()?;
+        let minutes: i64 = minutes.parse().ok()?;
+        (time, sign * (hours * 3_600 + minutes * 60))
+    };
+    let mut time_parts = time_part.split(':');
+    let hour: i64 = time_parts.next()?.parse().ok()?;
+    let minute: i64 = time_parts.next()?.parse().ok()?;
+    let seconds_text = time_parts.next()?;
+    let second_text = seconds_text.split('.').next()?;
+    let second: i64 = second_text.parse().ok()?;
+    if time_parts.next().is_some() || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    Some(days * 86_400 + hour * 3_600 + minute * 60 + second - offset_seconds)
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
 }
 
 /// Howard Hinnant's days → civil date conversion, no extra crate.

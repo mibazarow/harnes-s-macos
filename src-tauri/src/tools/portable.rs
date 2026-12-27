@@ -293,7 +293,7 @@ fn strip_rtf(raw: &str) -> String {
     lines.trim().to_string()
 }
 
-fn decode_entities(text: &str) -> String {
+pub(crate) fn decode_entities(text: &str) -> String {
     let mut out = text
         .replace("&nbsp;", " ").replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")
         .replace("&quot;", "\"").replace("&apos;", "'").replace("&mdash;", "—").replace("&ndash;", "–")
@@ -647,10 +647,33 @@ pub struct BrowserTab {
 pub struct BrowserState {
     pub tabs: Vec<BrowserTab>,
     pub active: usize,
+    #[serde(default)]
+    pub cdp_active: Option<usize>,
 }
 
 impl BrowserState {
     pub async fn execute(&mut self, args: &Value) -> Result<String, String> {
+        let data_dir = crate::storage::data_dir();
+        self.execute_with_data_dir(args, &data_dir).await
+    }
+
+    pub async fn execute_with_data_dir(&mut self, args: &Value, data_dir: &Path) -> Result<String, String> {
+        let action = args.get("action").and_then(Value::as_str).unwrap_or("");
+        if action.is_empty() {
+            return Err("action обязателен".into());
+        }
+        let mut active = self.cdp_active;
+        match crate::tools::browser_cdp::try_execute(args, &mut active, data_dir).await? {
+            Some(output) => {
+                self.cdp_active = active;
+                return Ok(output);
+            }
+            None => self.cdp_active = active,
+        }
+        self.execute_http(args).await
+    }
+
+    async fn execute_http(&mut self, args: &Value) -> Result<String, String> {
         let action = args.get("action").and_then(Value::as_str).unwrap_or("");
         match action {
             "goto" | "open" => {
@@ -712,7 +735,9 @@ impl BrowserState {
                             .map(|cap| cap[1].to_string())
                     }
                 };
-                let Some(href) = href else { return Err("HTTP-режим браузера не умеет DOM-клики: селектор не найден среди ссылок по тексту/href. Для полного Chromium-режима нужен браузерный движок.".into()) };
+                let Some(href) = href else {
+                    return Err("HTTP-режим браузера не умеет DOM-клики: селектор не найден среди ссылок по тексту/href. Запусти Chromium с --remote-debugging-port=9222 --user-data-dir=<профиль> для CDP-режима.".into());
+                };
                 let next = resolve_url(&tab.url, &href);
                 let fresh = fetch_tab(&next).await?;
                 let tab = &mut self.tabs[self.active];
@@ -723,15 +748,15 @@ impl BrowserState {
                 *tab = BrowserTab { history, history_index: index, ..fresh };
                 Ok(format!("{}\n{}", tab.title, tab.url))
             }
-            "fill" => Err("fill требует DOM-движка; HTTP-сессия браузера поддерживает goto/open/text/html/tabs/switch/back/forward/reload/click по ссылкам/state".into()),
-            "screenshot" => Err("screenshot в браузере требует движка рендеринга; системный screenshot — отдельный инструмент".into()),
+            "fill" => Err("fill требует CDP-браузера: запусти Chromium с --remote-debugging-port=9222 --user-data-dir=<профиль> и повтори. HTTP-режим поддерживает goto/open/text/html/tabs/switch/back/forward/reload/click по ссылкам/state.".into()),
+            "screenshot" => Err("screenshot в браузере требует CDP-движка: запусти Chromium с --remote-debugging-port=9222 --user-data-dir=<профиль> и повтори; системный screenshot — отдельный инструмент.".into()),
             "wait" => {
                 let ms = args.get("timeout_ms").and_then(Value::as_u64).unwrap_or(500).min(10_000);
                 tokio::time::sleep(Duration::from_millis(ms)).await;
                 Ok(format!("подождал {ms} мс"))
             }
-            "eval" => Err("eval JavaScript требует браузерного движка".into()),
-            "network" => Err("network-лог требует браузерного движка".into()),
+            "eval" => Err("eval JavaScript требует CDP-браузера: запусти Chromium с --remote-debugging-port=9222 --user-data-dir=<профиль> и повтори.".into()),
+            "network" => Err("network-лог требует CDP-браузера: запусти Chromium с --remote-debugging-port=9222 --user-data-dir=<профиль> и повтори.".into()),
             "state" => {
                 let path = args.get("path").and_then(Value::as_str).map(PathBuf::from).ok_or("path обязателен")?;
                 match args.get("mode").and_then(Value::as_str).unwrap_or("save") {
@@ -785,7 +810,7 @@ fn resolve_url(base: &str, href: &str) -> String {
     format!("{path}/{href}")
 }
 
-fn html_to_text(html: &str) -> String {
+pub(crate) fn html_to_text(html: &str) -> String {
     let without_scripts = Regex::new(r"(?is)<(script|style)[^>]*>.*?</(script|style)>").unwrap().replace_all(html, " ").to_string();
     let with_breaks = Regex::new(r"(?i)</(p|div|li|tr|h[1-6]|br)[^>]*>|<br\s*/?>").unwrap().replace_all(&without_scripts, "\n").to_string();
     let no_tags = Regex::new(r"<[^>]+>").unwrap().replace_all(&with_breaks, " ").to_string();

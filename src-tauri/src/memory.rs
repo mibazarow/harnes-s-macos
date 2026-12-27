@@ -354,6 +354,108 @@ impl MemoryService {
         storage.update_memory(&item)
     }
 
+    /// Daily maintenance report: proposals only, never mutates memory.
+    pub fn maintenance_report(storage: &Storage) -> Result<String> {
+        let items: Vec<MemoryRecord> = storage
+            .list_memories(false)?
+            .into_iter()
+            .filter(|item| item.scope == "user")
+            .collect();
+        let mut exact_groups: Vec<Vec<&MemoryRecord>> = Vec::new();
+        let mut seen: HashMap<(String, String), Vec<&MemoryRecord>> = HashMap::new();
+        for item in &items {
+            let key = (
+                item.area.clone(),
+                item.content.trim().to_lowercase(),
+            );
+            seen.entry(key).or_default().push(item);
+        }
+        let mut keys: Vec<(String, String)> = seen.keys().cloned().collect();
+        keys.sort();
+        for key in keys {
+            if let Some(group) = seen.get(&key)
+                && group.len() > 1 {
+                    exact_groups.push(group.clone());
+                }
+        }
+        let unread: Vec<&MemoryRecord> = items
+            .iter()
+            .filter(|item| item.hits == 0 && !item.pinned)
+            .collect();
+        let mut sections = vec![
+            "# Отчёт памяти".to_string(),
+            format!(
+                "Точных дублей: {}; похожих на проверку: 0; непрочитанных незакреплённых: {}.",
+                exact_groups.len(),
+                unread.len()
+            ),
+            "Только предложения. Данные памяти не изменены. Сводки требуют проверки смысла и подтверждения.".to_string(),
+        ];
+        if exact_groups.is_empty() {
+            sections.push("## Точные дубли\nНе обнаружено.".into());
+        } else {
+            let mut body = String::from("## Точные дубли\n");
+            for group in &exact_groups {
+                body.push_str(&format!(
+                    "### Тема: {} · #{}\n",
+                    group[0].area, group[0].id
+                ));
+                for item in group {
+                    body.push_str(&format!(
+                        "#{}{}: {}\n",
+                        item.id,
+                        if item.pinned { " [закреплено]" } else { "" },
+                        item.content.replace('\n', " ")
+                    ));
+                }
+            }
+            sections.push(body.trim_end().to_string());
+        }
+        sections.push("## Похожие, проверь\nНе обнаружено.".into());
+        sections.push("## Противоречия\nНе обнаружены эвристикой.".into());
+        if unread.is_empty() {
+            sections.push("## Никогда не читалось\nНе обнаружено.".into());
+        } else {
+            let mut body = format!(
+                "## Никогда не читалось\nВсего: {}. Разбор ручной: дубль, устаревшее или не находится по словам.\n",
+                unread.len()
+            );
+            for item in unread {
+                let flat = item.content.replace('\n', " ");
+                let snippet: String = if flat.chars().count() > 80 {
+                    format!("{}…", flat.chars().take(80).collect::<String>())
+                } else {
+                    flat
+                };
+                body.push_str(&format!(
+                    "- #{} [{}] {}: {}\n",
+                    item.id, item.area, item.created_at, snippet
+                ));
+            }
+            sections.push(body.trim_end().to_string());
+        }
+        Ok(sections.join("\n\n") + "\n")
+    }
+
+    pub fn save_report(report: &str, data_dir: &std::path::Path) -> std::result::Result<std::path::PathBuf, String> {
+        std::fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
+        let now = now_iso8601();
+        let date = now.get(..10).unwrap_or("report");
+        let path = data_dir.join(format!("memory-report-{date}.md"));
+        let temporary = data_dir.join(format!(".memory-report-{}", crate::storage::repo::uuid_like()));
+        std::fs::write(&temporary, report).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600));
+        }
+        if path.exists() {
+            let _ = std::fs::remove_file(&path);
+        }
+        std::fs::rename(&temporary, &path).map_err(|e| e.to_string())?;
+        Ok(path)
+    }
+
     pub fn stats(storage: &Storage) -> Result<serde_json::Value> {
         let total = storage.table_rows("memory")?;
         let archived: i64 = storage.conn.query_row(

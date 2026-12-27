@@ -409,10 +409,21 @@ function expandedCommand(trace: ToolTrace): string {
   return "";
 }
 
-function renderToolStack(tools: ToolTrace[]): string {
+function toolStateHtml(tool: ToolTrace): string {
+  if (tool.running) return `<span class="tool-state live"><span class="pulse"></span>идёт</span>`;
+  if (tool.isError) return `<span class="tool-state bad">ошибка</span>`;
+  return `<span class="tool-state ok">готово</span>`;
+}
+
+function currentTool(tools: ToolTrace[]): ToolTrace | undefined {
+  return tools.find((tool) => tool.running) ?? tools[tools.length - 1];
+}
+
+function renderToolStack(tools: ToolTrace[], animateSwitch = false): string {
   if (tools.length === 0) return "";
   const errors = tools.filter((tool) => tool.isError).length;
   const running = tools.some((tool) => tool.running);
+  const current = currentTool(tools);
   const rows = tools.map((tool) => {
     const open = tool.isError || tool.running;
     const command = expandedCommand(tool);
@@ -423,7 +434,7 @@ function renderToolStack(tools: ToolTrace[]): string {
         <span class="tool-icon">${toolIcon(tool.name)}</span>
         <span class="tool-name">${escapeHtml(tool.name)}</span>
         <span class="tool-summary" title="${escapeHtml(tool.summary)}">${escapeHtml(tool.summary)}</span>
-        ${tool.running ? `<span class="tool-state live"><span class="pulse"></span>идёт</span>` : tool.isError ? `<span class="tool-state bad">ошибка</span>` : `<span class="tool-state ok">готово</span>`}
+        ${toolStateHtml(tool)}
         <span class="tool-caret">▸</span>
       </div>
       <div class="tool-row-body">
@@ -432,13 +443,22 @@ function renderToolStack(tools: ToolTrace[]): string {
       </div>
     </div>`;
   }).join("");
-  return `<div class="tool-stack ${running ? "is-running" : ""} ${errors ? "has-errors" : ""}">
-    <div class="tool-stack-head">
-      <span class="stack-caret">▾</span>
-      <span class="stack-title">${tools.length} ${pluralRu(tools.length, "вызов", "вызова", "вызовов")}</span>
-      ${errors ? `<span class="stack-pill bad">${errors} ${pluralRu(errors, "ошибка", "ошибки", "ошибок")}</span>` : ""}
-      ${running ? `<span class="stack-pill live"><span class="pulse"></span>выполняется</span>` : `<span class="stack-pill ok">готово</span>`}
-    </div>
+  const currentHead = current
+    ? `<div class="tool-stack-head tool-now ${animateSwitch ? "is-switching" : ""} ${current.isError ? "failed" : ""} ${current.running ? "running" : ""}"
+        data-tool-name="${escapeHtml(current.name)}" data-tool-summary="${escapeHtml(current.summary)}"
+        data-tool-key="${escapeHtml(current.key)}"
+        title="Показать все вызовы">
+        <span class="tool-icon">${toolIcon(current.name)}</span>
+        <span class="tool-name">${escapeHtml(current.name)}</span>
+        <span class="tool-summary" title="${escapeHtml(current.summary)}">${escapeHtml(current.summary)}</span>
+        <span class="tool-count">${tools.length} ${pluralRu(tools.length, "вызов", "вызова", "вызовов")}</span>
+        ${errors && !current.isError ? `<span class="stack-pill bad">${errors} ${pluralRu(errors, "ошибка", "ошибки", "ошибок")}</span>` : ""}
+        ${toolStateHtml(current)}
+        <span class="tool-caret">▸</span>
+      </div>`
+    : "";
+  return `<div class="tool-stack collapsed ${running ? "is-running" : ""} ${errors ? "has-errors" : ""}">
+    ${currentHead}
     <div class="tool-rows">${rows}</div>
   </div>`;
 }
@@ -451,7 +471,12 @@ function attachToolHandlers(root: ParentNode): void {
   root.querySelectorAll<HTMLElement>(".tool-stack-head").forEach((head) => {
     head.addEventListener("click", (event) => {
       event.stopPropagation();
-      head.parentElement?.classList.toggle("collapsed");
+      const stack = head.parentElement;
+      if (!stack) return;
+      // Live calls stay a single line; full breakdown opens once the answer is done.
+      if (stack.classList.contains("is-running") || stack.closest("#streaming-msg")) return;
+      stack.classList.toggle("collapsed");
+      head.title = stack.classList.contains("collapsed") ? "Показать все вызовы" : "Свернуть вызовы";
     });
   });
   root.querySelectorAll<HTMLElement>(".tool-row-head").forEach((head) => {
@@ -591,13 +616,28 @@ function flushStreaming(): void {
     streamingDirty.tools = false;
     const slot = body.querySelector<HTMLElement>(".tools-slot");
     if (slot) {
-      const wasCollapsed = Boolean(slot.querySelector(".tool-stack.collapsed"));
+      const oldStack = slot.querySelector<HTMLElement>(".tool-stack");
+      const oldHead = oldStack?.querySelector<HTMLElement>(".tool-now");
+      const wasExpanded = Boolean(oldStack && !oldStack.classList.contains("collapsed"));
+      const oldName = oldHead?.dataset.toolName ?? "";
+      const oldSummary = oldHead?.dataset.toolSummary ?? "";
+      const oldKey = oldHead?.dataset.toolKey ?? "";
       const openKeys = new Set<string>();
       slot.querySelectorAll<HTMLElement>(".tool-row.open").forEach((row) => {
         if (row.dataset.toolKey) openKeys.add(row.dataset.toolKey);
       });
-      slot.innerHTML = renderToolStack(stream.tools);
-      if (wasCollapsed) slot.querySelector(".tool-stack")?.classList.add("collapsed");
+      const next = currentTool(stream.tools);
+      const nextRunning = Boolean(next?.running);
+      const switched = Boolean(oldHead && next && (
+        oldName !== next.name || oldSummary !== next.summary ||
+        (nextRunning && oldKey !== next.key)
+      ));
+      const animateSwitch = Boolean(nextRunning) && (!oldHead || switched);
+      slot.innerHTML = renderToolStack(stream.tools, animateSwitch);
+      const stack = slot.querySelector<HTMLElement>(".tool-stack");
+      // While a call is running the block stays a single line; once the sequence
+      // has finished, keep the expanded list if the person opened it.
+      if (stack && wasExpanded && !nextRunning) stack.classList.remove("collapsed");
       if (openKeys.size > 0) {
         slot.querySelectorAll<HTMLElement>(".tool-row").forEach((row) => {
           if (row.dataset.toolKey && openKeys.has(row.dataset.toolKey)) row.classList.add("open");

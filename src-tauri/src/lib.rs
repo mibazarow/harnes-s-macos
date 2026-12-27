@@ -1,4 +1,5 @@
 pub mod agent;
+pub mod audit;
 pub mod commands;
 pub mod context;
 pub mod embeddings;
@@ -7,6 +8,7 @@ pub mod memory;
 pub mod platform;
 pub mod prompts;
 pub mod safety;
+pub mod scheduler;
 pub mod services;
 pub mod storage;
 pub mod style;
@@ -19,7 +21,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use storage::repo::{MemoryInput, Message, NewMessage, Provider};
+use scheduler::SchedulerService;
+use storage::repo::{MemoryInput, Message, NewMessage, Provider, ScheduleOccurrence, Task};
 use storage::{data_dir, database_path, now_iso8601, Storage, StorageStatus};
 use style::StyleProfile;
 use tools::ToolRegistry;
@@ -354,6 +357,332 @@ async fn abort_chat(state: tauri::State<'_, AppState>) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Clone)]
+struct SchedulerRuntime {
+    storage: Arc<tokio::sync::Mutex<Option<Storage>>>,
+    workspace: Arc<tokio::sync::Mutex<PathBuf>>,
+    data_dir: PathBuf,
+    report_running: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl SchedulerRuntime {
+    fn from_state(state: &AppState) -> Self {
+        Self {
+            storage: state.storage.clone(),
+            workspace: state.workspace.clone(),
+            data_dir: state.data_dir.clone(),
+            report_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    async fn ensure_storage(&self) -> Result<tokio::sync::MutexGuard<'_, Option<Storage>>, String> {
+        let mut guard = self.storage.lock().await;
+        if guard.is_none() {
+            let path = self.data_dir.join("database").join("harness.db");
+            *guard = Some(Storage::open(path).map_err(|error| error.to_string())?);
+        }
+        Ok(guard)
+    }
+}
+
+async fn scheduler_loop(runtime: SchedulerRuntime) {
+    if let Ok(mut guard) = runtime.ensure_storage().await
+        && let Some(storage) = guard.as_mut()
+    {
+        let _ = SchedulerService::bootstrap(storage);
+        let _ = SchedulerService::ensure_memory_report_schedule(storage);
+    }
+    let period = std::time::Duration::from_secs(scheduler::TICK_SECONDS);
+    let start = tokio::time::Instant::now() + period;
+    let mut interval = tokio::time::interval_at(start, period);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        interval.tick().await;
+        run_scheduler_tick(&runtime).await;
+    }
+}
+
+async fn run_scheduler_tick(runtime: &SchedulerRuntime) {
+    let now = now_iso8601();
+    let phase = {
+        let mut guard = match runtime.ensure_storage().await {
+            Ok(guard) => guard,
+            Err(error) => {
+                eprintln!("scheduler: storage: {error}");
+                return;
+            }
+        };
+        let Some(storage) = guard.as_mut() else { return };
+        match SchedulerService::tick_phase(storage, &now) {
+            Ok(phase) => phase,
+            Err(error) => {
+                eprintln!("scheduler tick: {error}");
+                return;
+            }
+        }
+    };
+    for task in phase.memory_reports {
+        spawn_memory_report(runtime.clone(), task);
+    }
+    for occurrence in phase.occurrences {
+        spawn_occurrence(runtime.clone(), occurrence);
+    }
+}
+
+fn spawn_memory_report(runtime: SchedulerRuntime, task: storage::repo::Schedule) {
+    use std::sync::atomic::Ordering;
+    if runtime.report_running.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        let outcome = run_memory_report(&runtime).await;
+        if outcome.is_ok()
+            && let Ok(guard) = runtime.ensure_storage().await
+            && let Some(storage) = guard.as_ref()
+        {
+            let _ = SchedulerService::mark_run(
+                storage,
+                &task,
+                "Отчёт сохранён; память не изменена",
+            );
+        }
+        runtime.report_running.store(false, Ordering::SeqCst);
+    });
+}
+
+async fn run_memory_report(runtime: &SchedulerRuntime) -> Result<(), String> {
+    let report = {
+        let guard = runtime.ensure_storage().await?;
+        let storage = guard.as_ref().ok_or("хранилище недоступно")?;
+        MemoryService::maintenance_report(storage).map_err(|error| error.to_string())?
+    };
+    MemoryService::save_report(&report, &runtime.data_dir)?;
+    Ok(())
+}
+
+fn spawn_occurrence(runtime: SchedulerRuntime, occurrence: ScheduleOccurrence) {
+    tauri::async_runtime::spawn(async move {
+        if let Err(error) = execute_scheduled_occurrence(&runtime, occurrence).await {
+            eprintln!("scheduler occurrence: {error}");
+        }
+    });
+}
+
+async fn execute_scheduled_occurrence(
+    runtime: &SchedulerRuntime,
+    occurrence: ScheduleOccurrence,
+) -> Result<(), String> {
+    if occurrence.kind == "reminder" {
+        let guard = runtime.ensure_storage().await?;
+        let storage = guard.as_ref().ok_or("хранилище недоступно")?;
+        SchedulerService::finish_occurrence(
+            storage,
+            &occurrence.id,
+            "succeeded",
+            None,
+            Some("доставлено"),
+        ).map_err(|error| error.to_string())?;
+        return Ok(());
+    }
+
+    let workspace_path = match occurrence
+        .workspace
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(value) => PathBuf::from(value),
+        None => runtime.workspace.lock().await.clone(),
+    };
+    let task_id = storage::repo::uuid_like();
+    let now = now_iso8601();
+    {
+        let mut guard = runtime.ensure_storage().await?;
+        let storage = guard.as_mut().ok_or("хранилище недоступно")?;
+        let task = Task {
+            id: task_id.clone(),
+            goal: occurrence.prompt.clone(),
+            constraints_json: "[]".into(),
+            workspace: workspace_path.to_string_lossy().into_owned(),
+            status: "running".into(),
+            last_step: None,
+            waiting_for: None,
+            next_step: None,
+            checkpoint: None,
+            run_id: Some(format!("scheduled-{}", occurrence.id)),
+            evidence: None,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            criteria_json: "[]".into(),
+        };
+        if let Err(error) = storage.save_task(task) {
+            let message = format!("задача не создалась: {error}");
+            let _ = SchedulerService::finish_occurrence(
+                storage,
+                &occurrence.id,
+                "failed",
+                Some(&task_id),
+                Some(&message),
+            );
+            return Err(message);
+        }
+        let _ = storage.set_occurrence_task(&occurrence.id, &task_id);
+    }
+
+    let outcome = run_scheduled_agent(runtime, &occurrence, &workspace_path).await;
+    let (status, result) = match outcome {
+        Ok(text) => (
+            "succeeded",
+            if text.trim().is_empty() { "_Пустой ответ._".to_string() } else { text },
+        ),
+        Err(error) => ("failed", error),
+    };
+    let clipped: String = result.chars().take(500).collect();
+    let finished_at = now_iso8601();
+    {
+        let mut guard = runtime.ensure_storage().await?;
+        let storage = guard.as_mut().ok_or("хранилище недоступно")?;
+        if let Ok(Some(mut task)) = storage.get_task(&task_id) {
+            task.status = if status == "succeeded" { "completed" } else { "failed" }.into();
+            task.evidence = Some(clipped.clone());
+            task.updated_at = finished_at;
+            let _ = storage.save_task(task);
+        }
+        SchedulerService::finish_occurrence(
+            storage,
+            &occurrence.id,
+            status,
+            Some(&task_id),
+            Some(&clipped),
+        ).map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+async fn run_scheduled_agent(
+    runtime: &SchedulerRuntime,
+    occurrence: &ScheduleOccurrence,
+    workspace_path: &Path,
+) -> Result<String, String> {
+    let text = occurrence.prompt.trim().to_string();
+    let mut guard = runtime.ensure_storage().await?;
+    let storage = guard.as_mut().ok_or("хранилище недоступно")?;
+    if text.is_empty() {
+        return Err("пустой prompt расписания".into());
+    }
+    let mut settings = AppSettings::load(&runtime.data_dir);
+    storage
+        .add_message(NewMessage { role: "user".into(), text: text.clone(), ..Default::default() })
+        .map_err(|error| error.to_string())?;
+    let providers = storage.list_providers().map_err(|error| error.to_string())?;
+    let Some((provider, model)) = resolve_provider(&providers, &settings.selected_main_model) else {
+        let message = "Не выбрана модель. Открой настройки → Провайдеры и выбери модель.".to_string();
+        let _ = storage.add_message(NewMessage {
+            role: "assistant".into(),
+            text: format!("Ошибка: {message}"),
+            ..Default::default()
+        });
+        return Err(message);
+    };
+
+    let mut system = prompts::SYSTEM_PROMPT.to_string();
+    if let Ok(instructions) = std::fs::read_to_string(workspace_path.join("AGENTS.md")) {
+        let (clipped, omitted) = context::clip_block(&instructions, 6_000);
+        system.push_str(&format!(
+            "\n\n# Project instructions\n{clipped}\n{}",
+            context::omitted_line(omitted)
+        ));
+    }
+    let skills = services::SkillsService::list(&runtime.data_dir);
+    if !skills.is_empty() {
+        system.push_str("\n\n# Skills\n");
+        for skill in skills.iter().take(40) {
+            system.push_str(&format!("- {} — {}\n", skill.name, skill.title));
+        }
+    }
+    if let Ok(memory_block) = MemoryService::for_prompt(storage, !provider.is_local(), 12_000)
+        && !memory_block.is_empty()
+    {
+        system.push_str("\n\n# Память пользователя\n");
+        system.push_str(&memory_block);
+    }
+    let style_block = settings.style.render(360);
+    if !style_block.is_empty() {
+        system.push_str("\n\n");
+        system.push_str(&style_block);
+    }
+    settings.style.analyze_sample(&text);
+    let _ = settings.save(&runtime.data_dir);
+
+    let mut history_messages = storage.list_messages(60).map_err(|error| error.to_string())?;
+    history_messages.reverse();
+    let mut history = vec![ProviderMessage::new(Role::System, system)];
+    for message in history_messages {
+        match message.role.as_str() {
+            "user" => history.push(ProviderMessage::new(Role::User, message.text)),
+            "assistant" if !message.text.is_empty() => {
+                history.push(ProviderMessage::new(Role::Assistant, message.text))
+            }
+            _ => {}
+        }
+    }
+    let mut registry = ToolRegistry::new(workspace_path.to_path_buf(), runtime.data_dir.clone());
+    registry.embedder = Some(embeddings::default_embedder());
+    let mut full_text = String::new();
+    let mut reasoning = String::new();
+    let mut tool_events: Vec<Value> = Vec::new();
+    let cache_key = format!("scheduled-{}", occurrence.id);
+    let running = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let result = {
+        let mut agent = AgentLoop::new(provider.clone(), &model, &mut registry, storage);
+        agent.cache_key = Some(cache_key.clone());
+        agent.running = Some(running);
+        agent.run(history, |event| {
+            match &event {
+                AgentEvent::StepStarted { step } => {
+                    if *step > 0 {
+                        agent::ensure_paragraph_break(&mut full_text);
+                        agent::ensure_paragraph_break(&mut reasoning);
+                    }
+                }
+                AgentEvent::Delta { text } => full_text.push_str(text),
+                AgentEvent::Reasoning { text } => reasoning.push_str(text),
+                AgentEvent::ToolStarted { .. } | AgentEvent::ToolFinished { .. } => {
+                    tool_events.push(serde_json::to_value(&event).unwrap_or(Value::Null));
+                }
+                _ => {}
+            }
+        }).await.map_err(|error| error.to_string())
+    };
+    let assistant_text = if full_text.trim().is_empty() {
+        match &result {
+            Ok(()) => "_Пустой ответ._".to_string(),
+            Err(error) => format!("Ошибка: {error}"),
+        }
+    } else {
+        full_text
+    };
+    let assistant = storage.add_message(NewMessage {
+        role: "assistant".into(),
+        text: assistant_text.clone(),
+        reasoning: if reasoning.is_empty() { None } else { Some(reasoning) },
+        run_id: Some(cache_key),
+        ..Default::default()
+    }).map_err(|error| error.to_string())?;
+    if !tool_events.is_empty() {
+        let raw = serde_json::to_string(&tool_events).unwrap_or_else(|_| "[]".into());
+        let _ = storage.conn.execute(
+            "UPDATE messages SET tools = ?1 WHERE id = ?2",
+            rusqlite::params![raw, assistant.id],
+        );
+    }
+    let _ = CompactionService::load_checkpoint(storage);
+    match result {
+        Ok(()) => Ok(assistant_text),
+        Err(error) => Err(error),
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct ChatRequest {
     text: String,
@@ -565,8 +894,16 @@ impl ProviderExt for Provider {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let state = AppState::new();
+    let scheduler_runtime = SchedulerRuntime::from_state(&state);
     tauri::Builder::default()
         .manage(state)
+        .setup(move |_app| {
+            let runtime = scheduler_runtime.clone();
+            tauri::async_runtime::spawn(async move {
+                scheduler_loop(runtime).await;
+            });
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             storage_status,
             list_providers,
@@ -596,6 +933,146 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod scheduler_execution_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn mock_provider_server() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buffer = Vec::new();
+                    let mut temp = [0u8; 4096];
+                    let header_end;
+                    loop {
+                        let n = stream.read(&mut temp).await.unwrap_or(0);
+                        if n == 0 { return; }
+                        buffer.extend_from_slice(&temp[..n]);
+                        if let Some(pos) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = pos + 4;
+                            break;
+                        }
+                    }
+                    let headers = String::from_utf8_lossy(&buffer[..header_end]).to_string();
+                    let content_length: usize = headers.lines()
+                        .find_map(|line| {
+                            line.to_lowercase()
+                                .strip_prefix("content-length:")
+                                .and_then(|value| value.trim().parse().ok())
+                        })
+                        .unwrap_or(0);
+                    while buffer.len() < header_end + content_length {
+                        let n = stream.read(&mut temp).await.unwrap_or(0);
+                        if n == 0 { break; }
+                        buffer.extend_from_slice(&temp[..n]);
+                    }
+                    let payload = concat!(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"готово\"}}]}\n\n",
+                        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(payload.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        format!("http://127.0.0.1:{port}/v1")
+    }
+
+    fn runtime_with(storage: Storage, dir: &std::path::Path) -> SchedulerRuntime {
+        SchedulerRuntime {
+            storage: Arc::new(tokio::sync::Mutex::new(Some(storage))),
+            workspace: Arc::new(tokio::sync::Mutex::new(dir.to_path_buf())),
+            data_dir: dir.join("data"),
+            report_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    fn due_occurrence(storage: &mut Storage, kind: &str, prompt: &str) -> ScheduleOccurrence {
+        let now = now_iso8601();
+        let past = storage::iso8601_from_epoch(storage::now_epoch_seconds() - 60);
+        let task = SchedulerService::add(
+            storage,
+            storage::repo::ScheduleInput {
+                title: "scheduled".into(),
+                prompt: prompt.into(),
+                interval_minutes: 0,
+                next_run_at: String::new(),
+                fires_at: Some(storage::iso8601_from_epoch(storage::now_epoch_seconds() + 3600)),
+                kind: kind.into(),
+                workspace: None,
+                missed_policy: "skip".into(),
+            },
+        ).unwrap();
+        storage.conn.execute(
+            "UPDATE schedules SET next_run_at = ?1, fires_at = ?1 WHERE id = ?2",
+            rusqlite::params![past, task.id],
+        ).unwrap();
+        let phase = SchedulerService::tick_phase(storage, &now).unwrap();
+        phase.occurrences.into_iter().next().expect("due occurrence")
+    }
+
+    #[tokio::test]
+    async fn scheduled_action_creates_task_runs_agent_and_marks_succeeded() {
+        let base_url = mock_provider_server().await;
+        let mut storage = Storage::open_in_memory().unwrap();
+        let mut provider = Provider::new("Stub", &base_url);
+        provider.models_json = Some(r#"["m"]"#.into());
+        provider.default_model = Some("m".into());
+        storage.save_provider(provider).unwrap();
+        let occurrence = due_occurrence(&mut storage, "action", "Сделай отчёт");
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = runtime_with(storage, dir.path());
+
+        execute_scheduled_occurrence(&runtime, occurrence.clone()).await.unwrap();
+
+        let guard = runtime.storage.lock().await;
+        let storage = guard.as_ref().unwrap();
+        let occurrences = SchedulerService::occurrences(storage, None, 10).unwrap();
+        assert_eq!(occurrences[0].status, "succeeded");
+        assert_eq!(occurrences[0].result.as_deref(), Some("готово"));
+        assert!(occurrences[0].finished_at.is_some());
+        let task_id = occurrences[0].task_id.clone().expect("task_id on occurrence");
+        let task = storage.get_task(&task_id).unwrap().expect("task row");
+        assert_eq!(task.status, "completed");
+        assert_eq!(task.goal, "Сделай отчёт");
+        let messages = storage.list_messages(10).unwrap();
+        assert!(messages.iter().any(|message| message.role == "assistant" && message.text == "готово"));
+    }
+
+    #[tokio::test]
+    async fn scheduled_failure_marks_failed_and_does_not_stop_next_occurrence() {
+        let mut storage = Storage::open_in_memory().unwrap();
+        let failed = due_occurrence(&mut storage, "action", "Без провайдера");
+        let reminder = due_occurrence(&mut storage, "reminder", "Напомнить");
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = runtime_with(storage, dir.path());
+
+        execute_scheduled_occurrence(&runtime, failed).await.unwrap();
+        execute_scheduled_occurrence(&runtime, reminder).await.unwrap();
+
+        let guard = runtime.storage.lock().await;
+        let storage = guard.as_ref().unwrap();
+        let occurrences = SchedulerService::occurrences(storage, None, 10).unwrap();
+        let failed_row = occurrences.iter().find(|item| item.kind == "action").unwrap();
+        let reminder_row = occurrences.iter().find(|item| item.kind == "reminder").unwrap();
+        assert_eq!(failed_row.status, "failed");
+        assert!(failed_row.task_id.is_some());
+        assert!(failed_row.result.as_deref().unwrap_or("").contains("модель"));
+        assert_eq!(reminder_row.status, "succeeded");
+        assert_eq!(reminder_row.result.as_deref(), Some("доставлено"));
+    }
 }
 
 
