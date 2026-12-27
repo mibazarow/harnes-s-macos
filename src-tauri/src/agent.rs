@@ -6,10 +6,9 @@ use crate::compaction::{
     apply_prefix_summary, estimate_messages_tokens, safe_prefix_cut, shake_tool_outputs,
     summarize_prefix, ShakeConfig,
 };
-use crate::context::{catalog_tokens, json_tokens, tokens_in, ContextComposer, ToolSchema};
+use crate::context::{tokens_in, ContextComposer, ToolSchema};
 use crate::llm::{ProviderClient, ProviderError, ProviderEvent, ProviderMessage, Role, ToolCall};
 use crate::models::ModelChoice;
-use crate::rules::{self, RuleMatch, RuleSet};
 use crate::safety::{irreversible_refusal, LoopGuard, NoAttemptGuard, RepetitionGuard, UntrustedContent};
 use crate::storage::repo::Provider;
 use crate::storage::Storage;
@@ -25,7 +24,6 @@ pub const RUN_OUTPUT_STUB: &str = "[вывод этого вызова не по
 pub const STREAM_CONTINUE_MAX: usize = 3;
 pub const STREAM_RETRY_MAX: usize = 4;
 pub const EMPTY_RETRY_MAX: usize = 2;
-pub const MAX_RULE_INTERRUPTS: usize = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "camelCase")]
@@ -33,8 +31,8 @@ pub enum AgentEvent {
     StepStarted { step: usize },
     Delta { text: String },
     Reasoning { text: String },
-    /// Rolls back the tail of the currently streamed attempt after a retry or a
-    /// stream-rule interruption, so the next attempt is not duplicated in the UI.
+    /// Rolls back the tail of the currently streamed attempt after a retry, so
+    /// the next attempt is not duplicated in the UI.
     Retract { text_chars: usize, reasoning_chars: usize },
     ToolStarted { name: String, summary: String },
     ToolFinished {
@@ -66,8 +64,6 @@ pub struct AgentLoop<'a> {
     pub running: Option<Arc<AtomicBool>>,
     /// Remaining provider/model fallbacks for this turn.
     pub fallback_candidates: Vec<ModelChoice>,
-    /// Stream rules (TTSR) loaded from config and workspace.
-    pub rules: RuleSet,
     /// Context window for mid-turn maintenance; 0 disables it.
     pub context_window: i64,
     pub compaction_threshold_percent: f64,
@@ -93,7 +89,6 @@ impl<'a> AgentLoop<'a> {
             cache_key: None,
             running: None,
             fallback_candidates: Vec::new(),
-            rules: RuleSet::default(),
             context_window: 0,
             compaction_threshold_percent: 85.0,
             summary_candidates: Vec::new(),
@@ -214,22 +209,6 @@ impl<'a> AgentLoop<'a> {
         }
     }
 
-    pub fn estimate_tokens(messages: &[ProviderMessage], schemas: &[ToolSchema]) -> usize {
-        let mut total = 0usize;
-        for message in messages {
-            match message.role {
-                Role::Tool => total += crate::context::tool_result_tokens(&message.content, "call_01234567"),
-                _ => {
-                    total += json_tokens(&message.content);
-                    for call in &message.tool_calls {
-                        total += crate::context::tool_call_tokens(&call.name, &call.arguments, &call.id);
-                    }
-                }
-            }
-        }
-        total + catalog_tokens(schemas)
-    }
-
     pub fn is_truncation(reason: &str) -> bool {
         ["length", "max_tokens", "content_filter"].contains(&reason.to_lowercase().as_str())
     }
@@ -279,7 +258,6 @@ impl<'a> AgentLoop<'a> {
         let mut calls_since_todo_update = 0usize;
         let mut corrected = false;
         let mut tool_calls_in_run = 0usize;
-        let mut rules = std::mem::take(&mut self.rules);
 
         loop {
             if self.is_aborted() {
@@ -288,15 +266,11 @@ impl<'a> AgentLoop<'a> {
             }
             self.maintain_context(&mut messages, schemas, &mut emit).await;
             emit(AgentEvent::StepStarted { step });
-            rules.set_step(step);
             let mut length_retry_used = false;
             let mut empty_retries = 0usize;
             let mut turn_retries = 0usize;
             let mut continuation_attempts = 0usize;
-            let mut rule_interrupts = 0usize;
             let mut prior_text = String::new();
-            let mut prior_reasoning = String::new();
-            let mut step_reminders: Vec<String> = Vec::new();
 
             let (streamed_text, final_attempt_text, calls, finish_reason, repetition_stopped) = loop {
                 let suppress_reasoning = length_retry_used;
@@ -305,51 +279,37 @@ impl<'a> AgentLoop<'a> {
                 let mut attempt_calls: Vec<ToolCall> = Vec::new();
                 let mut attempt_finish: Option<String> = None;
                 let mut attempt_repetition = false;
-                let mut attempt_rule: Option<RuleMatch> = None;
                 let mut last_text_check = 0usize;
                 let mut last_reasoning_check = 0usize;
-                let local_stop = Arc::new(AtomicBool::new(false));
-                let rules_active = rule_interrupts < MAX_RULE_INTERRUPTS;
-                let local_stop_cb = local_stop.clone();
                 let result = self.client.stream_cancellable_ex(
                     &self.provider, &self.model, &messages, schemas,
-                    self.cache_key.as_deref(), self.running.clone(), Some(local_stop.clone()),
+                    self.cache_key.as_deref(), self.running.clone(), None,
                     |event| match event {
                         ProviderEvent::Delta(text) => {
-                            if attempt_repetition || attempt_rule.is_some() {
+                            if attempt_repetition {
                                 return;
                             }
                             attempt_text.push_str(&text);
                             emit(AgentEvent::Delta { text: text.clone() });
-                            if attempt_text.len().saturating_sub(last_text_check) >= 80 {
+                            if attempt_text.len().saturating_sub(last_text_check) >= 250 {
                                 last_text_check = attempt_text.len();
                                 if RepetitionGuard::is_looping(&attempt_text) {
                                     attempt_repetition = true;
-                                } else if rules_active
-                                    && let Some(found) = rules.check_text(&attempt_text)
-                                {
-                                    attempt_rule = Some(found);
-                                    local_stop_cb.store(true, Ordering::SeqCst);
                                 }
                             }
                         }
                         ProviderEvent::Reasoning(text) => {
-                            if attempt_repetition || attempt_rule.is_some() {
+                            if attempt_repetition {
                                 return;
                             }
                             attempt_reasoning.push_str(&text);
                             if !suppress_reasoning {
                                 emit(AgentEvent::Reasoning { text: text.clone() });
                             }
-                            if attempt_reasoning.len().saturating_sub(last_reasoning_check) >= 120 {
+                            if attempt_reasoning.len().saturating_sub(last_reasoning_check) >= 400 {
                                 last_reasoning_check = attempt_reasoning.len();
                                 if RepetitionGuard::is_looping(&attempt_reasoning) {
                                     attempt_repetition = true;
-                                } else if rules_active
-                                    && let Some(found) = rules.check_thinking(&attempt_reasoning)
-                                {
-                                    attempt_rule = Some(found);
-                                    local_stop_cb.store(true, Ordering::SeqCst);
                                 }
                             }
                         }
@@ -366,27 +326,13 @@ impl<'a> AgentLoop<'a> {
                     emit(AgentEvent::Completed);
                     return Ok(());
                 }
-                if local_stop.load(Ordering::SeqCst)
-                    && let Some(found) = attempt_rule.take()
-                {
-                    let text_chars = attempt_text.chars().count();
-                    let reasoning_chars = if suppress_reasoning { 0 } else { attempt_reasoning.chars().count() };
-                    if text_chars > 0 || reasoning_chars > 0 {
-                        emit(AgentEvent::Retract { text_chars, reasoning_chars });
-                    }
-                    messages.push(ProviderMessage::new(Role::System, rules::interrupt_notice(&found)));
-                    rule_interrupts += 1;
-                    continue;
-                }
                 if let Err(error) = result {
                     let committed_text = !attempt_text.trim().is_empty();
                     let retryable = error.is_retryable();
                     if retryable && committed_text && continuation_attempts < STREAM_CONTINUE_MAX {
                         continuation_attempts += 1;
                         let partial_text = std::mem::take(&mut attempt_text);
-                        let partial_reasoning = std::mem::take(&mut attempt_reasoning);
                         prior_text.push_str(&partial_text);
-                        prior_reasoning.push_str(&partial_reasoning);
                         messages.push(ProviderMessage::assistant(partial_text, vec![]));
                         messages.push(ProviderMessage::new(
                             Role::System,
@@ -424,9 +370,7 @@ impl<'a> AgentLoop<'a> {
                         if committed_text {
                             continuation_attempts += 1;
                             let partial_text = std::mem::take(&mut attempt_text);
-                            let partial_reasoning = std::mem::take(&mut attempt_reasoning);
                             prior_text.push_str(&partial_text);
-                            prior_reasoning.push_str(&partial_reasoning);
                             messages.push(ProviderMessage::assistant(partial_text, vec![]));
                             messages.push(ProviderMessage::new(
                                 Role::System,
@@ -453,24 +397,6 @@ impl<'a> AgentLoop<'a> {
                 if attempt_repetition {
                     emit(AgentEvent::Completed);
                     return Ok(());
-                }
-                // Final check for rules whose condition only matched at the end.
-                if let Some(found) = rules.check_text(&attempt_text)
-                    .or_else(|| rules.check_thinking(&attempt_reasoning))
-                {
-                    if found.interrupt && rule_interrupts < MAX_RULE_INTERRUPTS {
-                        let text_chars = attempt_text.chars().count();
-                        let reasoning_chars = if suppress_reasoning { 0 } else { attempt_reasoning.chars().count() };
-                        if text_chars > 0 || reasoning_chars > 0 {
-                            emit(AgentEvent::Retract { text_chars, reasoning_chars });
-                        }
-                        messages.push(ProviderMessage::new(Role::System, rules::interrupt_notice(&found)));
-                        rule_interrupts += 1;
-                        continue;
-                    }
-                    if !found.interrupt {
-                        step_reminders.push(rules::reminder_notice(&found));
-                    }
                 }
                 let reason_lower = attempt_finish.as_deref().unwrap_or("").to_lowercase();
                 if !length_retry_used
@@ -499,34 +425,7 @@ impl<'a> AgentLoop<'a> {
                     }
                     continue;
                 }
-                let mut interrupt_rule: Option<RuleMatch> = None;
-                let mut tool_reminders: Vec<String> = Vec::new();
-                for call in &attempt_calls {
-                    if let Some(found) = rules.check_tool(call) {
-                        if found.interrupt && rule_interrupts < MAX_RULE_INTERRUPTS {
-                            if interrupt_rule.is_none() {
-                                interrupt_rule = Some(found);
-                            }
-                        } else if !found.interrupt {
-                            tool_reminders.push(rules::reminder_notice(&found));
-                        }
-                    }
-                }
-                if let Some(found) = interrupt_rule {
-                    let text_chars = attempt_text.chars().count();
-                    let reasoning_chars = if suppress_reasoning { 0 } else { attempt_reasoning.chars().count() };
-                    if text_chars > 0 || reasoning_chars > 0 {
-                        emit(AgentEvent::Retract { text_chars, reasoning_chars });
-                    }
-                    messages.push(ProviderMessage::new(Role::System, rules::interrupt_notice(&found)));
-                    rule_interrupts += 1;
-                    continue;
-                }
-                rules::dedup_notices(&mut tool_reminders);
-                step_reminders.extend(tool_reminders);
                 let combined_text = format!("{prior_text}{attempt_text}");
-                let combined_reasoning = format!("{prior_reasoning}{attempt_reasoning}");
-                let _ = combined_reasoning;
                 break (
                     combined_text,
                     attempt_text,
@@ -620,10 +519,6 @@ impl<'a> AgentLoop<'a> {
                     image_path: image_path(&result.output),
                 });
                 messages.push(ProviderMessage::tool(guarded, &call.id));
-            }
-            // Trusted rule reminders collected for these tool calls.
-            for reminder in step_reminders.drain(..) {
-                messages.push(ProviderMessage::new(Role::System, reminder));
             }
             if todo_update_failed {
                 messages.push(ProviderMessage::new(
@@ -810,42 +705,4 @@ impl CompactionService {
         Ok(())
     }
 
-    pub fn load_summarized_up_to(storage: &Storage) -> Result<i64, String> {
-        storage.conn.query_row("SELECT summarized_up_to FROM chat_state WHERE id = 1", [], |row| row.get(0))
-            .map_err(|e| e.to_string())
-    }
-
-    pub fn summarizable(messages: &[crate::context::ContextMessage]) -> Vec<crate::context::ContextMessage> {
-        messages.iter().filter(|message| {
-            if message.role == "assistant" { !message.text.is_empty() || !message.extra.is_empty() } else { true }
-        }).cloned().collect()
-    }
-
-    pub fn batches(messages: &[crate::context::ContextMessage], budget: usize) -> Vec<Vec<crate::context::ContextMessage>> {
-        let mut result = Vec::new();
-        let mut current = Vec::new();
-        let mut used = 0usize;
-        for message in messages {
-            let cost = message.tokens.min(1_400) + 8;
-            if !current.is_empty() && used + cost > budget {
-                result.push(std::mem::take(&mut current));
-                used = 0;
-            }
-            current.push(message.clone());
-            used += cost;
-        }
-        if !current.is_empty() { result.push(current); }
-        result
-    }
-
-    pub fn prompt_for_batch(previous: &str, messages: &[crate::context::ContextMessage]) -> String {
-        let transcript = messages.iter().map(|message| {
-            format!("[{}] {}: {}", message.id, message.role, message.text)
-        }).collect::<Vec<_>>().join("\n");
-        format!(
-            "Ты сжимаешь историю разговора в фактическое саммари по семи разделам: цель, требования, решения, состояние, следующий шаг, важные файлы, контекст. Не выдумывай и не теряй решения.\n\nПредыдущее саммари:\n{previous}\n\nНовые сообщения:\n{transcript}"
-        )
-    }
 }
-
-pub fn prompt_tokens(text: &str) -> usize { tokens_in(text) }

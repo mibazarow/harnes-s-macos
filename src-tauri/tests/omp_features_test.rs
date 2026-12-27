@@ -2,7 +2,6 @@ use harness_tauri_lib::agent::{AgentEvent, AgentLoop};
 use harness_tauri_lib::llm::{ProviderClient, ProviderMessage, Role, ToolCall};
 use harness_tauri_lib::memory;
 use harness_tauri_lib::models::ModelChoice;
-use harness_tauri_lib::rules::RuleSet;
 use harness_tauri_lib::storage::repo::{NewMessage, Provider, INTERRUPTED_MESSAGE_WARNING};
 use harness_tauri_lib::storage::Storage;
 use harness_tauri_lib::tools::{AskBridge, ToolRegistry, ToolResult};
@@ -240,63 +239,6 @@ async fn fallback_provider_takes_turn_after_primary_failure() {
 }
 
 #[tokio::test]
-async fn tsr_rule_interrupts_answer_retracts_text_and_injects_rule() {
-    let server = start_mock(vec![text_sse("Box::leak"), text_sse("Arc<str>")]).await;
-    let dir = tempfile::tempdir().unwrap();
-    let mut registry = ToolRegistry::new(dir.path().to_path_buf(), dir.path().join("data"));
-    registry.embedder = None;
-    let mut storage = Storage::open_in_memory().unwrap();
-    let mut agent = AgentLoop::new(provider("p", &server.base_url, "m"), "m", &mut registry, &mut storage);
-    agent.client = quick_client();
-    agent.rules = RuleSet::from_markdown(&[(
-        "no-leak",
-        "---\ncondition: Box::leak\n---\nНе используй Box::leak в продакшене.",
-    )])
-    .unwrap();
-    let mut events: Vec<AgentEvent> = Vec::new();
-    agent
-        .run(vec![ProviderMessage::new(Role::User, "hi")], |event| events.push(event))
-        .await
-        .unwrap();
-    let bodies = server.bodies.lock().await;
-    assert_eq!(bodies.len(), 2);
-    assert!(bodies[1].contains("system-interrupt"), "{}", bodies[1]);
-    assert!(bodies[1].contains("Не используй Box::leak"));
-    assert!(events.iter().any(|event| matches!(event, AgentEvent::Retract { text_chars, .. } if *text_chars == 9)));
-    assert!(events.iter().any(|event| matches!(event, AgentEvent::Delta { text } if text == "Arc<str>")));
-}
-
-#[tokio::test]
-async fn non_interrupting_tool_rule_adds_reminder_for_next_step() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("note.txt"), "hello\n").unwrap();
-    let server = start_mock(vec![
-        tool_sse(0, "fs_read", r#"{"path":"note.txt"}"#),
-        text_sse("готово"),
-    ]).await;
-    let mut registry = ToolRegistry::new(dir.path().to_path_buf(), dir.path().join("data"));
-    registry.embedder = None;
-    let mut storage = Storage::open_in_memory().unwrap();
-    let mut agent = AgentLoop::new(provider("p", &server.base_url, "m"), "m", &mut registry, &mut storage);
-    agent.client = quick_client();
-    agent.rules = RuleSet::from_markdown(&[(
-        "note-rule",
-        "---\ncondition: note\\.txt\nscope: tool:fs_read\ninterruptMode: never\n---\nСпрашивай перед чтением note.txt.",
-    )])
-    .unwrap();
-    let mut events: Vec<AgentEvent> = Vec::new();
-    agent
-        .run(vec![ProviderMessage::new(Role::User, "hi")], |event| events.push(event))
-        .await
-        .unwrap();
-    let bodies = server.bodies.lock().await;
-    assert_eq!(bodies.len(), 2);
-    assert!(bodies[1].contains("system-reminder"), "{}", bodies[1]);
-    assert!(bodies[1].contains("Спрашивай перед чтением"));
-    assert!(events.iter().any(|event| matches!(event, AgentEvent::ToolFinished { is_error, .. } if !*is_error)));
-}
-
-#[tokio::test]
 async fn failed_todo_update_adds_retry_reminder() {
     let server = start_mock(vec![
         tool_sse(0, "todowrite", r#"{"complete":[]}"#),
@@ -430,12 +372,6 @@ async fn learn_tool_saves_lesson_and_managed_skill_and_project_skills_are_found(
         "---\nname: Project Skill\n---\nProject skill body",
     )
     .unwrap();
-    std::fs::create_dir_all(workspace.join(".agents/rules")).unwrap();
-    std::fs::write(
-        workspace.join(".agents/rules/style.md"),
-        "---\nalwaysApply: true\n---\nПиши по-русски.",
-    )
-    .unwrap();
     let mut storage = Storage::open_in_memory().unwrap();
     let mut registry = ToolRegistry::new(workspace.clone(), data_dir.clone());
     registry.embedder = None;
@@ -488,8 +424,6 @@ async fn learn_tool_saves_lesson_and_managed_skill_and_project_skills_are_found(
         .await;
     assert!(!read.is_error, "{}", read.output);
     assert!(read.output.contains("Project skill body"));
-    let rules = RuleSet::load(&data_dir, &workspace);
-    assert!(rules.prompt_block().contains("Пиши по-русски."));
 }
 
 #[tokio::test]

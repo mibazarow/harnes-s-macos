@@ -15,7 +15,7 @@ use crate::llm::ToolCall;
 use crate::memory::{MemoryService, SearchFilter};
 use crate::platform;
 use crate::storage::repo::{
-    resolve_version_file, Artifact, FileVersion, MemoryInput, NewAction, NewMessage, ScheduleInput,
+    resolve_version_file, FileVersion, MemoryInput, NewAction, ScheduleInput,
 };
 use crate::storage::Storage;
 use catalog::{Exposure, ToolDef, DEFINITIONS};
@@ -2274,11 +2274,6 @@ fn urlencode(text: &str) -> String {
     }).collect()
 }
 
-/// Adds the artifact helper used by UI/tests without duplicating SQL.
-pub fn record_artifact(storage: &Storage, artifact: Artifact) -> Result<Artifact, String> {
-    storage.add_artifact(artifact).map_err(|e| e.to_string())
-}
-
 // ---------- fs_read selectors, structural summary and content anchors ----------
 
 pub fn anchor_tag(bytes: &[u8]) -> String {
@@ -2572,11 +2567,6 @@ fn structural_summary(display_path: &str, lines: &[&str], tag: &str) -> Option<S
         ));
     }
     Some(out.join("\n"))
-}
-
-/// Unused import guard for NewMessage (kept for future transcript ingestion tests).
-pub fn message_role(role: &str) -> NewMessage {
-    NewMessage { role: role.into(), ..Default::default() }
 }
 
 #[cfg(test)]

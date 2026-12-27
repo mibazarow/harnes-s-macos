@@ -17,7 +17,6 @@ pub const PROTECT_RECENT_TOKENS: usize = 40_000;
 pub const MIN_SAVINGS_TOKENS: usize = 20_000;
 pub const MIN_ITEM_TOKENS: usize = 50;
 pub const SUMMARY_MAX_CHARS: usize = 12_000;
-pub const AUTO_CONTINUE_PROMPT: &str = "Продолжи выполнение последней просьбы пользователя. Сверься с сохранёнными последними сообщениями: если новый запрос отменяет старые планы из сводки, следуй новому. Если работа уже завершена, коротко скажи это и не придумывай новую.";
 
 #[derive(Debug, Clone)]
 pub struct ShakeConfig {
@@ -101,7 +100,7 @@ fn spill_tool_output(
     Ok(id)
 }
 
-pub fn artifact_placeholder(id: &str, tokens: usize) -> String {
+fn artifact_placeholder(id: &str, tokens: usize) -> String {
     format!(
         "[Вывод инструмента сохранён: local://{id} ({tokens} токенов). Полные данные доступны через artifact_read с id=\"{id}\".]"
     )
@@ -230,7 +229,7 @@ fn clip(text: &str, limit: usize) -> String {
     clipped
 }
 
-pub fn transcript_for_summary(messages: &[ProviderMessage]) -> String {
+fn transcript_for_summary(messages: &[ProviderMessage]) -> String {
     let mut out = Vec::new();
     for message in messages {
         match message.role {
@@ -330,7 +329,7 @@ pub fn file_operations_block(messages: &[ProviderMessage]) -> String {
     format!("<files>\n{}\n</files>", lines.join("\n"))
 }
 
-pub fn summary_messages(messages: &[ProviderMessage], previous_summary: &str) -> Vec<ProviderMessage> {
+fn summary_messages(messages: &[ProviderMessage], previous_summary: &str) -> Vec<ProviderMessage> {
     let transcript = transcript_for_summary(messages);
     let files = file_operations_block(messages);
     let mut system = String::from(
@@ -481,16 +480,16 @@ mod tests {
     }
 
     #[test]
-    fn apply_summary_keeps_rule_system_injection() {
+    fn apply_summary_keeps_system_injection() {
         let mut messages = vec![
             ProviderMessage::new(Role::System, "main"),
             ProviderMessage::new(Role::User, "old"),
-            ProviderMessage::new(Role::System, "<system-interrupt>rule</system-interrupt>"),
+            ProviderMessage::new(Role::System, "<system-injection>note</system-injection>"),
             ProviderMessage::new(Role::Assistant, "tail"),
         ];
         apply_prefix_summary(&mut messages, 3, "кратко");
         assert!(messages[1].content.contains("кратко"));
-        assert!(messages.iter().any(|message| message.content.contains("system-interrupt")));
+        assert!(messages.iter().any(|message| message.content.contains("system-injection")));
         assert!(messages.last().unwrap().content.contains("tail"));
     }
 

@@ -9,7 +9,6 @@ pub mod memory;
 pub mod models;
 pub mod platform;
 pub mod prompts;
-pub mod rules;
 pub mod safety;
 pub mod scheduler;
 pub mod services;
@@ -252,6 +251,26 @@ fn append_project_context(system: &mut String, workspace: &Path, data_dir: &Path
     }
 }
 
+fn context_message_from_row(message: &Message) -> Option<context::ContextMessage> {
+    match message.role.as_str() {
+        "user" => Some(context::ContextMessage::new(message.id, "user", &message.text, "")),
+        "assistant" if !message.text.is_empty() => {
+            Some(context::ContextMessage::new(message.id, "assistant", &message.text, ""))
+        }
+        _ => None,
+    }
+}
+
+fn provider_message_from_context(message: &context::ContextMessage) -> Option<ProviderMessage> {
+    match message.role.as_str() {
+        "user" => Some(ProviderMessage::new(Role::User, message.text.clone())),
+        "assistant" if !message.text.is_empty() => {
+            Some(ProviderMessage::new(Role::Assistant, message.text.clone()))
+        }
+        _ => None,
+    }
+}
+
 /// Summarizes the portion of history that the context composer would drop,
 /// updating the durable checkpoint before the next request is built.
 async fn maybe_compact_history(
@@ -269,13 +288,7 @@ async fn maybe_compact_history(
     let context_messages: Vec<context::ContextMessage> = history_messages
         .iter()
         .filter(|message| message.id > boundary)
-        .filter_map(|message| match message.role.as_str() {
-            "user" => Some(context::ContextMessage::new(message.id, "user", &message.text, "")),
-            "assistant" if !message.text.is_empty() => {
-                Some(context::ContextMessage::new(message.id, "assistant", &message.text, ""))
-            }
-            _ => None,
-        })
+        .filter_map(context_message_from_row)
         .collect();
     if context_messages.len() < 2 {
         return Ok(());
@@ -299,13 +312,7 @@ async fn maybe_compact_history(
     let compacted_messages: Vec<ProviderMessage> = plan
         .compacted
         .iter()
-        .filter_map(|message| match message.role.as_str() {
-            "user" => Some(ProviderMessage::new(Role::User, message.text.clone())),
-            "assistant" if !message.text.is_empty() => {
-                Some(ProviderMessage::new(Role::Assistant, message.text.clone()))
-            }
-            _ => None,
-        })
+        .filter_map(provider_message_from_context)
         .collect();
     if compacted_messages.is_empty() {
         return Ok(());
@@ -466,13 +473,7 @@ fn build_provider_history(
         .unwrap_or(0);
     let context_messages: Vec<context::ContextMessage> = history_messages
         .iter()
-        .filter_map(|message| match message.role.as_str() {
-            "user" => Some(context::ContextMessage::new(message.id, "user", &message.text, "")),
-            "assistant" if !message.text.is_empty() => {
-                Some(context::ContextMessage::new(message.id, "assistant", &message.text, ""))
-            }
-            _ => None,
-        })
+        .filter_map(context_message_from_row)
         .collect();
     let plan = context::ContextComposer::default().plan(
         system,
@@ -492,12 +493,8 @@ fn build_provider_history(
     }
     let mut history = vec![ProviderMessage::new(Role::System, full_system)];
     for message in plan.included {
-        match message.role.as_str() {
-            "user" => history.push(ProviderMessage::new(Role::User, message.text)),
-            "assistant" if !message.text.is_empty() => {
-                history.push(ProviderMessage::new(Role::Assistant, message.text))
-            }
-            _ => {}
+        if let Some(converted) = provider_message_from_context(&message) {
+            history.push(converted);
         }
     }
     Ok(history)
@@ -1127,8 +1124,6 @@ async fn run_scheduled_agent(
         system.push_str("\n\n# Память пользователя\n");
         system.push_str(&memory_block);
     }
-    let rules = rules::RuleSet::load(&runtime.data_dir, workspace_path);
-    system.push_str(&rules.prompt_block());
     append_prompt_settings(&mut system, &settings);
     let todo_carried_over = append_todo_prompt(&mut system, storage);
     settings.style.analyze_sample(&text);
@@ -1162,7 +1157,6 @@ async fn run_scheduled_agent(
         agent.cache_key = Some(cache_key.clone());
         agent.running = Some(running);
         agent.fallback_candidates = fallback_candidates;
-        agent.rules = rules;
         agent.context_window = provider.context_window;
         agent.compaction_threshold_percent = settings.compaction_threshold_percent;
         agent.summary_candidates = summary_choices;
@@ -1348,8 +1342,6 @@ async fn send_chat_core(
             system.push_str("\n\n# Память пользователя\n");
             system.push_str(&memory_block);
         }
-    let rules = rules::RuleSet::load(&data_dir, &workspace);
-    system.push_str(&rules.prompt_block());
     append_prompt_settings(&mut system, &settings);
     let todo_carried_over = append_todo_prompt(&mut system, storage);
     settings.style.analyze_sample(&text);
@@ -1395,7 +1387,6 @@ async fn send_chat_core(
         agent.cache_key = Some(cache_key.clone());
         agent.running = Some(state.running.clone());
         agent.fallback_candidates = fallback_candidates;
-        agent.rules = rules;
         agent.context_window = provider.context_window;
         agent.compaction_threshold_percent = settings.compaction_threshold_percent;
         agent.summary_candidates = summary_choices;

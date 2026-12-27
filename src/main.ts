@@ -1156,43 +1156,7 @@ async function renderSettings(): Promise<void> {
       html += `</div>`;
     }
     html += `</div>`;
-    const roleDefs: [string, string][] = [
-      ["smol", "Быстрая (smol) — сводки и память"],
-      ["slow", "Глубокая (slow)"],
-      ["plan", "Режим плана"],
-      ["vision", "Изображения (vision)"],
-    ];
-    html += `<div class="section"><h3>Роли моделей</h3>`;
-    for (const [role, label] of roleDefs) {
-      const current = String(settings.modelRoles?.[role] ?? "");
-      html += `<div class="field"><label>${label}</label><select class="inline-input" data-role="${role}">
-        <option value="">как основная</option>
-        ${modelChoices.map((choice) => {
-          const raw = `${choice.provider.id}\u001F${choice.model}`;
-          return `<option value="${escapeHtml(raw)}" ${current === raw ? "selected" : ""}>${escapeHtml(choice.provider.name)} · ${escapeHtml(choice.model)}</option>`;
-        }).join("")}
-      </select></div>`;
-    }
-    html += `<div class="muted">Роль smol используется для саммари, автосводки памяти и служебных запросов; если не задана — берётся быстрая модель провайдера.</div></div>`;
-    const chain: string[] = Array.isArray(settings.fallbackChain) ? settings.fallbackChain : [];
-    html += `<div class="section"><h3>Резервные модели</h3>`;
-    if (chain.length === 0) {
-      html += `<div class="muted">Резерв не задан. При ошибке основного провайдера запрос не переключится на другую модель.</div>`;
-    } else {
-      html += chain.map((raw, index) => {
-        const choice = modelChoices.find((item) => `${item.provider.id}\u001F${item.model}` === raw);
-        const label = choice ? `${choice.provider.name} · ${choice.model}` : raw.replace("\u001F", " · ");
-        return `<div class="provider-row"><div class="row"><span class="mono">${index + 1}. ${escapeHtml(label)}</span><span class="spacer" style="flex:1"></span>
-          <button class="btn small" data-action="fallback-up" data-index="${index}" ${index === 0 ? "disabled" : ""}>↑</button>
-          <button class="btn small danger" data-action="fallback-remove" data-index="${index}">Убрать</button></div></div>`;
-      }).join("");
-    }
-    if (modelChoices.length > 0) {
-      html += `<div class="row"><select id="fallback-select" class="inline-input">${modelChoices.map((choice) =>
-        `<option value="${escapeHtml(`${choice.provider.id}\u001F${choice.model}`)}">${escapeHtml(choice.provider.name)} · ${escapeHtml(choice.model)}</option>`
-      ).join("")}</select><button class="btn small" data-action="fallback-add">Добавить в резерв</button></div>`;
-    }
-    html += `</div><div class="section"><h3>Провайдеры</h3>`;
+    html += `<div class="section"><h3>Провайдеры</h3>`;
     if (providers.length === 0) html += `<div class="muted">Провайдеров нет. Добавь OpenAI-совместимый endpoint.</div>`;
     for (const provider of providers) {
       const count = providerModels(provider).length;
@@ -1366,34 +1330,6 @@ async function handleSettingsClick(event: Event): Promise<void> {
     await persistSettings();
     updateChips();
     await renderSettings();
-  } else if (action === "fallback-add") {
-    const select = document.querySelector<HTMLSelectElement>("#fallback-select");
-    const raw = select?.value ?? "";
-    if (raw) {
-      const chain: string[] = Array.isArray(settings.fallbackChain) ? [...settings.fallbackChain] : [];
-      if (!chain.includes(raw)) chain.push(raw);
-      settings.fallbackChain = chain;
-      await persistSettings();
-      await renderSettings();
-    }
-  } else if (action === "fallback-remove") {
-    const index = Number(target.dataset.index);
-    const chain: string[] = Array.isArray(settings.fallbackChain) ? [...settings.fallbackChain] : [];
-    if (Number.isInteger(index) && index >= 0 && index < chain.length) {
-      chain.splice(index, 1);
-      settings.fallbackChain = chain;
-      await persistSettings();
-      await renderSettings();
-    }
-  } else if (action === "fallback-up") {
-    const index = Number(target.dataset.index);
-    const chain: string[] = Array.isArray(settings.fallbackChain) ? [...settings.fallbackChain] : [];
-    if (Number.isInteger(index) && index > 0 && index < chain.length) {
-      [chain[index - 1], chain[index]] = [chain[index], chain[index - 1]];
-      settings.fallbackChain = chain;
-      await persistSettings();
-      await renderSettings();
-    }
   } else if (action === "save-style") {
     await saveStyleFromForm();
     await renderSettings();
@@ -1656,16 +1592,6 @@ function wire(): void {
   $("#settings-body").addEventListener("change", (event) => {
     const target = event.target as HTMLElement | null;
     if (!target) return;
-    const roleSelect = target.closest<HTMLSelectElement>("select[data-role]");
-    if (roleSelect) {
-      const role = roleSelect.dataset.role ?? "";
-      const roles = { ...(settings.modelRoles ?? {}) };
-      if (roleSelect.value) roles[role] = roleSelect.value;
-      else delete roles[role];
-      settings.modelRoles = roles;
-      void persistSettings().catch((error) => console.error("save roles failed", error));
-      return;
-    }
     if (target.id === "style-profanity" || target.id === "style-manual") {
       void saveStyleFromForm().catch((error) => console.error("save style failed", error));
     } else if (["general-threshold", "general-autopilot", "general-answer", "general-font", "general-memory-curation"].includes(target.id)) {

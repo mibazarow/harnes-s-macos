@@ -448,9 +448,9 @@ impl ProviderClient {
         self.stream_cancellable_ex(provider, model, messages, tools, cache_key, running, None, emit).await
     }
 
-    /// Like `stream_cancellable`, with an extra per-attempt stop flag used by
-    /// stream rules (TTSR). Both flags cancel the in-flight request; `Ok(None)`
-    /// means cancelled, and the caller inspects which flag was set.
+    /// Like `stream_cancellable`, with an optional per-attempt stop flag whose
+    /// raised state cancels the in-flight request. `Ok(None)` means cancelled;
+    /// callers check which flag was set.
     #[allow(clippy::too_many_arguments)]
     pub async fn stream_cancellable_ex<F>(
         &self,
