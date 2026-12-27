@@ -92,6 +92,19 @@ impl Storage {
         Ok(storage)
     }
 
+    /// Second connection to an already-initialized file database. WAL and
+    /// busy_timeout allow this connection to work while another agent turn or
+    /// the scheduler uses its own connection.
+    pub fn open_secondary(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let conn = Connection::open(path)?;
+        configure_secondary(&conn)?;
+        Ok(Storage {
+            conn,
+            path: Some(path.to_path_buf()),
+        })
+    }
+
     /// In-memory database for unit tests; same migrations as a file database.
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
@@ -134,6 +147,12 @@ fn configure(conn: &Connection, file_backed: bool) -> Result<()> {
     if file_backed {
         conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
     }
+    Ok(())
+}
+
+fn configure_secondary(conn: &Connection) -> Result<()> {
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL;")?;
     Ok(())
 }
 

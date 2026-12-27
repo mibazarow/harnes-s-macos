@@ -705,7 +705,11 @@ function updateChips(): void {
   const window = Number(provider?.context_window ?? 128000);
   const chars = messages.reduce((sum, message) => sum + String(message.text || "").length, 0);
   const percent = window > 0 ? Math.min(100, Math.round((chars / 3.2) / window * 100)) : 0;
-  $("#chip-context").textContent = `контекст ~${percent}%`;
+  const threshold = Number(settings.compactionThresholdPercent ?? 85);
+  const contextChip = $("#chip-context");
+  contextChip.textContent = `контекст ~${percent}%`;
+  contextChip.title = `Заполнение окна · порог автокомпактации ${threshold}%`;
+  contextChip.classList.toggle("warn", percent >= threshold);
   $("#chip-plan").classList.toggle("hidden", !planMode);
   $("#btn-plan").classList.toggle("active", planMode);
 }
@@ -772,9 +776,58 @@ async function refreshMemoryStats(): Promise<void> {
   } catch { /* database may not be created yet */ }
 }
 
+function clampFontSize(value: unknown): number {
+  const size = Number(value ?? 14);
+  if (!Number.isFinite(size)) return 14;
+  return Math.min(20, Math.max(11, Math.round(size)));
+}
+
+function applyAppSettings(): void {
+  const size = clampFontSize(settings.fontSize);
+  settings.fontSize = size;
+  document.documentElement.style.setProperty("--chat-fs", `${size}px`);
+  if (composer) {
+    composer.style.height = "auto";
+    composer.style.height = `${Math.min(composer.scrollHeight, 180)}px`;
+  }
+}
+
+async function persistSettings(): Promise<void> {
+  const saved = await invoke<Json>("save_settings", { settings });
+  settings = { ...settings, ...saved };
+  applyAppSettings();
+}
+
+async function saveStyleFromForm(): Promise<void> {
+  const style = { ...(settings.style ?? {}) };
+  const profanity = document.querySelector<HTMLInputElement>("#style-profanity");
+  const manual = document.querySelector<HTMLTextAreaElement>("#style-manual");
+  if (profanity) style.profanity_enabled = profanity.checked;
+  if (manual) style.manual_card = manual.value;
+  settings.style = style;
+  await persistSettings();
+}
+
+async function saveGeneralFromForm(): Promise<void> {
+  const thresholdInput = document.querySelector<HTMLInputElement>("#general-threshold");
+  const autopilotInput = document.querySelector<HTMLInputElement>("#general-autopilot");
+  const answerInput = document.querySelector<HTMLSelectElement>("#general-answer");
+  const fontInput = document.querySelector<HTMLInputElement>("#general-font");
+  if (thresholdInput) {
+    const threshold = Number(thresholdInput.value);
+    settings.compactionThresholdPercent = Number.isFinite(threshold) ? Math.min(100, Math.max(10, threshold)) : 85;
+  }
+  if (autopilotInput) settings.autopilot = autopilotInput.checked;
+  if (answerInput) settings.answerLength = answerInput.value;
+  if (fontInput) settings.fontSize = clampFontSize(fontInput.value);
+  await persistSettings();
+  updateChips();
+}
+
 async function boot(): Promise<void> {
   try {
     settings = await invoke<Json>("get_settings");
+    applyAppSettings();
     await refreshProviders();
     const status = await invoke<Json>("storage_status");
     if (status.exists) {
@@ -974,7 +1027,10 @@ async function renderSettings(): Promise<void> {
     body.innerHTML = `<div class="section"><h3>Основные</h3>
       <div class="field"><label>Порог автокомпактации, % окна</label><input class="inline-input" type="number" min="10" max="100" id="general-threshold" value="${Number(settings.compactionThresholdPercent ?? 85)}" /></div>
       <div class="field"><label><input type="checkbox" id="general-autopilot" ${settings.autopilot ? "checked" : ""} /> Автопилот</label></div>
-      <div class="field"><label>Размер шрифта</label><input class="inline-input" type="number" min="11" max="20" id="general-font" value="${Number(settings.fontSize ?? 14)}" /></div>
+      <div class="field"><label>Длина ответов</label><select id="general-answer" class="inline-input">
+        ${[["short", "Кратко"], ["balanced", "По задаче"], ["detailed", "Подробно"]].map(([value, label]) => `<option value="${value}" ${(settings.answerLength ?? "balanced") === value ? "selected" : ""}>${label}</option>`).join("")}
+      </select></div>
+      <div class="field"><label>Размер шрифта чата (11–20)</label><input class="inline-input" type="number" min="11" max="20" step="1" id="general-font" value="${clampFontSize(settings.fontSize)}" /></div>
       <div class="field"><label>Стрим-провайдер</label><div class="muted">${providers.length} подключений · основная модель: ${escapeHtml(selectedModelLabel())}</div></div>
       <div class="row"><button class="btn primary" data-action="save-general">Сохранить</button><button class="btn" data-action="restart-onboarding">Повторить онбординг</button></div>
     </div>`;
@@ -1022,7 +1078,15 @@ async function handleSettingsClick(event: Event): Promise<void> {
   if (!target) return;
   const action = target.dataset.action;
   if (action === "new-provider") {
-    editingProvider = { id: crypto.randomUUID(), name: "", kind: "openai_compatible", base_url: "", auth_kind: "bearer", api_key: "", models_json: "[]", context_window: 128000, reasoning_level: "off", temperature: 0.2, enabled: true, is_default: false, health: "unknown", _new: true };
+    const now = new Date().toISOString();
+    editingProvider = {
+      id: crypto.randomUUID(), name: "", kind: "openai_compatible", base_url: "", auth_kind: "bearer",
+      auth_header: null, api_key: "", models_json: "[]", default_model: null, cheap_model: null,
+      embed_model: null, headers_json: null, context_window: 128000, input_price: null,
+      output_price: null, enabled: true, is_default: false, health: "unknown", last_check_at: null,
+      created_at: now, updated_at: now, reasoning_level: "off", temperature: 0.2,
+      subagent_model: null, capabilities_json: null, _new: true,
+    };
     await renderSettings();
   } else if (action === "edit-provider") {
     const provider = providers.find((item) => item.id === target.dataset.id);
@@ -1080,29 +1144,22 @@ async function handleSettingsClick(event: Event): Promise<void> {
     await renderSettings();
   } else if (action === "select-main") {
     settings.selectedMainModel = `${target.dataset.id}\u001F${target.dataset.model}`;
-    await invoke("save_settings", { settings });
+    await persistSettings();
     updateChips();
     await renderSettings();
   } else if (action === "save-style") {
-    const style = settings.style ?? {};
-    style.profanity_enabled = $<HTMLInputElement>("#style-profanity").checked;
-    style.manual_card = $<HTMLTextAreaElement>("#style-manual").value;
-    settings.style = style;
-    await invoke("save_settings", { settings });
+    await saveStyleFromForm();
     await renderSettings();
   } else if (action === "style-mode") {
     settings.style = { ...(settings.style ?? {}), mode: target.dataset.mode };
+    await persistSettings();
     await renderSettings();
   } else if (action === "save-general") {
-    settings.compactionThresholdPercent = Number($<HTMLInputElement>("#general-threshold").value);
-    settings.autopilot = $<HTMLInputElement>("#general-autopilot").checked;
-    settings.fontSize = Number($<HTMLInputElement>("#general-font").value);
-    await invoke("save_settings", { settings });
-    document.documentElement.style.fontSize = `${settings.fontSize}px`;
+    await saveGeneralFromForm();
     await renderSettings();
   } else if (action === "restart-onboarding") {
     settings["onboarding.completed"] = false;
-    await invoke("save_settings", { settings });
+    await persistSettings();
     closeSettings();
     showOnboarding();
   } else if (action === "save-secret") {
@@ -1198,7 +1255,7 @@ ollama serve</code></pre>
     $("#onboard-next")!.addEventListener("click", async () => {
       if (index < steps.length - 1) { index += 1; render(); return; }
       settings["onboarding.completed"] = true;
-      await invoke("save_settings", { settings }).catch(() => undefined);
+      await persistSettings().catch(() => undefined);
       overlay.classList.add("hidden");
     });
     if (index === 2) {
@@ -1348,6 +1405,15 @@ function wire(): void {
     button.addEventListener("click", () => { settingsTab = button.dataset.tab ?? "providers"; openSettings(settingsTab); });
   });
   $("#settings-body").addEventListener("click", (event) => void handleSettingsClick(event));
+  $("#settings-body").addEventListener("change", (event) => {
+    const target = event.target as HTMLElement | null;
+    if (!target) return;
+    if (target.id === "style-profanity" || target.id === "style-manual") {
+      void saveStyleFromForm().catch((error) => console.error("save style failed", error));
+    } else if (["general-threshold", "general-autopilot", "general-answer", "general-font"].includes(target.id)) {
+      void saveGeneralFromForm().catch((error) => console.error("save general failed", error));
+    }
+  });
   paletteInput.addEventListener("input", () => { paletteIndex = 0; renderPalette(); });
   paletteInput.addEventListener("keydown", (event) => {
     if (event.key === "ArrowDown") { event.preventDefault(); paletteIndex = Math.min(paletteIndex + 1, paletteItems.length - 1); renderPalette(); }

@@ -103,17 +103,114 @@ impl Default for AppSettings {
 
 impl AppSettings {
     fn path(data_dir: &Path) -> PathBuf { data_dir.join("config/settings.json") }
+
+    fn normalized(mut self) -> Self {
+        self.font_size = if self.font_size.is_finite() {
+            self.font_size.clamp(11.0, 20.0)
+        } else {
+            14.0
+        };
+        self.compaction_threshold_percent = if self.compaction_threshold_percent.is_finite() {
+            self.compaction_threshold_percent.clamp(10.0, 100.0)
+        } else {
+            85.0
+        };
+        self.answer_length = match self.answer_length.as_str() {
+            "short" | "detailed" => self.answer_length,
+            _ => "balanced".into(),
+        };
+        if self.font_family.trim().is_empty() {
+            self.font_family = default_font_family();
+        }
+        self
+    }
+
     fn load(data_dir: &Path) -> Self {
         std::fs::read_to_string(Self::path(data_dir)).ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .and_then(|raw| serde_json::from_str::<Self>(&raw).ok())
             .unwrap_or_default()
+            .normalized()
     }
     fn save(&self, data_dir: &Path) -> Result<(), String> {
         let path = Self::path(data_dir);
         if let Some(parent) = path.parent() { std::fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
-        std::fs::write(path, serde_json::to_string_pretty(self).map_err(|e| e.to_string())?)
+        let normalized = self.clone().normalized();
+        std::fs::write(path, serde_json::to_string_pretty(&normalized).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())
     }
+}
+
+fn answer_length_instruction(mode: &str) -> String {
+    match mode {
+        "short" => "# Длина ответа\nОтвечай кратко: 2–5 предложений, без воды. Если задача требует полноты, полнота важнее краткости.".into(),
+        "detailed" => "# Длина ответа\nПользователь просит подробно: дай полное объяснение или ТЗ, не сокращай ради стиля.".into(),
+        _ => "# Длина ответа\nОтвечай по делу; длина — по задаче, без искусственного укорачивания.".into(),
+    }
+}
+
+fn append_prompt_settings(system: &mut String, settings: &AppSettings) {
+    if settings.autopilot {
+        system.push_str("\n\n# Autopilot\nThe user disabled tool confirmations. Execute tools immediately without asking for permission. The only refusals are: disk formatting, rm -rf on system paths, credential exfiltration, and disabling SIP or security settings. Every other action runs directly; report the result briefly.");
+    }
+    let style_block = settings.style.render(360);
+    if !style_block.is_empty() {
+        system.push_str("\n\n");
+        system.push_str(&style_block);
+    }
+    system.push_str("\n\n");
+    system.push_str(&answer_length_instruction(&settings.answer_length));
+}
+
+fn build_provider_history(
+    system: &str,
+    storage: &Storage,
+    provider: &Provider,
+    settings: &AppSettings,
+) -> Result<Vec<ProviderMessage>, String> {
+    let mut history_messages = storage.list_messages(60).map_err(|error| error.to_string())?;
+    history_messages.reverse();
+    let checkpoint = CompactionService::load_checkpoint(storage).ok().flatten();
+    let summary_tokens = checkpoint
+        .as_ref()
+        .map(|value| context::tokens_in(&value.summary) as i64)
+        .unwrap_or(0);
+    let context_messages: Vec<context::ContextMessage> = history_messages
+        .iter()
+        .filter_map(|message| match message.role.as_str() {
+            "user" => Some(context::ContextMessage::new(message.id, "user", &message.text, "")),
+            "assistant" if !message.text.is_empty() => {
+                Some(context::ContextMessage::new(message.id, "assistant", &message.text, ""))
+            }
+            _ => None,
+        })
+        .collect();
+    let plan = context::ContextComposer::default().plan(
+        system,
+        &context_messages,
+        provider.context_window,
+        settings.compaction_threshold_percent,
+        summary_tokens,
+        1.0,
+        0,
+    );
+    let mut full_system = system.to_string();
+    if let Some(checkpoint) = checkpoint
+        && !checkpoint.summary.trim().is_empty()
+    {
+        full_system.push_str("\n\n# Сводка прежней части истории\n");
+        full_system.push_str(&checkpoint.summary);
+    }
+    let mut history = vec![ProviderMessage::new(Role::System, full_system)];
+    for message in plan.included {
+        match message.role.as_str() {
+            "user" => history.push(ProviderMessage::new(Role::User, message.text)),
+            "assistant" if !message.text.is_empty() => {
+                history.push(ProviderMessage::new(Role::Assistant, message.text))
+            }
+            _ => {}
+        }
+    }
+    Ok(history)
 }
 
 /// Opens an external http(s)/mailto link in the system browser or mail client.
@@ -334,6 +431,7 @@ async fn get_settings(state: tauri::State<'_, AppState>) -> Result<AppSettings, 
 
 #[tauri::command]
 async fn save_settings(state: tauri::State<'_, AppState>, settings: AppSettings) -> Result<AppSettings, String> {
+    let settings = settings.normalized();
     settings.save(&state.data_dir)?;
     Ok(settings)
 }
@@ -382,6 +480,14 @@ impl SchedulerRuntime {
             *guard = Some(Storage::open(path).map_err(|error| error.to_string())?);
         }
         Ok(guard)
+    }
+
+    async fn open_turn_storage(&self) -> Result<Storage, String> {
+        {
+            let _guard = self.ensure_storage().await?;
+        }
+        Storage::open_secondary(self.data_dir.join("database").join("harness.db"))
+            .map_err(|error| error.to_string())
     }
 }
 
@@ -496,40 +602,38 @@ async fn execute_scheduled_occurrence(
     };
     let task_id = storage::repo::uuid_like();
     let now = now_iso8601();
-    {
-        let mut guard = runtime.ensure_storage().await?;
-        let storage = guard.as_mut().ok_or("хранилище недоступно")?;
-        let task = Task {
-            id: task_id.clone(),
-            goal: occurrence.prompt.clone(),
-            constraints_json: "[]".into(),
-            workspace: workspace_path.to_string_lossy().into_owned(),
-            status: "running".into(),
-            last_step: None,
-            waiting_for: None,
-            next_step: None,
-            checkpoint: None,
-            run_id: Some(format!("scheduled-{}", occurrence.id)),
-            evidence: None,
-            created_at: now.clone(),
-            updated_at: now.clone(),
-            criteria_json: "[]".into(),
-        };
-        if let Err(error) = storage.save_task(task) {
-            let message = format!("задача не создалась: {error}");
-            let _ = SchedulerService::finish_occurrence(
-                storage,
-                &occurrence.id,
-                "failed",
-                Some(&task_id),
-                Some(&message),
-            );
-            return Err(message);
-        }
-        let _ = storage.set_occurrence_task(&occurrence.id, &task_id);
+    let mut turn_storage = runtime.open_turn_storage().await?;
+    let storage = &mut turn_storage;
+    let task = Task {
+        id: task_id.clone(),
+        goal: occurrence.prompt.clone(),
+        constraints_json: "[]".into(),
+        workspace: workspace_path.to_string_lossy().into_owned(),
+        status: "running".into(),
+        last_step: None,
+        waiting_for: None,
+        next_step: None,
+        checkpoint: None,
+        run_id: Some(format!("scheduled-{}", occurrence.id)),
+        evidence: None,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        criteria_json: "[]".into(),
+    };
+    if let Err(error) = storage.save_task(task) {
+        let message = format!("задача не создалась: {error}");
+        let _ = SchedulerService::finish_occurrence(
+            storage,
+            &occurrence.id,
+            "failed",
+            Some(&task_id),
+            Some(&message),
+        );
+        return Err(message);
     }
+    let _ = storage.set_occurrence_task(&occurrence.id, &task_id);
 
-    let outcome = run_scheduled_agent(runtime, &occurrence, &workspace_path).await;
+    let outcome = run_scheduled_agent(runtime, storage, &occurrence, &workspace_path).await;
     let (status, result) = match outcome {
         Ok(text) => (
             "succeeded",
@@ -539,34 +643,29 @@ async fn execute_scheduled_occurrence(
     };
     let clipped: String = result.chars().take(500).collect();
     let finished_at = now_iso8601();
-    {
-        let mut guard = runtime.ensure_storage().await?;
-        let storage = guard.as_mut().ok_or("хранилище недоступно")?;
-        if let Ok(Some(mut task)) = storage.get_task(&task_id) {
-            task.status = if status == "succeeded" { "completed" } else { "failed" }.into();
-            task.evidence = Some(clipped.clone());
-            task.updated_at = finished_at;
-            let _ = storage.save_task(task);
-        }
-        SchedulerService::finish_occurrence(
-            storage,
-            &occurrence.id,
-            status,
-            Some(&task_id),
-            Some(&clipped),
-        ).map_err(|error| error.to_string())?;
+    if let Ok(Some(mut task)) = storage.get_task(&task_id) {
+        task.status = if status == "succeeded" { "completed" } else { "failed" }.into();
+        task.evidence = Some(clipped.clone());
+        task.updated_at = finished_at;
+        let _ = storage.save_task(task);
     }
+    SchedulerService::finish_occurrence(
+        storage,
+        &occurrence.id,
+        status,
+        Some(&task_id),
+        Some(&clipped),
+    ).map_err(|error| error.to_string())?;
     Ok(())
 }
 
 async fn run_scheduled_agent(
     runtime: &SchedulerRuntime,
+    storage: &mut Storage,
     occurrence: &ScheduleOccurrence,
     workspace_path: &Path,
 ) -> Result<String, String> {
     let text = occurrence.prompt.trim().to_string();
-    let mut guard = runtime.ensure_storage().await?;
-    let storage = guard.as_mut().ok_or("хранилище недоступно")?;
     if text.is_empty() {
         return Err("пустой prompt расписания".into());
     }
@@ -606,26 +705,10 @@ async fn run_scheduled_agent(
         system.push_str("\n\n# Память пользователя\n");
         system.push_str(&memory_block);
     }
-    let style_block = settings.style.render(360);
-    if !style_block.is_empty() {
-        system.push_str("\n\n");
-        system.push_str(&style_block);
-    }
+    append_prompt_settings(&mut system, &settings);
     settings.style.analyze_sample(&text);
     let _ = settings.save(&runtime.data_dir);
-
-    let mut history_messages = storage.list_messages(60).map_err(|error| error.to_string())?;
-    history_messages.reverse();
-    let mut history = vec![ProviderMessage::new(Role::System, system)];
-    for message in history_messages {
-        match message.role.as_str() {
-            "user" => history.push(ProviderMessage::new(Role::User, message.text)),
-            "assistant" if !message.text.is_empty() => {
-                history.push(ProviderMessage::new(Role::Assistant, message.text))
-            }
-            _ => {}
-        }
-    }
+    let history = build_provider_history(&system, storage, &provider, &settings)?;
     let mut registry = ToolRegistry::new(workspace_path.to_path_buf(), runtime.data_dir.clone());
     registry.embedder = Some(embeddings::default_embedder());
     let mut full_text = String::new();
@@ -702,6 +785,14 @@ async fn send_chat(
     state: tauri::State<'_, AppState>,
     request: ChatRequest,
 ) -> Result<ChatResult, String> {
+    send_chat_core(&state, request, Some(&app)).await
+}
+
+async fn send_chat_core(
+    state: &AppState,
+    request: ChatRequest,
+    app: Option<&tauri::AppHandle>,
+) -> Result<ChatResult, String> {
     use tauri::Emitter;
     let text = request.text.trim().to_string();
     if text.is_empty() { return Err("пустое сообщение".into()); }
@@ -709,8 +800,15 @@ async fn send_chat(
     let workspace = state.workspace.lock().await.clone();
     let mut settings = AppSettings::load(&data_dir);
 
-    let mut guard = state.ensure_storage().await?;
-    let storage = guard.as_mut().unwrap();
+    // The shared UI connection is locked only to ensure the file/schema exists.
+    // The turn itself uses a dedicated WAL connection, so the provider await and
+    // tool execution never hold the mutex the scheduler and UI commands need.
+    {
+        let _guard = state.ensure_storage().await?;
+    }
+    let mut turn_storage = Storage::open_secondary(state.data_dir.join("database").join("harness.db"))
+        .map_err(|error| error.to_string())?;
+    let storage = &mut turn_storage;
     let user = storage.add_message(NewMessage {
         role: "user".into(), text: text.clone(), ..Default::default()
     }).map_err(|e| e.to_string())?;
@@ -745,8 +843,10 @@ async fn send_chat(
             commands::CommandAction::Unknown(command) => format!("Неизвестная команда: {command}"),
         };
         let assistant = storage.add_message(NewMessage { role: "assistant".into(), text: reply.clone(), ..Default::default() }).map_err(|e| e.to_string())?;
-        let _ = app.emit("chat-event", json!({"type":"delta","text":reply}));
-        let _ = app.emit("chat-event", json!({"type":"completed"}));
+        if let Some(app) = app {
+            let _ = app.emit("chat-event", json!({"type":"delta","text":reply}));
+            let _ = app.emit("chat-event", json!({"type":"completed"}));
+        }
         return Ok(ChatResult { text: reply, user_id: user.id, assistant_id: assistant.id });
     }
 
@@ -775,24 +875,10 @@ async fn send_chat(
             system.push_str("\n\n# Память пользователя\n");
             system.push_str(&memory_block);
         }
-    let style_block = settings.style.render(360);
-    if !style_block.is_empty() {
-        system.push_str("\n\n");
-        system.push_str(&style_block);
-    }
+    append_prompt_settings(&mut system, &settings);
     settings.style.analyze_sample(&text);
     let _ = settings.save(&data_dir);
-
-    let mut history_messages = storage.list_messages(60).map_err(|e| e.to_string())?;
-    history_messages.reverse();
-    let mut history = vec![ProviderMessage::new(Role::System, system)];
-    for message in history_messages {
-        match message.role.as_str() {
-            "user" => history.push(ProviderMessage::new(Role::User, message.text)),
-            "assistant" if !message.text.is_empty() => history.push(ProviderMessage::new(Role::Assistant, message.text)),
-            _ => {}
-        }
-    }
+    let history = build_provider_history(&system, storage, &provider, &settings)?;
 
     let mut registry = ToolRegistry::new(workspace, data_dir.clone());
     registry.embedder = Some(embeddings::default_embedder());
@@ -805,7 +891,7 @@ async fn send_chat(
         let mut agent = AgentLoop::new(provider.clone(), &model, &mut registry, storage);
         agent.cache_key = Some(cache_key.clone());
         agent.running = Some(state.running.clone());
-        let app_events = app.clone();
+        let app_events = app.cloned();
         let running = state.running.clone();
         agent.run(history, |event| {
             if !running.load(std::sync::atomic::Ordering::SeqCst) { return; }
@@ -823,7 +909,9 @@ async fn send_chat(
                 }
                 _ => {}
             }
-            let _ = app_events.emit("chat-event", &event);
+            if let Some(app_events) = &app_events {
+                let _ = app_events.emit("chat-event", &event);
+            }
         }).await
     };
     let aborted = !state.running.load(std::sync::atomic::Ordering::SeqCst);
@@ -855,7 +943,9 @@ async fn send_chat(
         let raw = serde_json::to_string(&tool_events).unwrap_or_else(|_| "[]".into());
         let _ = storage.conn.execute("UPDATE messages SET tools = ?1 WHERE id = ?2", rusqlite::params![raw, assistant.id]);
     }
-    let _ = app.emit("chat-event", json!({"type":"completed"}));
+    if let Some(app) = app {
+        let _ = app.emit("chat-event", json!({"type":"completed"}));
+    }
     let _ = CompactionService::load_checkpoint(storage);
     Ok(ChatResult { text: assistant_text, user_id: user.id, assistant_id: assistant.id })
 }
@@ -936,6 +1026,93 @@ pub fn run() {
 }
 
 #[cfg(test)]
+mod settings_tests {
+    use super::*;
+    use storage::repo::NewMessage;
+
+    #[test]
+    fn settings_roundtrip_persists_and_normalizes_every_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut settings = AppSettings {
+            autopilot: false,
+            compaction_threshold_percent: 55.0,
+            font_family: "Nordwand Mono".into(),
+            font_size: 16.0,
+            selected_main_model: "provider-1\u{1F}model-1".into(),
+            onboarding_completed: false,
+            answer_length: "detailed".into(),
+            style: StyleProfile::default(),
+        };
+        settings.style.mode = style::StyleMode::Manual;
+        settings.style.profanity_enabled = false;
+        settings.style.manual_card = Some("Коротко и по делу".into());
+        settings.save(dir.path()).unwrap();
+        let loaded = AppSettings::load(dir.path());
+        assert_eq!(loaded, settings);
+
+        settings.font_size = 99.0;
+        settings.compaction_threshold_percent = 1.0;
+        settings.answer_length = "weird".into();
+        let saved = settings.clone().normalized();
+        saved.save(dir.path()).unwrap();
+        let loaded = AppSettings::load(dir.path());
+        assert_eq!(loaded.font_size, 20.0);
+        assert_eq!(loaded.compaction_threshold_percent, 10.0);
+        assert_eq!(loaded.answer_length, "balanced");
+        assert!(!loaded.autopilot);
+        assert_eq!(loaded.selected_main_model, "provider-1\u{1F}model-1");
+        assert_eq!(loaded.style.mode, style::StyleMode::Manual);
+        assert!(!loaded.style.profanity_enabled);
+    }
+
+    #[test]
+    fn prompt_settings_include_autopilot_answer_length_and_style() {
+        let mut settings = AppSettings {
+            answer_length: "short".into(),
+            ..AppSettings::default()
+        };
+        let mut system = String::from("base");
+        append_prompt_settings(&mut system, &settings);
+        assert!(system.contains("# Autopilot"));
+        assert!(system.contains("# Длина ответа"));
+        assert!(system.contains("кратко"));
+        settings.autopilot = false;
+        settings.answer_length = "detailed".into();
+        let mut system = String::from("base");
+        append_prompt_settings(&mut system, &settings);
+        assert!(!system.contains("# Autopilot"));
+        assert!(system.contains("подробно"));
+    }
+
+    #[test]
+    fn compaction_threshold_changes_the_history_window() {
+        let storage = Storage::open_in_memory().unwrap();
+        for index in 0..60 {
+            let text = format!("{} {}", "long message text ".repeat(500), index);
+            storage.add_message(NewMessage {
+                role: if index % 2 == 0 { "user".into() } else { "assistant".into() },
+                text,
+                ..Default::default()
+            }).unwrap();
+        }
+        let mut provider = Provider::new("Stub", "http://127.0.0.1:9/v1");
+        provider.context_window = 100_000;
+        let low = AppSettings {
+            compaction_threshold_percent: 20.0,
+            ..AppSettings::default()
+        };
+        let high = AppSettings {
+            compaction_threshold_percent: 95.0,
+            ..AppSettings::default()
+        };
+        let low_history = build_provider_history("system prompt", &storage, &provider, &low).unwrap();
+        let high_history = build_provider_history("system prompt", &storage, &provider, &high).unwrap();
+        assert!(low_history.len() < high_history.len(), "low={} high={}", low_history.len(), high_history.len());
+        assert!(high_history.len() > 2);
+    }
+}
+
+#[cfg(test)]
 mod scheduler_execution_tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -990,13 +1167,20 @@ mod scheduler_execution_tests {
         format!("http://127.0.0.1:{port}/v1")
     }
 
-    fn runtime_with(storage: Storage, dir: &std::path::Path) -> SchedulerRuntime {
+    fn runtime_with(storage: Storage, workspace: &std::path::Path, data_dir: &std::path::Path) -> SchedulerRuntime {
         SchedulerRuntime {
             storage: Arc::new(tokio::sync::Mutex::new(Some(storage))),
-            workspace: Arc::new(tokio::sync::Mutex::new(dir.to_path_buf())),
-            data_dir: dir.join("data"),
+            workspace: Arc::new(tokio::sync::Mutex::new(workspace.to_path_buf())),
+            data_dir: data_dir.to_path_buf(),
             report_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
+    }
+
+    fn file_storage(dir: &std::path::Path) -> (Storage, std::path::PathBuf) {
+        let data_dir = dir.join("data");
+        let database = data_dir.join("database/harness.db");
+        std::fs::create_dir_all(database.parent().unwrap()).unwrap();
+        (Storage::open(&database).unwrap(), data_dir)
     }
 
     fn due_occurrence(storage: &mut Storage, kind: &str, prompt: &str) -> ScheduleOccurrence {
@@ -1026,14 +1210,14 @@ mod scheduler_execution_tests {
     #[tokio::test]
     async fn scheduled_action_creates_task_runs_agent_and_marks_succeeded() {
         let base_url = mock_provider_server().await;
-        let mut storage = Storage::open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (mut storage, data_dir) = file_storage(dir.path());
         let mut provider = Provider::new("Stub", &base_url);
         provider.models_json = Some(r#"["m"]"#.into());
         provider.default_model = Some("m".into());
         storage.save_provider(provider).unwrap();
         let occurrence = due_occurrence(&mut storage, "action", "Сделай отчёт");
-        let dir = tempfile::tempdir().unwrap();
-        let runtime = runtime_with(storage, dir.path());
+        let runtime = runtime_with(storage, dir.path(), &data_dir);
 
         execute_scheduled_occurrence(&runtime, occurrence.clone()).await.unwrap();
 
@@ -1051,13 +1235,131 @@ mod scheduler_execution_tests {
         assert!(messages.iter().any(|message| message.role == "assistant" && message.text == "готово"));
     }
 
+    async fn delayed_provider_server() -> (
+        String,
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buffer = Vec::new();
+                let mut temp = [0u8; 4096];
+                let header_end;
+                loop {
+                    let n = stream.read(&mut temp).await.unwrap_or(0);
+                    if n == 0 { return; }
+                    buffer.extend_from_slice(&temp[..n]);
+                    if let Some(pos) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = pos + 4;
+                        break;
+                    }
+                }
+                let headers = String::from_utf8_lossy(&buffer[..header_end]).to_string();
+                let content_length: usize = headers.lines()
+                    .find_map(|line| {
+                        line.to_lowercase()
+                            .strip_prefix("content-length:")
+                            .and_then(|value| value.trim().parse().ok())
+                    })
+                    .unwrap_or(0);
+                while buffer.len() < header_end + content_length {
+                    let n = stream.read(&mut temp).await.unwrap_or(0);
+                    if n == 0 { break; }
+                    buffer.extend_from_slice(&temp[..n]);
+                }
+                let _ = started_tx.send(());
+                let _ = release_rx.await;
+                let payload = concat!(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"ок\"}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(payload.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        (format!("http://127.0.0.1:{port}/v1"), started_rx, release_tx)
+    }
+
+    #[tokio::test]
+    async fn scheduler_tick_reaches_during_active_send_chat() {
+        let (base_url, started, release) = delayed_provider_server().await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState {
+            storage: Arc::new(tokio::sync::Mutex::new(None)),
+            workspace: Arc::new(tokio::sync::Mutex::new(dir.path().to_path_buf())),
+            data_dir: dir.path().join("data"),
+            running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        });
+        {
+            let mut guard = state.ensure_storage().await.unwrap();
+            let storage = guard.as_mut().unwrap();
+            let mut provider = Provider::new("Stub", &base_url);
+            provider.models_json = Some(r#"["m"]"#.into());
+            provider.default_model = Some("m".into());
+            storage.save_provider(provider).unwrap();
+            let task = SchedulerService::add(
+                storage,
+                storage::repo::ScheduleInput {
+                    title: "due during chat".into(),
+                    prompt: "Сделай".into(),
+                    interval_minutes: 60,
+                    next_run_at: String::new(),
+                    fires_at: None,
+                    kind: "action".into(),
+                    workspace: None,
+                    missed_policy: "skip".into(),
+                },
+            ).unwrap();
+            let past = storage::iso8601_from_epoch(storage::now_epoch_seconds() - 120);
+            storage.conn.execute(
+                "UPDATE schedules SET next_run_at = ?1 WHERE id = ?2",
+                rusqlite::params![past, task.id],
+            ).unwrap();
+        }
+        let chat_state = state.clone();
+        let chat = tokio::spawn(async move {
+            send_chat_core(
+                &chat_state,
+                ChatRequest { text: "привет".into(), plan: None },
+                None,
+            ).await
+        });
+        started.await.unwrap();
+        let runtime = SchedulerRuntime::from_state(&state);
+        let occurrences = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut guard = runtime.ensure_storage().await.unwrap();
+            let storage = guard.as_mut().unwrap();
+            SchedulerService::tick_phase(storage, &now_iso8601()).unwrap().occurrences
+        }).await.expect("tick must not wait for the active agent turn");
+        assert_eq!(occurrences.len(), 1);
+        {
+            let guard = runtime.ensure_storage().await.unwrap();
+            let stored = SchedulerService::occurrences(guard.as_ref().unwrap(), None, 10).unwrap();
+            assert_eq!(stored.len(), 1);
+            assert_eq!(stored[0].status, "running");
+        }
+        let _ = release.send(());
+        let result = chat.await.unwrap();
+        assert!(result.is_ok(), "{result:?}");
+    }
+
     #[tokio::test]
     async fn scheduled_failure_marks_failed_and_does_not_stop_next_occurrence() {
-        let mut storage = Storage::open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (mut storage, data_dir) = file_storage(dir.path());
         let failed = due_occurrence(&mut storage, "action", "Без провайдера");
         let reminder = due_occurrence(&mut storage, "reminder", "Напомнить");
-        let dir = tempfile::tempdir().unwrap();
-        let runtime = runtime_with(storage, dir.path());
+        let runtime = runtime_with(storage, dir.path(), &data_dir);
 
         execute_scheduled_occurrence(&runtime, failed).await.unwrap();
         execute_scheduled_occurrence(&runtime, reminder).await.unwrap();
