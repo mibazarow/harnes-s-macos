@@ -4,7 +4,7 @@ use harness_tauri_lib::safety::{
     AssistantTextSanitizer, CapabilityClaimGuard, FalseSuccessGuard, LoopGuard, NoAttemptGuard,
     RepetitionGuard,
 };
-use harness_tauri_lib::storage::repo::{NewMessage, Provider};
+use harness_tauri_lib::storage::repo::{NewMessage, Provider, SubagentTask};
 use harness_tauri_lib::storage::Storage;
 use harness_tauri_lib::tools::ToolRegistry;
 use serde_json::json;
@@ -467,4 +467,73 @@ fn message_attachments_roundtrip_and_old_rows_read_null() {
         |row| row.get(0),
     ).unwrap();
     assert!(has_column, "migration v48 adds messages.attachments");
+}
+
+#[test]
+fn subagent_tasks_roundtrip_and_interrupted_recovery() {
+    let storage = Storage::open_in_memory().unwrap();
+    let task = storage
+        .add_subagent_task(SubagentTask {
+            id: "t1".into(),
+            prompt: "сделай".into(),
+            summary: "fallback".into(),
+            status: "running".into(),
+            error: None,
+            request_message_id: Some(1),
+            report_message_id: None,
+            created_at: "2026-01-01T00:00:00Z".into(),
+            updated_at: "2026-01-01T00:00:00Z".into(),
+            finished_at: None,
+        })
+        .unwrap();
+    assert_eq!(task.status, "running");
+    storage
+        .update_subagent_task_summary("t1", "починить сборку", "2026-01-01T00:00:01Z")
+        .unwrap();
+    assert_eq!(
+        storage.get_subagent_task("t1").unwrap().unwrap().summary,
+        "починить сборку"
+    );
+    storage
+        .add_subagent_task(SubagentTask {
+            id: "t2".into(),
+            prompt: "вторая".into(),
+            summary: "вторая".into(),
+            status: "running".into(),
+            error: None,
+            request_message_id: Some(2),
+            report_message_id: None,
+            created_at: "2026-01-01T00:00:02Z".into(),
+            updated_at: "2026-01-01T00:00:02Z".into(),
+            finished_at: None,
+        })
+        .unwrap();
+    assert_eq!(
+        storage.recover_interrupted_subagent_tasks("2026-01-01T00:00:03Z").unwrap(),
+        2
+    );
+    let recovered = storage.get_subagent_task("t2").unwrap().unwrap();
+    assert_eq!(recovered.status, "failed");
+    assert!(recovered.error.unwrap_or_default().contains("Прервано"));
+    assert_eq!(recovered.finished_at.as_deref(), Some("2026-01-01T00:00:03Z"));
+    assert_eq!(storage.recover_interrupted_subagent_tasks("2026-01-01T00:00:04Z").unwrap(), 0);
+
+    storage
+        .finish_subagent_task("t1", "complete", None, Some(7), "2026-01-01T00:00:05Z")
+        .unwrap();
+    let done = storage.get_subagent_task("t1").unwrap().unwrap();
+    assert_eq!(done.status, "complete");
+    assert_eq!(done.report_message_id, Some(7));
+    assert_eq!(storage.list_subagent_tasks(10).unwrap().len(), 2);
+    let message = storage
+        .add_message(NewMessage {
+            role: "assistant".into(),
+            text: "отчёт".into(),
+            kind: Some("subagent_report".into()),
+            task_id: Some("t1".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(message.kind.as_deref(), Some("subagent_report"));
+    assert_eq!(message.task_id.as_deref(), Some("t1"));
 }

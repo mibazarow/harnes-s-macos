@@ -57,6 +57,9 @@ const messageQueue: QueuedMessage[] = [];
 let pendingAttachments: ChatAttachment[] = [];
 let attachmentNoticeTimer: number | null = null;
 const imagePreviewCache = new Map<string, Promise<string>>();
+let subagentMode = false;
+let subagentTasks = new Map<string, Json>();
+let subagentActivity = new Map<string, string>();
 let askQueue: Json[] = [];
 let currentAsk: Json | null = null;
 let paletteIndex = 0;
@@ -71,6 +74,8 @@ const thread = $("#thread");
 const composer = $<HTMLTextAreaElement>("#composer-input");
 const btnSend = $<HTMLButtonElement>("#btn-send");
 const btnStop = $<HTMLButtonElement>("#btn-stop");
+const btnNewTask = $<HTMLButtonElement>("#btn-new-task");
+const composerBox = document.querySelector<HTMLElement>(".composer");
 const settingsOverlay = $("#settings-overlay");
 const memoryOverlay = $("#memory-overlay");
 const paletteOverlay = $("#palette-overlay");
@@ -79,6 +84,7 @@ const slashHints = $("#slash-hints");
 const paletteInput = $<HTMLInputElement>("#palette-input");
 
 const PALETTE = [
+  { title: "Новая задача субагенту", hint: "+", action: "subagent" },
   { title: "Память…", hint: "⌘⇧M", action: "memory" },
   { title: "Настройки", hint: "⌘,", action: "settings" },
   { title: "Режим плана", hint: "⌘⇧P", action: "plan" },
@@ -682,6 +688,71 @@ function truncationWarningText(reason: string): string {
   return "Ответ обрезан по лимиту вывода провайдера, а не закончен. Продолжить с этого места нельзя: следующий запрос начнётся заново. Попроси разбить задачу на части или скажи «продолжи» — тогда я перескажу сделанное и пойду дальше.";
 }
 
+function taskSummary(task: Json | undefined): string {
+  if (!task) return "";
+  const summary = String(task.summary ?? "").trim();
+  if (summary) return summary;
+  const line = String(task.prompt ?? "").split("\n").map((item) => item.trim()).find(Boolean) ?? "задача";
+  return line.length > 140 ? `${line.slice(0, 139)}…` : line;
+}
+
+function taskStatusLabel(status: string): string {
+  if (status === "running") return "выполняется";
+  if (status === "complete") return "готово";
+  if (status === "failed") return "ошибка";
+  if (status === "cancelled") return "остановлена";
+  return status || "выполняется";
+}
+
+function taskStatusClass(status: string): string {
+  return ["running", "complete", "failed", "cancelled"].includes(status) ? status : "running";
+}
+
+function taskStatusHtml(taskId: string): string {
+  const status = String(subagentTasks.get(taskId)?.status ?? "complete");
+  return `<span class="task-status ${taskStatusClass(status)}" data-task-status="${escapeHtml(taskId)}">${escapeHtml(taskStatusLabel(status))}</span>`;
+}
+
+function renderSubagentTaskMessage(message: Json): string {
+  const taskId = String(message.task_id ?? "");
+  const task = subagentTasks.get(taskId);
+  const running = String(task?.status ?? "complete") === "running";
+  const attachments = parseAttachments(message.attachments);
+  const text = String(message.text || "");
+  const promptHtml = text
+    ? `<div class="subagent-task-prompt">${escapeHtml(text).replace(/\n/g, "<br>")}</div>`
+    : "";
+  const attachmentsHtml = attachments.length > 0
+    ? `<div class="msg-attachments">${attachments.map(renderMessageAttachment).join("")}</div>`
+    : "";
+  return `<div class="subagent-task-card" data-task-id="${escapeHtml(taskId)}">
+    <div class="subagent-task-head">
+      <span class="subagent-badge">Субагент</span>
+      <span class="subagent-task-title">Задача</span>
+      ${taskStatusHtml(taskId)}
+      ${running ? `<button type="button" class="task-stop" data-abort-task="${escapeHtml(taskId)}" title="Остановить задачу" aria-label="Остановить задачу">■</button>` : ""}
+    </div>
+    ${promptHtml}${attachmentsHtml}
+  </div>`;
+}
+
+function renderSubagentReport(message: Json): string {
+  const taskId = String(message.task_id ?? "");
+  const summary = taskSummary(subagentTasks.get(taskId)) || "…";
+  return `<div class="subagent-report-card" data-task-id="${escapeHtml(taskId)}">
+    <div class="subagent-report-quote">
+      <div class="quote-label">Ты просил</div>
+      <div class="quote-text" data-task-summary="${escapeHtml(taskId)}">${escapeHtml(summary)}</div>
+    </div>
+    <div class="subagent-report-head">
+      <span class="subagent-badge">Субагент</span>
+      ${taskStatusHtml(taskId)}
+    </div>
+    <div class="msg-text-block">${renderMarkdown(message.text || "")}</div>
+    ${renderWarning(message.warning || "")}
+  </div>`;
+}
+
 function renderMessageAttachment(attachment: ChatAttachment): string {
   const path = attachment.path;
   const size = formatBytes(attachment.byteCount);
@@ -704,6 +775,13 @@ function renderMessageAttachment(attachment: ChatAttachment): string {
 }
 
 function messageHtml(message: Json): string {
+  const kind = String(message.kind ?? "");
+  if (kind === "subagent_task") {
+    return `<div class="msg subagent-task" data-id="${message.id ?? ""}"><div class="body">${renderSubagentTaskMessage(message)}</div></div>`;
+  }
+  if (kind === "subagent_report") {
+    return `<div class="msg assistant subagent-report" data-id="${message.id ?? ""}"><div class="body">${renderSubagentReport(message)}</div></div>`;
+  }
   const role = message.role === "user" ? "user" : "assistant";
   const tools = parseToolEvents(message.tools);
   let body: string;
@@ -1051,6 +1129,7 @@ async function boot(): Promise<void> {
     await refreshProviders();
     const status = await invoke<Json>("storage_status");
     if (status.exists) {
+      await refreshSubagentTasks();
       await refreshMessages();
     } else {
       renderThread();
@@ -1147,6 +1226,152 @@ async function addDroppedPaths(paths: string[]): Promise<void> {
   if (errors.length > 0) showAttachmentNotice(errors.join(" · "));
 }
 
+async function refreshSubagentTasks(): Promise<void> {
+  try {
+    const tasks = await invoke<Json[]>("list_subagent_tasks");
+    subagentTasks = new Map(tasks.map((task) => [String(task.id), task]));
+    renderSubagentStrip();
+  } catch (error) {
+    console.error("list_subagent_tasks", error);
+  }
+}
+
+function renderSubagentStrip(): void {
+  const strip = document.querySelector<HTMLElement>("#subagent-strip");
+  if (!strip) return;
+  const running = Array.from(subagentTasks.values()).filter((task) => String(task.status) === "running");
+  if (running.length === 0) {
+    strip.classList.add("hidden");
+    strip.innerHTML = "";
+    return;
+  }
+  strip.classList.remove("hidden");
+  strip.innerHTML = running.map((task) => {
+    const id = String(task.id);
+    const activity = subagentActivity.get(id) ?? "";
+    const label = taskSummary(task) || "задача";
+    return `<div class="subagent-chip" data-task-id="${escapeHtml(id)}" title="${escapeHtml(`${label}${activity ? ` · ${activity}` : ""}`)}">
+      <span class="pulse"></span>
+      <span class="subagent-chip-label">${escapeHtml(label)}</span>
+      <span class="subagent-chip-activity">${escapeHtml(activity || "идёт")}</span>
+      <button type="button" class="subagent-stop" data-abort-task="${escapeHtml(id)}" title="Остановить задачу" aria-label="Остановить задачу">✕</button>
+    </div>`;
+  }).join("");
+}
+
+function updateSubagentDom(): void {
+  document.querySelectorAll<HTMLElement>("[data-task-status]").forEach((element) => {
+    const id = element.dataset.taskStatus ?? "";
+    const status = String(subagentTasks.get(id)?.status ?? "complete");
+    element.textContent = taskStatusLabel(status);
+    element.className = `task-status ${taskStatusClass(status)}`;
+  });
+  document.querySelectorAll<HTMLElement>("[data-task-summary]").forEach((element) => {
+    const id = element.dataset.taskSummary ?? "";
+    element.textContent = taskSummary(subagentTasks.get(id)) || "…";
+  });
+  document.querySelectorAll<HTMLElement>(".subagent-task-card").forEach((card) => {
+    const id = card.dataset.taskId ?? "";
+    const running = String(subagentTasks.get(id)?.status ?? "complete") === "running";
+    const stop = card.querySelector<HTMLElement>(".task-stop");
+    if (running && !stop) {
+      const head = card.querySelector<HTMLElement>(".subagent-task-head");
+      if (head) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "task-stop";
+        button.dataset.abortTask = id;
+        button.title = "Остановить задачу";
+        button.setAttribute("aria-label", "Остановить задачу");
+        button.textContent = "■";
+        head.appendChild(button);
+      }
+    } else if (!running && stop) {
+      stop.remove();
+    }
+  });
+}
+
+function handleSubagentEvent(payload: Json): void {
+  const type = String(payload.type ?? "");
+  if (type === "progress") {
+    const id = String(payload.task_id ?? "");
+    if (id) {
+      subagentActivity.set(id, String(payload.activity ?? ""));
+      renderSubagentStrip();
+    }
+    return;
+  }
+  const task = payload.task as Json | undefined;
+  if (task?.id) {
+    const id = String(task.id);
+    subagentTasks.set(id, task);
+    if (String(task.status) !== "running") subagentActivity.delete(id);
+  }
+  if (type === "completed") {
+    const report = payload.report as Json | undefined;
+    if (report) {
+      const reportId = String(report.id ?? "");
+      if (!reportId || !messages.some((message) => String(message.id) === reportId)) {
+        messages.push(report);
+        const wasStick = stickToBottom;
+        const previousTop = thread.scrollTop;
+        renderThread(false);
+        if (wasStick) {
+          thread.scrollTop = thread.scrollHeight;
+          stickToBottom = true;
+        } else {
+          thread.scrollTop = previousTop;
+        }
+      }
+    }
+  }
+  renderSubagentStrip();
+  updateSubagentDom();
+}
+
+function setSubagentMode(active: boolean): void {
+  subagentMode = active;
+  btnNewTask.classList.toggle("active", active);
+  composerBox?.classList.toggle("subagent-mode", active);
+  document.querySelector("#subagent-hint")?.classList.toggle("hidden", !active);
+  composer.placeholder = active ? "Опиши задачу для субагента…" : "Напиши сообщение…";
+  btnSend.title = active ? "Запустить субагента" : "Отправить (↵)";
+  if (active) {
+    slashHints.classList.add("hidden");
+    composer.focus();
+  }
+}
+
+async function sendSubagentTask(): Promise<void> {
+  const text = composer.value.trim();
+  const attachments = pendingAttachments.slice();
+  if (!text && attachments.length === 0) return;
+  composer.value = "";
+  pendingAttachments = [];
+  composer.style.height = "auto";
+  slashHints.classList.add("hidden");
+  renderPendingAttachments();
+  setSubagentMode(false);
+  updateComposerSendState();
+  try {
+    const spawned = await invoke<Json>("spawn_subagent_task", { request: { text, attachments } });
+    const task = spawned.task as Json | undefined;
+    const message = spawned.message as Json | undefined;
+    if (task?.id) subagentTasks.set(String(task.id), task);
+    if (message) messages.push(message);
+    renderSubagentStrip();
+    renderThread();
+    composer.focus();
+  } catch (error) {
+    composer.value = text;
+    pendingAttachments = attachments;
+    renderPendingAttachments();
+    setSubagentMode(true);
+    showAttachmentNotice(`Не удалось запустить задачу: ${String(error)}`);
+  }
+}
+
 function renderQueue(): void {
   const strip = document.querySelector<HTMLElement>("#queue-strip");
   if (!strip) return;
@@ -1168,6 +1393,10 @@ function updateComposerSendState(): void {
 }
 
 async function sendMessage(): Promise<void> {
+  if (subagentMode) {
+    await sendSubagentTask();
+    return;
+  }
   const text = composer.value.trim();
   const attachments = pendingAttachments.slice();
   if (!text && attachments.length === 0) return;
@@ -1718,6 +1947,7 @@ function executePalette(index: number): void {
     composer.focus();
     return;
   }
+  if (item.action === "subagent") setSubagentMode(!subagentMode);
   if (item.action === "memory") void openMemory();
   if (item.action === "settings") openSettings();
   if (item.action === "plan") togglePlan();
@@ -1788,6 +2018,20 @@ function wire(): void {
     if (thread.scrollTop <= 80 && hasOlderMessages && !loadingOlder) void loadOlderMessages();
   });
   document.addEventListener("click", (event) => {
+    const stopper = (event.target as HTMLElement).closest<HTMLElement>("[data-abort-task]");
+    if (stopper) {
+      event.preventDefault();
+      event.stopPropagation();
+      const id = stopper.dataset.abortTask ?? "";
+      if (id) {
+        stopper.setAttribute("disabled", "disabled");
+        void invoke("abort_subagent", { id }).catch((error) => {
+          console.error("abort_subagent", error);
+          stopper.removeAttribute("disabled");
+        });
+      }
+      return;
+    }
     const opener = (event.target as HTMLElement).closest<HTMLElement>("[data-open-path]");
     if (opener) {
       event.preventDefault();
@@ -1834,13 +2078,19 @@ function wire(): void {
     composer.style.height = "auto";
     composer.style.height = `${Math.min(composer.scrollHeight, 180)}px`;
     updateComposerSendState();
-    void refreshSlashHints();
+    if (subagentMode) slashHints.classList.add("hidden");
+    else void refreshSlashHints();
   });
   composer.addEventListener("keydown", (event) => {
     if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); void sendMessage(); }
   });
   btnSend.addEventListener("click", () => void sendMessage());
   btnStop.addEventListener("click", () => void stopGeneration());
+  btnNewTask.addEventListener("click", () => setSubagentMode(!subagentMode));
+  $("#subagent-cancel").addEventListener("click", () => {
+    setSubagentMode(false);
+    composer.focus();
+  });
   $("#btn-settings").addEventListener("click", () => openSettings());
   $("#btn-memory").addEventListener("click", () => void openMemory());
   $("#btn-palette").addEventListener("click", openPalette);
@@ -1912,6 +2162,7 @@ function wire(): void {
       if (!paletteOverlay.classList.contains("hidden")) paletteOverlay.classList.add("hidden");
       else if (!settingsOverlay.classList.contains("hidden")) closeSettings();
       else if (!memoryOverlay.classList.contains("hidden")) memoryOverlay.classList.add("hidden");
+      else if (subagentMode) setSubagentMode(false);
       else if (streaming) void stopGeneration();
       return;
     }
@@ -1947,6 +2198,9 @@ async function wireEvents(): Promise<void> {
   await listen<Json>("ask-request", (event) => {
     askQueue.push(event.payload);
     if (!currentAsk) showNextAsk();
+  });
+  await listen<Json>("subagent-event", (event) => {
+    handleSubagentEvent(event.payload);
   });
   await listen<Json>("chat-event", (event) => {
     const payload = event.payload;

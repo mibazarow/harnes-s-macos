@@ -26,7 +26,7 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use scheduler::SchedulerService;
-use storage::repo::{MemoryInput, Message, NewMessage, Provider, ScheduleOccurrence, Task};
+use storage::repo::{MemoryInput, Message, NewMessage, Provider, ScheduleOccurrence, SubagentTask, Task};
 use storage::{data_dir, database_path, now_iso8601, Storage, StorageStatus};
 use style::StyleProfile;
 use tools::ToolRegistry;
@@ -38,6 +38,8 @@ pub struct AppState {
     pub running: Arc<std::sync::atomic::AtomicBool>,
     /// Pending interactive `ask` forms keyed by request id.
     pub asks: Arc<tokio::sync::Mutex<std::collections::HashMap<String, tokio::sync::oneshot::Sender<Value>>>>,
+    /// Cancel flags for one-shot subagent tasks keyed by task id.
+    pub subagents: Arc<tokio::sync::Mutex<std::collections::HashMap<String, Arc<std::sync::atomic::AtomicBool>>>>,
 }
 
 impl Default for AppState {
@@ -55,6 +57,7 @@ impl AppState {
             data_dir: dir,
             running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             asks: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+            subagents: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
         }
     }
 
@@ -69,6 +72,11 @@ impl AppState {
                 Ok(count) if count > 0 => eprintln!("чат: закрыто прерванных ответов: {count}"),
                 Ok(_) => {}
                 Err(error) => eprintln!("чат: восстановление прерванных ответов: {error}"),
+            }
+            match storage.recover_interrupted_subagent_tasks(&now_iso8601()) {
+                Ok(count) if count > 0 => eprintln!("чат: закрыто прерванных задач субагентов: {count}"),
+                Ok(_) => {}
+                Err(error) => eprintln!("чат: восстановление задач субагентов: {error}"),
             }
             *guard = Some(storage);
         }
@@ -225,6 +233,34 @@ fn append_todo_prompt(system: &mut String, storage: &Storage) -> bool {
     carried
 }
 
+fn task_label(task: &storage::repo::SubagentTask) -> String {
+    let summary = task.summary.trim();
+    if !summary.is_empty() {
+        return summary.chars().take(160).collect();
+    }
+    let line = task.prompt.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("задача");
+    let mut clipped: String = line.chars().take(140).collect();
+    if line.chars().count() > 140 {
+        clipped.push('…');
+    }
+    clipped
+}
+
+/// Tells the main model which background subagent tasks are still running, so
+/// it can answer "как там задача?" without redoing the work.
+fn append_active_tasks_prompt(system: &mut String, storage: &Storage) {
+    let tasks = storage.list_subagent_tasks(50).unwrap_or_default();
+    let running: Vec<_> = tasks.into_iter().filter(|task| task.status == "running").collect();
+    if running.is_empty() {
+        return;
+    }
+    system.push_str("\n\n# Фоновые задачи\nСейчас в фоне выполняются задачи субагентов (они не блокируют этот чат):\n");
+    for task in running.iter().take(10) {
+        system.push_str(&format!("- {}\n", task_label(task)));
+    }
+    system.push_str("Отчёты появятся в истории после завершения. Ты можешь сказать пользователю, что задача ещё идёт; не выполняй её повторно.\n");
+}
+
 /// Adds project instructions (`AGENTS.md`, `CLAUDE.md`), stable project
 /// decisions and the rule block (always-apply + rulebook) for the workspace.
 fn append_project_context(system: &mut String, workspace: &Path, data_dir: &Path) {
@@ -261,6 +297,16 @@ struct CurrentTurn<'a> {
 }
 
 fn context_message_from_row(message: &Message) -> Option<context::ContextMessage> {
+    match message.kind.as_deref() {
+        // A subagent request is an event in the main timeline, not a user turn
+        // addressed to the main model.
+        Some("subagent_task") => return None,
+        Some("subagent_report") => {
+            let text = format!("Отчёт фоновой задачи субагента:\n{}", message.text);
+            return Some(context::ContextMessage::new(message.id, "assistant", &text, ""));
+        }
+        _ => {}
+    }
     match message.role.as_str() {
         "user" => {
             let mut text = message.text.clone();
@@ -1428,6 +1474,7 @@ async fn send_chat_core(
         }
     append_prompt_settings(&mut system, &settings);
     let todo_carried_over = append_todo_prompt(&mut system, storage);
+    append_active_tasks_prompt(&mut system, storage);
     settings.style.analyze_sample(&text);
     let _ = settings.save(&data_dir);
     let mut current_text = text.clone();
@@ -1588,6 +1635,625 @@ async fn send_chat_core(
     Ok(ChatResult { text: assistant_text, user_id: user.id, assistant_id: running_assistant.id })
 }
 
+#[derive(Debug, Deserialize)]
+struct SubagentRequest {
+    text: String,
+    #[serde(default)]
+    attachments: Vec<attachments::Attachment>,
+}
+
+#[derive(Debug, Serialize)]
+struct SpawnedSubagent {
+    task: SubagentTask,
+    message: Message,
+}
+
+#[derive(Clone)]
+struct SubagentRuntime {
+    data_dir: PathBuf,
+    subagents: Arc<tokio::sync::Mutex<std::collections::HashMap<String, Arc<std::sync::atomic::AtomicBool>>>>,
+}
+
+fn emit_subagent_event(app: Option<&tauri::AppHandle>, payload: Value) {
+    if let Some(app) = app {
+        use tauri::Emitter;
+        let _ = app.emit("subagent-event", payload);
+    }
+}
+
+fn fallback_task_summary(prompt: &str, attachments: &[attachments::Attachment]) -> String {
+    if let Some(line) = prompt.lines().map(str::trim).find(|line| !line.is_empty()) {
+        let mut clipped: String = line.chars().take(140).collect();
+        if line.chars().count() > 140 {
+            clipped.push('…');
+        }
+        return clipped;
+    }
+    if let Some(attachment) = attachments.first() {
+        return format!("разобрать {}", attachment.name);
+    }
+    "задача".into()
+}
+
+fn clean_task_summary(raw: &str, fallback: &str) -> String {
+    let mut text = raw.trim();
+    if let Some(line) = text.lines().map(str::trim).find(|line| !line.is_empty()) {
+        text = line;
+    }
+    let mut cleaned = text
+        .trim_matches(|ch| matches!(ch, '"' | '«' | '»' | '`'))
+        .trim()
+        .to_string();
+    let lower = cleaned.to_lowercase();
+    for prefix in [
+        "ты просил(а):", "ты просил:", "ты просила:",
+        "ты просил(а) ", "ты просил ", "ты просила ",
+        "пользователь просил:", "пользователь просил ",
+        "задача:", "просьба:",
+    ] {
+        if lower.starts_with(prefix) {
+            let rest: String = cleaned.chars().skip(prefix.chars().count()).collect();
+            cleaned = rest.trim().to_string();
+            break;
+        }
+    }
+    while cleaned.ends_with('.') || cleaned.ends_with('!') {
+        cleaned.pop();
+    }
+    let cleaned = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if cleaned.is_empty() {
+        return fallback.to_string();
+    }
+    let mut out: String = cleaned.chars().take(160).collect();
+    if cleaned.chars().count() > 160 {
+        out.push('…');
+    }
+    out
+}
+
+fn subagent_prompt_block() -> &'static str {
+    "\n\n# Фоновая задача (субагент)\nТы — временный субагент основного чата HARNES-S. Пользователь поручил тебе одну задачу; выполни её самостоятельно до конца и верни финальный отчёт.\n- Ты не общаешься с пользователем напрямую: не задавай вопросов через ask и не жди ответа. Если данных не хватает — заверши отчёт коротким вопросом и тем, что уже успел выяснить.\n- Не порождай других субагентов и не переключайся на другие задачи.\n- Память у тебя общая с основным чатом: читай её и сохраняй только устойчиво полезные факты, уроки и решения. Не записывай в память шум выполнения.\n- Твой последний ответ — отчёт для основного чата и пользователя: коротко, по делу, что сделано, что проверено, что осталось или какой нужен ответ. Без вступлений вроде «как субагент, я…».\n- Рабочая папка и права те же, что у основного чата."
+}
+
+fn build_subagent_history(
+    system: &str,
+    storage: &Storage,
+    provider: &Provider,
+    settings: &AppSettings,
+    request_message_id: i64,
+    prompt: &str,
+    prepared: &attachments::PreparedTurn,
+) -> Result<Vec<ProviderMessage>, String> {
+    let mut storage_messages = storage.list_messages(60).map_err(|error| error.to_string())?;
+    storage_messages.reverse();
+    let checkpoint = CompactionService::load_checkpoint(storage).ok().flatten();
+    let boundary = checkpoint
+        .as_ref()
+        .and_then(|value| value.summarized_up_to)
+        .unwrap_or(0);
+    storage_messages.retain(|message| message.id < request_message_id && message.id > boundary);
+    let mut context_messages = context_messages_for(storage_messages.iter(), None);
+    let mut task_text = prompt.to_string();
+    task_text.push_str(&prepared.suffix);
+    context_messages.push(context::ContextMessage::new(
+        request_message_id,
+        "user",
+        &task_text,
+        "",
+    ));
+    let summary_tokens = checkpoint
+        .as_ref()
+        .map(|value| context::tokens_in(&value.summary) as i64)
+        .unwrap_or(0);
+    let plan = context::ContextComposer::default().plan(
+        system,
+        &context_messages,
+        provider.context_window,
+        settings.compaction_threshold_percent,
+        summary_tokens,
+        1.0,
+        0,
+    );
+    let mut full_system = system.to_string();
+    if let Some(checkpoint) = checkpoint
+        && !checkpoint.summary.trim().is_empty()
+    {
+        full_system.push_str("\n\n# Сводка прежней части истории\n");
+        full_system.push_str(&checkpoint.summary);
+    }
+    let mut history = vec![ProviderMessage::new(Role::System, full_system)];
+    for message in plan.included {
+        if let Some(converted) = provider_message_from_context(&message) {
+            history.push(converted);
+        }
+    }
+    if !prepared.images.is_empty()
+        && let Some(last_user) = history.iter_mut().rev().find(|message| message.role == Role::User)
+    {
+        last_user.images = prepared.images.clone();
+    }
+    Ok(history)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_subagent_report(
+    storage: &mut Storage,
+    task_id: &str,
+    status: &str,
+    report_text: &str,
+    warning: Option<&str>,
+    error: Option<&str>,
+    app: Option<&tauri::AppHandle>,
+) -> Result<SubagentTask, String> {
+    let report = storage
+        .add_message(NewMessage {
+            role: "assistant".into(),
+            text: report_text.to_string(),
+            warning: warning.map(str::to_string),
+            kind: Some("subagent_report".into()),
+            task_id: Some(task_id.to_string()),
+            ..Default::default()
+        })
+        .map_err(|err| err.to_string())?;
+    storage
+        .finish_subagent_task(task_id, status, error, Some(report.id), &now_iso8601())
+        .map_err(|err| err.to_string())?;
+    let task = storage
+        .get_subagent_task(task_id)
+        .map_err(|err| err.to_string())?
+        .ok_or_else(|| "задача субагента не найдена".to_string())?;
+    emit_subagent_event(
+        app,
+        json!({"type": "completed", "task": task, "report": report}),
+    );
+    Ok(task)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finish_subagent_run(
+    runtime: &SubagentRuntime,
+    storage: &mut Storage,
+    task_id: &str,
+    status: &str,
+    report_text: &str,
+    warning: Option<&str>,
+    error: Option<&str>,
+    app: Option<&tauri::AppHandle>,
+) {
+    if let Err(error) = write_subagent_report(storage, task_id, status, report_text, warning, error, app) {
+        eprintln!("subagent: не удалось записать отчёт {task_id}: {error}");
+    }
+    runtime.subagents.lock().await.remove(task_id);
+}
+
+async fn generate_subagent_summary(
+    data_dir: PathBuf,
+    task_id: String,
+    prompt: String,
+    choices: Vec<models::ModelChoice>,
+    app: Option<tauri::AppHandle>,
+) {
+    if choices.is_empty() || prompt.trim().is_empty() {
+        return;
+    }
+    let storage = match Storage::open_secondary(data_dir.join("database").join("harness.db")) {
+        Ok(storage) => storage,
+        Err(_) => return,
+    };
+    let task_fallback = match storage.get_subagent_task(&task_id).ok().flatten() {
+        Some(task) => task.summary,
+        None => return,
+    };
+    let request_message_id = storage
+        .get_subagent_task(&task_id)
+        .ok()
+        .flatten()
+        .and_then(|task| task.request_message_id)
+        .unwrap_or(i64::MAX);
+    let mut context = String::new();
+    if let Ok(mut recent) = storage.list_messages(8) {
+        recent.reverse();
+        for message in recent {
+            if message.id >= request_message_id {
+                continue;
+            }
+            if message.kind.as_deref() == Some("subagent_task") {
+                continue;
+            }
+            let line = format!("{}: {}\n", message.role, message.text.trim());
+            if !line.trim().is_empty() {
+                context.push_str(&line);
+            }
+        }
+    }
+    let context: String = context.chars().take(3_000).collect();
+    let system = "Ты формулируешь короткое напоминание о просьбе пользователя для карточки фоновой задачи. Верни одну фразу до 140 символов, которая естественно читается после слов «Ты просил»: глагол в инфинитиве + суть. Не добавляй «Ты просил», кавычки, markdown, план, оценки. Используй только факты из просьбы и контекста; имена файлов и путей сохраняй. Если просьба уже короткая — всё равно сожми её до сути. Ответь только этой фразой.";
+    let user = if context.trim().is_empty() {
+        format!("<request>\n{}\n</request>", prompt.chars().take(4_000).collect::<String>())
+    } else {
+        format!(
+            "<context>\n{context}\n</context>\n\n<request>\n{}\n</request>",
+            prompt.chars().take(4_000).collect::<String>()
+        )
+    };
+    let request = vec![
+        ProviderMessage::new(Role::System, system),
+        ProviderMessage::new(Role::User, user),
+    ];
+    let client = models::background_client();
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        models::complete_with_fallbacks(&client, &choices, &request, None),
+    )
+    .await;
+    let Ok(Ok(raw)) = outcome else { return };
+    let summary = clean_task_summary(&raw, &task_fallback);
+    if summary == task_fallback {
+        return;
+    }
+    let now = now_iso8601();
+    if storage
+        .update_subagent_task_summary(&task_id, &summary, &now)
+        .is_err()
+    {
+        return;
+    }
+    if let Ok(Some(task)) = storage.get_subagent_task(&task_id) {
+        emit_subagent_event(app.as_ref(), json!({"type": "updated", "task": task}));
+    }
+}
+
+#[tauri::command]
+async fn spawn_subagent_task(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    request: SubagentRequest,
+) -> Result<SpawnedSubagent, String> {
+    spawn_subagent_core(&state, request, Some(&app)).await
+}
+
+async fn spawn_subagent_core(
+    state: &AppState,
+    request: SubagentRequest,
+    app: Option<&tauri::AppHandle>,
+) -> Result<SpawnedSubagent, String> {
+    let text = request.text.trim().to_string();
+    let request_attachments = request.attachments;
+    if text.is_empty() && request_attachments.is_empty() {
+        return Err("пустое сообщение".into());
+    }
+    let prepared = attachments::prepare_turn(&request_attachments)?;
+    let data_dir = state.data_dir.clone();
+    let workspace = state.workspace.lock().await.clone();
+    {
+        let _guard = state.ensure_storage().await?;
+    }
+    let storage = Storage::open_secondary(data_dir.join("database").join("harness.db"))
+        .map_err(|error| error.to_string())?;
+    let now = now_iso8601();
+    let task_id = storage::repo::uuid_like();
+    let attachments_json = if request_attachments.is_empty() {
+        None
+    } else {
+        Some(serde_json::to_string(&request_attachments).map_err(|error| error.to_string())?)
+    };
+    let message = storage
+        .add_message(NewMessage {
+            role: "user".into(),
+            text: text.clone(),
+            attachments: attachments_json,
+            kind: Some("subagent_task".into()),
+            task_id: Some(task_id.clone()),
+            ..Default::default()
+        })
+        .map_err(|error| error.to_string())?;
+    let task = storage
+        .add_subagent_task(SubagentTask {
+            id: task_id.clone(),
+            prompt: text.clone(),
+            summary: fallback_task_summary(&text, &request_attachments),
+            status: "running".into(),
+            error: None,
+            request_message_id: Some(message.id),
+            report_message_id: None,
+            created_at: now.clone(),
+            updated_at: now,
+            finished_at: None,
+        })
+        .map_err(|error| error.to_string())?;
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    state.subagents.lock().await.insert(task_id.clone(), cancel.clone());
+    let runtime = SubagentRuntime {
+        data_dir: data_dir.clone(),
+        subagents: state.subagents.clone(),
+    };
+    let task_id_run = task_id.clone();
+    let prompt = text.clone();
+    let app_run = app.cloned();
+    tokio::spawn(async move {
+        run_subagent_task(
+            runtime,
+            task_id_run,
+            workspace,
+            prompt,
+            prepared,
+            message.id,
+            cancel,
+            app_run,
+        )
+        .await;
+    });
+    Ok(SpawnedSubagent { task, message })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_subagent_task(
+    runtime: SubagentRuntime,
+    task_id: String,
+    workspace: PathBuf,
+    prompt: String,
+    prepared: attachments::PreparedTurn,
+    request_message_id: i64,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    app: Option<tauri::AppHandle>,
+) {
+    use std::sync::atomic::Ordering;
+    let data_dir = runtime.data_dir.clone();
+    let settings = AppSettings::load(&data_dir);
+    let mut storage = match Storage::open_secondary(data_dir.join("database").join("harness.db")) {
+        Ok(storage) => storage,
+        Err(error) => {
+            eprintln!("subagent: storage: {error}");
+            runtime.subagents.lock().await.remove(&task_id);
+            return;
+        }
+    };
+    let providers = storage.list_providers().unwrap_or_default();
+    let choices = models::candidates(&providers, &settings, "default");
+    let summary_choices = models::candidates(&providers, &settings, "smol");
+    if !summary_choices.is_empty() {
+        let summary_runtime_data = data_dir.clone();
+        let summary_task_id = task_id.clone();
+        let summary_prompt = prompt.clone();
+        let summary_app = app.clone();
+        tokio::spawn(async move {
+            generate_subagent_summary(
+                summary_runtime_data,
+                summary_task_id,
+                summary_prompt,
+                summary_choices,
+                summary_app,
+            )
+            .await;
+        });
+    }
+    if !cancel.load(Ordering::SeqCst) {
+        finish_subagent_run(
+            &runtime,
+            &mut storage,
+            &task_id,
+            "cancelled",
+            "_Задача остановлена._",
+            None,
+            None,
+            app.as_ref(),
+        )
+        .await;
+        return;
+    }
+    let Some(primary) = choices.first().cloned() else {
+        finish_subagent_run(
+            &runtime,
+            &mut storage,
+            &task_id,
+            "failed",
+            "_Задача не запущена: Не выбрана модель. Открой настройки → Провайдеры и выбери модель._",
+            None,
+            Some("Не выбрана модель. Открой настройки → Провайдеры и выбери модель."),
+            app.as_ref(),
+        )
+        .await;
+        return;
+    };
+    let provider = primary.provider.clone();
+    let model = primary.model.clone();
+    if !prepared.images.is_empty() && !provider_supports_vision(&provider, &model) {
+        let message = format!(
+            "Модель {model} не заявлена как vision. Убери изображения или выбери другую модель; задача не запущена."
+        );
+        finish_subagent_run(
+            &runtime,
+            &mut storage,
+            &task_id,
+            "failed",
+            &format!("_Задача не запущена: {message}_"),
+            None,
+            Some(&message),
+            app.as_ref(),
+        )
+        .await;
+        return;
+    }
+    let fallback_candidates = choices[1..].to_vec();
+    let mut system = prompts::SYSTEM_PROMPT.to_string();
+    system.push_str(subagent_prompt_block());
+    append_project_context(&mut system, &workspace, &data_dir);
+    let skills = services::SkillsService::list_for_workspace(&data_dir, &workspace);
+    if !skills.is_empty() {
+        system.push_str("\n\n# Skills\n");
+        for skill in skills.iter().take(40) {
+            system.push_str(&format!("- {} — {}\n", skill.name, skill.title));
+        }
+    }
+    if let Ok(memory_block) = MemoryService::for_prompt(&storage, !provider.is_local(), 12_000)
+        && !memory_block.is_empty()
+    {
+        system.push_str("\n\n# Память пользователя\n");
+        system.push_str(&memory_block);
+    }
+    append_prompt_settings(&mut system, &settings);
+    let history = match build_subagent_history(
+        &system,
+        &storage,
+        &provider,
+        &settings,
+        request_message_id,
+        &prompt,
+        &prepared,
+    ) {
+        Ok(history) => history,
+        Err(error) => {
+            finish_subagent_run(
+                &runtime,
+                &mut storage,
+                &task_id,
+                "failed",
+                &format!("_Задача не запущена: {error}_"),
+                None,
+                Some(&error),
+                app.as_ref(),
+            )
+            .await;
+            return;
+        }
+    };
+    let mut registry = ToolRegistry::new(workspace.clone(), data_dir.clone());
+    registry.embedder = Some(embeddings::default_embedder());
+    registry.disabled_tools = ["ask", "todowrite", "todo_read"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let cache_key = format!("subagent-{task_id}");
+    let mut full_text = String::new();
+    let mut reasoning = String::new();
+    let mut truncated_reason: Option<String> = None;
+    let mut extra_warnings: Vec<String> = Vec::new();
+    let mut tool_call_count = 0usize;
+    let mut last_tool_errored = false;
+    let result = {
+        let mut agent = AgentLoop::new(provider.clone(), &model, &mut registry, &mut storage);
+        agent.max_steps = None;
+        agent.cache_key = Some(cache_key);
+        agent.running = Some(cancel.clone());
+        agent.fallback_candidates = fallback_candidates;
+        agent.context_window = provider.context_window;
+        agent.compaction_threshold_percent = settings.compaction_threshold_percent;
+        agent.summary_candidates = choices.clone();
+        if !agent.fallback_candidates.is_empty() {
+            agent.client = llm::ProviderClient::with_policy(2, 500.0, 4_000.0);
+        }
+        let task_id_events = task_id.clone();
+        let app_events = app.clone();
+        let running_events = cancel.clone();
+        agent
+            .run(history, |event| {
+                if !running_events.load(Ordering::SeqCst) {
+                    return;
+                }
+                match &event {
+                    AgentEvent::StepStarted { step } => {
+                        if *step > 0 {
+                            agent::ensure_paragraph_break(&mut full_text);
+                            agent::ensure_paragraph_break(&mut reasoning);
+                        }
+                    }
+                    AgentEvent::Delta { text } => full_text.push_str(text),
+                    AgentEvent::Reasoning { text } => reasoning.push_str(text),
+                    AgentEvent::Retract { text_chars, reasoning_chars } => {
+                        truncate_tail_chars(&mut full_text, *text_chars);
+                        truncate_tail_chars(&mut reasoning, *reasoning_chars);
+                    }
+                    AgentEvent::ToolStarted { name, summary } => {
+                        tool_call_count += 1;
+                        emit_subagent_event(
+                            app_events.as_ref(),
+                            json!({
+                                "type": "progress",
+                                "task_id": task_id_events.as_str(),
+                                "activity": format!("{name}: {summary}")
+                            }),
+                        );
+                    }
+                    AgentEvent::ToolFinished { is_error, name, summary, .. } => {
+                        last_tool_errored = *is_error;
+                        emit_subagent_event(
+                            app_events.as_ref(),
+                            json!({
+                                "type": "progress",
+                                "task_id": task_id_events.as_str(),
+                                "activity": format!("{name}: {summary}")
+                            }),
+                        );
+                    }
+                    AgentEvent::Truncated { reason } => {
+                        truncated_reason = Some(reason.clone());
+                    }
+                    AgentEvent::Warning { text } => extra_warnings.push(text.clone()),
+                    _ => {}
+                }
+            })
+            .await
+    };
+    let aborted = !cancel.load(Ordering::SeqCst);
+    let result_error = result.as_ref().err().map(|error| error.to_string());
+    let (assistant_text, warning) = finish_assistant_output(
+        &mut full_text,
+        &mut reasoning,
+        result_error.as_deref(),
+        aborted,
+        truncated_reason.as_deref(),
+        &prompt,
+        tool_call_count,
+        last_tool_errored,
+        tool_call_count > 0,
+    );
+    let warning = append_extra_warnings(warning, &extra_warnings);
+    let status = if aborted {
+        "cancelled"
+    } else if result_error.is_some() {
+        "failed"
+    } else {
+        "complete"
+    };
+    let error_note = if status == "failed" {
+        result_error.as_deref()
+    } else {
+        None
+    };
+    finish_subagent_run(
+        &runtime,
+        &mut storage,
+        &task_id,
+        status,
+        &assistant_text,
+        warning.as_deref(),
+        error_note,
+        app.as_ref(),
+    )
+    .await;
+}
+
+#[tauri::command]
+async fn abort_subagent(state: tauri::State<'_, AppState>, id: String) -> Result<(), String> {
+    let guard = state.subagents.lock().await;
+    if let Some(flag) = guard.get(&id) {
+        flag.store(false, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    } else {
+        Err("задача уже завершена или не найдена".into())
+    }
+}
+
+#[tauri::command]
+async fn list_subagent_tasks(state: tauri::State<'_, AppState>) -> Result<Vec<SubagentTask>, String> {
+    let guard = state.ensure_storage().await?;
+    guard
+        .as_ref()
+        .unwrap()
+        .list_subagent_tasks(100)
+        .map_err(|error| error.to_string())
+}
+
 fn provider_supports_vision(provider: &Provider, model: &str) -> bool {
     provider
         .capabilities_json
@@ -1635,6 +2301,9 @@ pub fn run() {
             list_messages,
             send_chat,
             abort_chat,
+            spawn_subagent_task,
+            abort_subagent,
+            list_subagent_tasks,
             answer_ask,
             list_memories,
             search_memories,
@@ -1856,6 +2525,42 @@ mod settings_tests {
                 .content
                 .contains("[папка: /tmp/project]")
         );
+    }
+
+    #[test]
+    fn task_summary_cleanup_and_context_mapping_for_subagents() {
+        assert_eq!(
+            clean_task_summary("«Ты просил починить сборку релиза.»\nвторое", "fallback"),
+            "починить сборку релиза"
+        );
+        assert_eq!(clean_task_summary("   ", "fallback"), "fallback");
+        assert_eq!(clean_task_summary("проверить DMG", "fallback"), "проверить DMG");
+
+        let storage = Storage::open_in_memory().unwrap();
+        let task_message = storage
+            .add_message(NewMessage {
+                role: "user".into(),
+                text: "починить сборку".into(),
+                kind: Some("subagent_task".into()),
+                task_id: Some("t1".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let report = storage
+            .add_message(NewMessage {
+                role: "assistant".into(),
+                text: "сделано".into(),
+                kind: Some("subagent_report".into()),
+                task_id: Some("t1".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let task_message = storage.get_message(task_message.id).unwrap().unwrap();
+        assert!(context_message_from_row(&task_message).is_none());
+        let report = storage.get_message(report.id).unwrap().unwrap();
+        let context = context_message_from_row(&report).unwrap();
+        assert!(context.text.contains("Отчёт фоновой задачи субагента"));
+        assert!(context.text.contains("сделано"));
     }
 
     #[test]
@@ -2124,6 +2829,286 @@ mod scheduler_execution_tests {
         (format!("http://127.0.0.1:{port}/v1"), body_rx)
     }
 
+    async fn subagent_mock_provider_server() -> (
+        String,
+        tokio::sync::oneshot::Receiver<()>,
+        Arc<tokio::sync::Notify>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let started = Arc::new(tokio::sync::Mutex::new(Some(started_tx)));
+        let release = Arc::new(tokio::sync::Notify::new());
+        let release_for_server = release.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else { break };
+                let started = started.clone();
+                let release = release_for_server.clone();
+                tokio::spawn(async move {
+                    let mut buffer = Vec::new();
+                    let mut temp = [0u8; 4096];
+                    let header_end;
+                    loop {
+                        let n = stream.read(&mut temp).await.unwrap_or(0);
+                        if n == 0 { return; }
+                        buffer.extend_from_slice(&temp[..n]);
+                        if let Some(pos) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = pos + 4;
+                            break;
+                        }
+                    }
+                    let headers = String::from_utf8_lossy(&buffer[..header_end]).to_string();
+                    let content_length: usize = headers.lines()
+                        .find_map(|line| {
+                            line.to_lowercase()
+                                .strip_prefix("content-length:")
+                                .and_then(|value| value.trim().parse().ok())
+                        })
+                        .unwrap_or(0);
+                    while buffer.len() < header_end + content_length {
+                        let n = stream.read(&mut temp).await.unwrap_or(0);
+                        if n == 0 { break; }
+                        buffer.extend_from_slice(&temp[..n]);
+                    }
+                    let body = String::from_utf8_lossy(&buffer[header_end..]).into_owned();
+                    let (content, wait) = if body.contains("напоминание о просьбе") {
+                        ("починить сборку", false)
+                    } else if body.contains("Фоновая задача (субагент)") {
+                        ("Задача выполнена", true)
+                    } else {
+                        ("основной ответ", false)
+                    };
+                    if wait {
+                        if let Some(tx) = started.lock().await.take() {
+                            let _ = tx.send(());
+                        }
+                        release.notified().await;
+                    }
+                    let payload = format!(
+                        "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                        serde_json::json!({"choices": [{"delta": {"content": content}}]}),
+                        serde_json::json!({"choices": [{"delta": {}, "finish_reason": "stop"}]})
+                    );
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(payload.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        (format!("http://127.0.0.1:{port}/v1"), started_rx, release)
+    }
+
+    #[tokio::test]
+    async fn subagent_runs_in_background_and_reports_into_main_chat() {
+        let (base_url, worker_started, release) = subagent_mock_provider_server().await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState {
+            storage: Arc::new(tokio::sync::Mutex::new(None)),
+            workspace: Arc::new(tokio::sync::Mutex::new(dir.path().to_path_buf())),
+            data_dir: dir.path().join("data"),
+            running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            asks: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+            subagents: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+        });
+        {
+            let mut guard = state.ensure_storage().await.unwrap();
+            let storage = guard.as_mut().unwrap();
+            let mut provider = Provider::new("Stub", &base_url);
+            provider.models_json = Some(r#"["m"]"#.into());
+            provider.default_model = Some("m".into());
+            storage.save_provider(provider).unwrap();
+            storage
+                .add_message(NewMessage {
+                    role: "user".into(),
+                    text: "старый вопрос".into(),
+                    ..Default::default()
+                })
+                .unwrap();
+            storage
+                .add_message(NewMessage {
+                    role: "assistant".into(),
+                    text: "старый ответ".into(),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        let spawned = spawn_subagent_core(
+            &state,
+            SubagentRequest {
+                text: "сделай отчёт".into(),
+                attachments: Vec::new(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(spawned.task.status, "running");
+        assert_eq!(spawned.message.kind.as_deref(), Some("subagent_task"));
+        assert_eq!(
+            spawned.message.task_id.as_deref(),
+            Some(spawned.task.id.as_str())
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(5), worker_started)
+            .await
+            .expect("worker request")
+            .expect("worker started");
+
+        // The main chat answers while the subagent is still blocked on its provider response.
+        let main_reply = send_chat_core(
+            &state,
+            ChatRequest {
+                text: "как дела".into(),
+                plan: None,
+                attachments: Vec::new(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(main_reply.text, "основной ответ");
+        {
+            let guard = state.ensure_storage().await.unwrap();
+            let still = guard
+                .as_ref()
+                .unwrap()
+                .get_subagent_task(&spawned.task.id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(still.status, "running");
+        }
+
+        release.notify_one();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let finished = loop {
+            let task = {
+                let guard = state.ensure_storage().await.unwrap();
+                guard
+                    .as_ref()
+                    .unwrap()
+                    .get_subagent_task(&spawned.task.id)
+                    .unwrap()
+                    .unwrap()
+            };
+            if task.status != "running" && task.summary == "починить сборку" {
+                break task;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "task did not finish: {task:?}");
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        };
+        assert_eq!(finished.status, "complete");
+        assert_eq!(finished.summary, "починить сборку");
+        assert!(finished.report_message_id.is_some());
+
+        let guard = state.ensure_storage().await.unwrap();
+        let storage = guard.as_ref().unwrap();
+        let messages = storage.list_messages(20).unwrap();
+        let report = messages
+            .iter()
+            .find(|message| message.kind.as_deref() == Some("subagent_report"))
+            .expect("report message");
+        assert_eq!(report.text, "Задача выполнена");
+        assert_eq!(report.task_id.as_deref(), Some(spawned.task.id.as_str()));
+        let mut provider = Provider::new("Stub", &base_url);
+        provider.context_window = 100_000;
+        let history = build_provider_history(
+            "system",
+            storage,
+            &provider,
+            &AppSettings::default(),
+            None,
+        )
+        .unwrap();
+        let joined = history
+            .iter()
+            .map(|message| message.content.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!joined.contains("сделай отчёт"), "task card is not a main-model user turn");
+        assert!(joined.contains("Отчёт фоновой задачи субагента"));
+        assert!(joined.contains("Задача выполнена"));
+        assert!(joined.contains("как дела"));
+        drop(guard);
+        assert!(state.subagents.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn subagent_can_be_stopped_and_writes_cancelled_report() {
+        use std::sync::atomic::Ordering;
+        let (base_url, worker_started, release) = subagent_mock_provider_server().await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState {
+            storage: Arc::new(tokio::sync::Mutex::new(None)),
+            workspace: Arc::new(tokio::sync::Mutex::new(dir.path().to_path_buf())),
+            data_dir: dir.path().join("data"),
+            running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            asks: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+            subagents: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+        });
+        {
+            let mut guard = state.ensure_storage().await.unwrap();
+            let storage = guard.as_mut().unwrap();
+            let mut provider = Provider::new("Stub", &base_url);
+            provider.models_json = Some(r#"["m"]"#.into());
+            provider.default_model = Some("m".into());
+            storage.save_provider(provider).unwrap();
+        }
+        let spawned = spawn_subagent_core(
+            &state,
+            SubagentRequest {
+                text: "долгая задача".into(),
+                attachments: Vec::new(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), worker_started)
+            .await
+            .expect("worker request")
+            .expect("worker started");
+        {
+            let map = state.subagents.lock().await;
+            let flag = map.get(&spawned.task.id).expect("cancel flag");
+            flag.store(false, Ordering::SeqCst);
+        }
+        release.notify_one();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let finished = loop {
+            let task = {
+                let guard = state.ensure_storage().await.unwrap();
+                guard
+                    .as_ref()
+                    .unwrap()
+                    .get_subagent_task(&spawned.task.id)
+                    .unwrap()
+                    .unwrap()
+            };
+            if task.status != "running" {
+                break task;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "task did not stop: {task:?}");
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        };
+        assert_eq!(finished.status, "cancelled");
+        let guard = state.ensure_storage().await.unwrap();
+        let report = guard
+            .as_ref()
+            .unwrap()
+            .list_messages(20)
+            .unwrap()
+            .into_iter()
+            .find(|message| message.kind.as_deref() == Some("subagent_report"))
+            .expect("cancelled report");
+        assert!(report.text.contains("Остановлено"));
+        drop(guard);
+        assert!(state.subagents.lock().await.is_empty());
+    }
+
     #[tokio::test]
     async fn send_chat_sends_attached_image_and_files_to_provider() {
         let (base_url, body_rx) = capture_provider_server().await;
@@ -2134,6 +3119,7 @@ mod scheduler_execution_tests {
             data_dir: dir.path().join("data"),
             running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             asks: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+            subagents: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
         });
         {
             let mut guard = state.ensure_storage().await.unwrap();
@@ -2190,6 +3176,7 @@ mod scheduler_execution_tests {
             data_dir: dir.path().join("data"),
             running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             asks: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+            subagents: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
         });
         {
             let mut guard = state.ensure_storage().await.unwrap();

@@ -10,6 +10,7 @@
     <div class="win">
       <div class="toolbar">
         <span class="brand">HARNES-S</span>
+        <button class="tb tb-plus" id="btn-new-task" title="Новая задача субагенту" aria-label="Новая задача субагенту">+</button>
         <span class="spacer"></span>
         <button class="tb" id="btn-memory" title="Память (⌘⇧M)">Память</button>
         <button class="tb" id="btn-plan" title="Режим плана (⌘⇧P)">План</button>
@@ -29,6 +30,13 @@
       <div class="thread" id="thread"></div>
 
       <div class="composer-wrap">
+        <div class="subagent-hint hidden" id="subagent-hint">
+          <span class="subagent-pill">Субагент</span>
+          <span>Будет запущено в субагенте</span>
+          <span class="spacer"></span>
+          <button type="button" id="subagent-cancel" title="Выйти из режима задачи (Esc)">Отмена</button>
+        </div>
+        <div class="subagent-strip hidden" id="subagent-strip"></div>
         <div class="slash-hints hidden" id="slash-hints"></div>
         <div class="attachments-strip hidden" id="attachments-strip"></div>
         <div class="attachment-errors hidden" id="attachment-errors"></div>

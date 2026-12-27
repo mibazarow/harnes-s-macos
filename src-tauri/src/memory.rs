@@ -613,6 +613,7 @@ pub async fn curate_memory(
                 "SELECT id, role, text FROM messages
                  WHERE id > ?1 AND role IN ('user', 'assistant')
                    AND trim(text) <> '' AND status <> 'running'
+                   AND COALESCE(kind, '') = ''
                    AND text NOT LIKE '_Ответ прерван._%' AND text NOT LIKE '_Пустой ответ._%'
                  ORDER BY id ASC LIMIT 40",
             )

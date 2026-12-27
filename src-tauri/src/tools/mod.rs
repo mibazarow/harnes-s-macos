@@ -156,6 +156,9 @@ pub struct ToolRegistry {
     pub processes: HashMap<String, std::process::Child>,
     pub todo_carried_over: bool,
     pub ask: Option<AskBridge>,
+    /// Tools hidden from this run (for example, interactive/non-isolated tools
+    /// in one-shot subagent tasks).
+    pub disabled_tools: HashSet<String>,
 }
 
 impl ToolRegistry {
@@ -169,6 +172,7 @@ impl ToolRegistry {
             processes: HashMap::new(),
             todo_carried_over: false,
             ask: None,
+            disabled_tools: HashSet::new(),
         }
     }
 
@@ -300,6 +304,7 @@ impl ToolRegistry {
     pub fn schemas(&self) -> Vec<ToolSchema> {
         all_definitions()
             .filter(|d| d.exposure != Exposure::Deferred || self.loaded_deferred.contains(d.name))
+            .filter(|d| !self.disabled_tools.contains(d.name))
             .map(Self::schema_from_definition)
             .collect()
     }
@@ -318,6 +323,12 @@ impl ToolRegistry {
         let args: Value = serde_json::from_str(&call.arguments).unwrap_or_else(|_| json!({}));
         if Self::find(&call.name).is_none() && !call.name.starts_with("mcp__") {
             return ToolResult::err(format!("неизвестный инструмент: {}", call.name));
+        }
+        if self.disabled_tools.contains(&call.name) {
+            return ToolResult::err(format!(
+                "инструмент {} недоступен в фоновой задаче субагента",
+                call.name
+            ));
         }
         let started_at = crate::storage::now_iso8601();
         let started = Instant::now();

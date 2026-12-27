@@ -1,4 +1,4 @@
-//! Schema and migrations v1..v48, ported from `Storage/AppDatabase.swift`.
+//! Schema and migrations v1..v49, ported from `Storage/AppDatabase.swift`.
 //!
 //! The SQL text is kept byte-compatible with GRDB: SQLite stores the original
 //! CREATE statements in `sqlite_master`, and the Swift app must keep opening a
@@ -56,9 +56,10 @@ pub const MIGRATIONS: &[&str] = &[
     "v46_file_version_content_hash",
     "v47_messages_warning",
     "v48_message_attachments",
+    "v49_subagent_tasks",
 ];
 
-pub const SCHEMA_VERSION: i64 = 48;
+pub const SCHEMA_VERSION: i64 = 49;
 
 /// Runs pending migrations in order and records them in `grdb_migrations`.
 pub fn migrate(conn: &mut Connection) -> Result<()> {
@@ -954,6 +955,32 @@ fn apply_migration(tx: &Transaction<'_>, version: usize) -> Result<()> {
                 tx.execute("ALTER TABLE messages ADD COLUMN attachments TEXT;", [])?;
             }
             Ok(())
+        }
+        49 => {
+            if !has_column(tx, "messages", "kind")? {
+                tx.execute("ALTER TABLE messages ADD COLUMN kind TEXT;", [])?;
+            }
+            if !has_column(tx, "messages", "task_id")? {
+                tx.execute("ALTER TABLE messages ADD COLUMN task_id TEXT;", [])?;
+            }
+            run(
+                tx,
+                r#"
+                CREATE TABLE IF NOT EXISTS subagent_tasks (
+                    id                  TEXT PRIMARY KEY,
+                    prompt              TEXT NOT NULL,
+                    summary             TEXT NOT NULL DEFAULT '',
+                    status              TEXT NOT NULL DEFAULT 'running',
+                    error               TEXT,
+                    request_message_id  INTEGER,
+                    report_message_id   INTEGER,
+                    created_at          TEXT NOT NULL,
+                    updated_at          TEXT NOT NULL,
+                    finished_at         TEXT
+                );
+                CREATE INDEX IF NOT EXISTS idx_subagent_tasks_status ON subagent_tasks(status);
+                "#,
+            )
         }
         _ => Ok(()),
     }

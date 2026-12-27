@@ -73,6 +73,12 @@
   ],
   [
     "index",
+    "idx_subagent_tasks_status",
+    "subagent_tasks",
+    "CREATE INDEX idx_subagent_tasks_status ON subagent_tasks(status)"
+  ],
+  [
+    "index",
     "idx_trash_restored",
     "trash",
     "CREATE INDEX idx_trash_restored ON trash(restored)"
@@ -253,6 +259,12 @@
   ],
   [
     "index",
+    "sqlite_autoindex_subagent_tasks_1",
+    "subagent_tasks",
+    ""
+  ],
+  [
+    "index",
     "sqlite_autoindex_tasks_1",
     "tasks",
     ""
@@ -399,7 +411,7 @@
     "table",
     "messages",
     "messages",
-    "CREATE TABLE messages (\n    id         INTEGER PRIMARY KEY AUTOINCREMENT,\n    role       TEXT NOT NULL,\n    text       TEXT NOT NULL,\n    reasoning  TEXT,\n    created_at TEXT NOT NULL\n, exchanges TEXT, tools TEXT, client_id TEXT, run_id TEXT, status TEXT NOT NULL DEFAULT 'complete', sequence INTEGER, updated_at TEXT, project_id TEXT, memory_receipt TEXT, warning TEXT, attachments TEXT)"
+    "CREATE TABLE messages (\n    id         INTEGER PRIMARY KEY AUTOINCREMENT,\n    role       TEXT NOT NULL,\n    text       TEXT NOT NULL,\n    reasoning  TEXT,\n    created_at TEXT NOT NULL\n, exchanges TEXT, tools TEXT, client_id TEXT, run_id TEXT, status TEXT NOT NULL DEFAULT 'complete', sequence INTEGER, updated_at TEXT, project_id TEXT, memory_receipt TEXT, warning TEXT, attachments TEXT, kind TEXT, task_id TEXT)"
   ],
   [
     "table",
@@ -472,6 +484,12 @@
     "sqlite_sequence",
     "sqlite_sequence",
     "CREATE TABLE sqlite_sequence(name,seq)"
+  ],
+  [
+    "table",
+    "subagent_tasks",
+    "subagent_tasks",
+    "CREATE TABLE subagent_tasks (\n    id                  TEXT PRIMARY KEY,\n    prompt              TEXT NOT NULL,\n    summary             TEXT NOT NULL DEFAULT '',\n    status              TEXT NOT NULL DEFAULT 'running',\n    error               TEXT,\n    request_message_id  INTEGER,\n    report_message_id   INTEGER,\n    created_at          TEXT NOT NULL,\n    updated_at          TEXT NOT NULL,\n    finished_at         TEXT\n)"
   ],
   [
     "table",

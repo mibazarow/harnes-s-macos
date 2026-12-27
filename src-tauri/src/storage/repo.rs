@@ -125,6 +125,8 @@ pub struct Message {
     pub memory_receipt: Option<String>,
     pub warning: Option<String>,
     pub attachments: Option<String>,
+    pub kind: Option<String>,
+    pub task_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -137,12 +139,46 @@ pub struct NewMessage {
     pub project_id: Option<String>,
     pub warning: Option<String>,
     pub attachments: Option<String>,
+    pub kind: Option<String>,
+    pub task_id: Option<String>,
     /// Empty means the historical `complete` status.
     pub status: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SubagentTask {
+    pub id: String,
+    pub prompt: String,
+    pub summary: String,
+    /// `running`, `complete`, `failed` or `cancelled`.
+    pub status: String,
+    pub error: Option<String>,
+    pub request_message_id: Option<i64>,
+    pub report_message_id: Option<i64>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub finished_at: Option<String>,
+}
+
+fn subagent_task_from_row(row: &Row<'_>) -> rusqlite::Result<SubagentTask> {
+    Ok(SubagentTask {
+        id: row.get("id")?,
+        prompt: row.get("prompt")?,
+        summary: row.get("summary")?,
+        status: row.get("status")?,
+        error: row.get("error")?,
+        request_message_id: row.get("request_message_id")?,
+        report_message_id: row.get("report_message_id")?,
+        created_at: row.get("created_at")?,
+        updated_at: row.get("updated_at")?,
+        finished_at: row.get("finished_at")?,
+    })
+}
+
 pub const INTERRUPTED_MESSAGE_WARNING: &str =
     "Прервано: приложение закрылось во время выполнения ответа.";
+pub const INTERRUPTED_SUBAGENT_ERROR: &str =
+    "Прервано: приложение закрылось во время выполнения задачи субагента.";
 
 fn message_from_row(row: &Row<'_>) -> rusqlite::Result<Message> {
     Ok(Message {
@@ -162,6 +198,8 @@ fn message_from_row(row: &Row<'_>) -> rusqlite::Result<Message> {
         memory_receipt: row.get("memory_receipt")?,
         warning: row.get("warning")?,
         attachments: row.get("attachments")?,
+        kind: row.get("kind")?,
+        task_id: row.get("task_id")?,
     })
 }
 
@@ -689,8 +727,8 @@ impl Storage {
         self.conn.execute(
             r#"INSERT INTO messages (
                 role, text, reasoning, created_at, client_id, run_id, status,
-                sequence, updated_at, project_id, warning, attachments
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?4, ?9, ?10, ?11)"#,
+                sequence, updated_at, project_id, warning, attachments, kind, task_id
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?4, ?9, ?10, ?11, ?12, ?13)"#,
             params![
                 message.role,
                 message.text,
@@ -703,6 +741,8 @@ impl Storage {
                 message.project_id,
                 message.warning,
                 message.attachments,
+                message.kind,
+                message.task_id,
             ],
         )?;
         let id = self.conn.last_insert_rowid();
@@ -821,6 +861,87 @@ impl Storage {
         )?;
         let rows = stmt.query_map(params![query, limit], message_from_row)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    // ----- subagent tasks -----
+
+    pub fn add_subagent_task(&self, task: SubagentTask) -> Result<SubagentTask> {
+        self.conn.execute(
+            r#"INSERT INTO subagent_tasks (
+                id, prompt, summary, status, error, request_message_id,
+                report_message_id, created_at, updated_at, finished_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"#,
+            params![
+                task.id,
+                task.prompt,
+                task.summary,
+                task.status,
+                task.error,
+                task.request_message_id,
+                task.report_message_id,
+                task.created_at,
+                task.updated_at,
+                task.finished_at,
+            ],
+        )?;
+        self.get_subagent_task(&task.id)?
+            .ok_or_else(|| StorageError::Invalid("задача субагента не записалась".into()))
+    }
+
+    pub fn get_subagent_task(&self, id: &str) -> Result<Option<SubagentTask>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT * FROM subagent_tasks WHERE id = ?1",
+                [id],
+                subagent_task_from_row,
+            )
+            .optional()?)
+    }
+
+    pub fn list_subagent_tasks(&self, limit: i64) -> Result<Vec<SubagentTask>> {
+        let limit = limit.clamp(1, 500);
+        let mut stmt = self.conn.prepare(
+            "SELECT * FROM subagent_tasks ORDER BY created_at DESC, rowid DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map([limit], subagent_task_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn update_subagent_task_summary(&self, id: &str, summary: &str, now: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE subagent_tasks SET summary = ?1, updated_at = ?2 WHERE id = ?3",
+            params![summary, now, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn finish_subagent_task(
+        &self,
+        id: &str,
+        status: &str,
+        error: Option<&str>,
+        report_message_id: Option<i64>,
+        now: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE subagent_tasks
+             SET status = ?1, error = ?2, report_message_id = ?3, updated_at = ?4, finished_at = ?4
+             WHERE id = ?5",
+            params![status, error, report_message_id, now, id],
+        )?;
+        Ok(())
+    }
+
+    /// Closes subagent tasks left `running` by a killed process.
+    pub fn recover_interrupted_subagent_tasks(&self, now: &str) -> Result<usize> {
+        let changed = self.conn.execute(
+            "UPDATE subagent_tasks
+             SET status = 'failed', error = ?1, updated_at = ?2, finished_at = ?2
+             WHERE status = 'running'",
+            params![INTERRUPTED_SUBAGENT_ERROR, now],
+        )?;
+        Ok(changed)
     }
 
     // ----- memory -----
