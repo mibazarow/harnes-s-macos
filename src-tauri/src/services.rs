@@ -139,7 +139,7 @@ pub mod mcp_client {
                 "params": {
                     "protocolVersion": "2024-11-05",
                     "capabilities": {},
-                    "clientInfo": {"name": "HARNESS-S", "version": "2.6.1"}
+                    "clientInfo": {"name": "HARNESS-S", "version": "2.6.2"}
                 }
             })).await?;
             let _ = read_response(&mut lines, 1).await?;

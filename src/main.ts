@@ -29,7 +29,12 @@ interface ToolTrace {
   running: boolean;
 }
 
-let currentStream: { text: string; reasoning: string; tools: ToolTrace[] } | null = null;
+interface StreamBlock {
+  kind: "text" | "tools";
+  text: string;
+  tools: ToolTrace[];
+}
+let currentStream: { reasoning: string; blocks: StreamBlock[] } | null = null;
 let streamingFrame: number | null = null;
 let streamingDirty = { text: false, reasoning: false, tools: false };
 let stickToBottom = true;
@@ -463,8 +468,53 @@ function renderToolStack(tools: ToolTrace[], animateSwitch = false): string {
   </div>`;
 }
 
-function renderTools(events: Json[]): string {
-  return renderToolStack(normalizeTools(events));
+function messageBlocksHtml(events: Json[], text: string): string {
+  type Block = { kind: "text"; text: string } | { kind: "tools"; tools: ToolTrace[] };
+  const blocks: Block[] = [];
+  const hasOffsets = events.some((event) =>
+    typeof event.textOffset === "number" || typeof event.text_offset === "number"
+  );
+  if (!hasOffsets) {
+    // Rows written before textOffset: keep the old layout (calls above the answer text).
+    const traces = normalizeTools(events);
+    if (traces.length > 0) blocks.push({ kind: "tools", tools: traces });
+    if (text.trim()) blocks.push({ kind: "text", text });
+  } else {
+    const groups: { offset: number; events: Json[] }[] = [];
+    for (const event of events) {
+      const raw = event.textOffset ?? event.text_offset ?? 0;
+      const offset = typeof raw === "number" ? Math.max(0, Math.min(raw, text.length)) : 0;
+      const last = groups[groups.length - 1];
+      if (last && last.offset === offset) last.events.push(event);
+      else groups.push({ offset, events: [event] });
+    }
+    const prepared: { offset: number; events: Json[] }[] = [];
+    for (const group of groups) {
+      if (prepared.length) {
+        const lastOffset = prepared[prepared.length - 1].offset;
+        if (!text.slice(lastOffset, group.offset).trim()) {
+          prepared[prepared.length - 1].events.push(...group.events);
+          continue;
+        }
+      }
+      prepared.push({ offset: group.offset, events: [...group.events] });
+    }
+    let cursor = 0;
+    for (const group of prepared) {
+      const offset = Math.max(cursor, group.offset);
+      const chunk = text.slice(cursor, offset);
+      if (chunk.trim()) blocks.push({ kind: "text", text: chunk });
+      const traces = normalizeTools(group.events);
+      if (traces.length > 0) blocks.push({ kind: "tools", tools: traces });
+      cursor = offset;
+    }
+    const tail = text.slice(cursor);
+    if (tail.trim()) blocks.push({ kind: "text", text: tail });
+  }
+  return blocks.map((block) => block.kind === "text"
+    ? `<div class="msg-text-block">${renderMarkdown(block.text)}</div>`
+    : `<div class="msg-tools-block">${renderToolStack(block.tools)}</div>`
+  ).join("");
 }
 
 function attachToolHandlers(root: ParentNode): void {
@@ -510,7 +560,7 @@ function messageHtml(message: Json): string {
   const tools = parseToolEvents(message.tools);
   const body = role === "user"
     ? `<p>${escapeHtml(message.text || "").replace(/\n/g, "<br>")}</p>`
-    : `${renderReasoning(message.reasoning || "")}${renderTools(tools)}${renderMarkdown(message.text || "")}`;
+    : `${renderReasoning(message.reasoning || "")}${messageBlocksHtml(tools, message.text || "")}`;
   return `<div class="msg ${role}" data-id="${message.id ?? ""}"><div class="body">${body}</div></div>`;
 }
 
@@ -530,11 +580,26 @@ function attachReasoningHandlers(root: ParentNode): void {
   });
 }
 
-function streamingBodyHtml(stream: { text: string; reasoning: string; tools: ToolTrace[] }): string {
-  const hasText = Boolean(stream.text);
+function statusLineHtml(reasoning: string): string {
+  return `<div class="status-line"><span class="pulse"></span><span>${reasoning.trim() ? "Размышляю…" : "Думаю…"}</span></div>`;
+}
+
+function renderStreamBlock(block: StreamBlock, index: number): string {
+  if (block.kind === "text") {
+    return `<div class="stream-text-block" data-block-index="${index}">${renderMarkdown(block.text)}</div>`;
+  }
+  return `<div class="stream-tools-block" data-block-index="${index}">${renderToolStack(block.tools)}</div>`;
+}
+
+function renderStreamBlocks(stream: { reasoning: string; blocks: StreamBlock[] }): string {
+  const hasText = stream.blocks.some((block) => block.kind === "text" && block.text);
+  const html = stream.blocks.map(renderStreamBlock).join("");
+  return html + (hasText ? "" : statusLineHtml(stream.reasoning));
+}
+
+function streamingBodyHtml(stream: { reasoning: string; blocks: StreamBlock[] }): string {
   return `<div class="reasoning-slot">${renderReasoning(stream.reasoning)}</div>
-    <div class="tools-slot">${renderToolStack(stream.tools)}</div>
-    <div class="streaming-text-slot ${hasText ? "has-text" : ""}">${hasText ? renderMarkdown(stream.text) : `<div class="status-line"><span class="pulse"></span><span>${stream.reasoning.trim() ? "Размышляю…" : "Думаю…"}</span></div>`}</div>`;
+    <div class="stream-blocks" data-rendered-blocks="${stream.blocks.length}">${renderStreamBlocks(stream)}</div>`;
 }
 
 function renderThread(scrollToBottom = true): void {
@@ -612,39 +677,18 @@ function flushStreaming(): void {
     }
   }
 
+  const renderBlocks = (): HTMLElement | null => {
+    const container = body.querySelector<HTMLElement>(".stream-blocks");
+    if (!container) return null;
+    container.innerHTML = renderStreamBlocks(stream);
+    container.dataset.renderedBlocks = String(stream.blocks.length);
+    attachToolHandlers(container);
+    return container;
+  };
+
   if (streamingDirty.tools) {
     streamingDirty.tools = false;
-    const slot = body.querySelector<HTMLElement>(".tools-slot");
-    if (slot) {
-      const oldStack = slot.querySelector<HTMLElement>(".tool-stack");
-      const oldHead = oldStack?.querySelector<HTMLElement>(".tool-now");
-      const wasExpanded = Boolean(oldStack && !oldStack.classList.contains("collapsed"));
-      const oldName = oldHead?.dataset.toolName ?? "";
-      const oldSummary = oldHead?.dataset.toolSummary ?? "";
-      const oldKey = oldHead?.dataset.toolKey ?? "";
-      const openKeys = new Set<string>();
-      slot.querySelectorAll<HTMLElement>(".tool-row.open").forEach((row) => {
-        if (row.dataset.toolKey) openKeys.add(row.dataset.toolKey);
-      });
-      const next = currentTool(stream.tools);
-      const nextRunning = Boolean(next?.running);
-      const switched = Boolean(oldHead && next && (
-        oldName !== next.name || oldSummary !== next.summary ||
-        (nextRunning && oldKey !== next.key)
-      ));
-      const animateSwitch = Boolean(nextRunning) && (!oldHead || switched);
-      slot.innerHTML = renderToolStack(stream.tools, animateSwitch);
-      const stack = slot.querySelector<HTMLElement>(".tool-stack");
-      // While a call is running the block stays a single line; once the sequence
-      // has finished, keep the expanded list if the person opened it.
-      if (stack && wasExpanded && !nextRunning) stack.classList.remove("collapsed");
-      if (openKeys.size > 0) {
-        slot.querySelectorAll<HTMLElement>(".tool-row").forEach((row) => {
-          if (row.dataset.toolKey && openKeys.has(row.dataset.toolKey)) row.classList.add("open");
-        });
-      }
-      attachToolHandlers(slot);
-    }
+    renderBlocks();
   }
 
   if (streamingDirty.text) {
@@ -661,14 +705,21 @@ function flushStreaming(): void {
     } else {
       streamingDirty.text = false;
       lastTextPaint = now;
-      const slot = body.querySelector<HTMLElement>(".streaming-text-slot");
-      if (slot) {
-        if (stream.text) {
-          slot.classList.add("has-text");
-          slot.innerHTML = renderMarkdown(stream.text);
-        } else {
-          slot.classList.remove("has-text");
-          slot.innerHTML = `<div class="status-line"><span class="pulse"></span><span>${stream.reasoning.trim() ? "Размышляю…" : "Думаю…"}</span></div>`;
+      const container = body.querySelector<HTMLElement>(".stream-blocks");
+      if (container) {
+        const rendered = Number(container.dataset.renderedBlocks ?? -1);
+        const lastIndex = stream.blocks.length - 1;
+        const lastBlock = stream.blocks[lastIndex];
+        if (rendered !== stream.blocks.length) {
+          renderBlocks();
+        } else if (lastBlock?.kind === "text") {
+          const slot = container.querySelector<HTMLElement>(
+            `.stream-text-block[data-block-index="${lastIndex}"]`
+          );
+          if (slot) {
+            slot.innerHTML = renderMarkdown(lastBlock.text);
+            if (lastBlock.text) container.querySelector(".status-line")?.remove();
+          }
         }
       }
     }
@@ -892,7 +943,7 @@ async function drainMessageQueue(): Promise<void> {
 async function sendNow(item: QueuedMessage): Promise<void> {
   const text = item.text;
   streaming = true;
-  currentStream = { text: "", reasoning: "", tools: [] };
+  currentStream = { reasoning: "", blocks: [] };
   streamingDirty = { text: false, reasoning: false, tools: false };
   lastTextPaint = 0;
   if (pendingTextPaintTimer !== null) {
@@ -1485,24 +1536,39 @@ async function wireEvents(): Promise<void> {
       case "stepStarted": {
         const step = Number(payload.step ?? 0);
         if (step > 0) {
-          currentStream.text = ensureStepParagraph(currentStream.text);
+          const last = currentStream.blocks[currentStream.blocks.length - 1];
+          if (last?.kind === "text") {
+            last.text = ensureStepParagraph(last.text);
+            scheduleStreamingUpdate("text");
+          }
           currentStream.reasoning = ensureStepParagraph(currentStream.reasoning);
-          if (currentStream.text) scheduleStreamingUpdate("text");
           if (currentStream.reasoning) scheduleStreamingUpdate("reasoning");
         }
         break;
       }
-      case "delta":
-        currentStream.text += payload.text ?? "";
+      case "delta": {
+        const delta = String(payload.text ?? "");
+        const last = currentStream.blocks[currentStream.blocks.length - 1];
+        if (last?.kind === "text") last.text += delta;
+        else currentStream.blocks.push({ kind: "text", text: delta, tools: [] });
         scheduleStreamingUpdate("text");
         break;
+      }
       case "reasoning":
         currentStream.reasoning += payload.text ?? "";
         scheduleStreamingUpdate("reasoning");
         break;
-      case "toolStarted":
-        currentStream.tools.push({
-          key: `pending-${currentStream.tools.length}`,
+      case "toolStarted": {
+        const last = currentStream.blocks[currentStream.blocks.length - 1];
+        let block: StreamBlock;
+        if (last?.kind === "tools") {
+          block = last;
+        } else {
+          block = { kind: "tools", text: "", tools: [] };
+          currentStream.blocks.push(block);
+        }
+        block.tools.push({
+          key: `pending-${block.tools.length}`,
           name: payload.name,
           summary: prettySummary(payload.name, payload.summary, ""),
           arguments: "",
@@ -1512,10 +1578,13 @@ async function wireEvents(): Promise<void> {
         });
         scheduleStreamingUpdate("tools");
         break;
+      }
       case "toolFinished": {
         const argumentsText = String(payload.arguments ?? "");
+        const block = [...currentStream.blocks].reverse().find((item) => item.kind === "tools");
+        const fallbackIndex = block?.tools.length ?? 0;
         const entry: ToolTrace = {
-          key: String(payload.call_id ?? payload.callID ?? `finished-${currentStream.tools.length}`),
+          key: String(payload.call_id ?? payload.callID ?? `finished-${fallbackIndex}`),
           name: payload.name,
           summary: prettySummary(payload.name, payload.summary, argumentsText),
           arguments: argumentsText,
@@ -1523,9 +1592,13 @@ async function wireEvents(): Promise<void> {
           isError: Boolean(payload.is_error ?? payload.isError),
           running: false,
         };
-        let index = currentStream.tools.findIndex((tool) => tool.running && tool.name === payload.name);
-        if (index < 0) index = currentStream.tools.findIndex((tool) => tool.key === entry.key);
-        if (index >= 0) currentStream.tools[index] = entry; else currentStream.tools.push(entry);
+        if (block) {
+          let index = block.tools.findIndex((tool) => tool.running && tool.name === payload.name);
+          if (index < 0) index = block.tools.findIndex((tool) => tool.key === entry.key);
+          if (index >= 0) block.tools[index] = entry; else block.tools.push(entry);
+        } else {
+          currentStream.blocks.push({ kind: "tools", text: "", tools: [entry] });
+        }
         scheduleStreamingUpdate("tools");
         break;
       }

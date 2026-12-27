@@ -8,6 +8,8 @@ use super::{
 };
 use rusqlite::{params, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 // ---------- providers ----------
 
@@ -372,6 +374,40 @@ pub struct FileVersion {
     pub path: String,
     pub stored_at: String,
     pub created_at: String,
+    #[serde(default)]
+    pub content_hash: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PruneReport {
+    pub rows_deleted: usize,
+    pub files_deleted: usize,
+    pub errors: usize,
+}
+
+/// Snapshot file for a version row: `stored_at` when it is an existing path, else
+/// the legacy `<sha256(path)>.v<id>` name under the versions directory. Returns the
+/// preferred path even when the file is missing so callers can report/clean it.
+pub fn resolve_version_file(
+    versions_dir: Option<&Path>,
+    path: &str,
+    version: &FileVersion,
+) -> Option<PathBuf> {
+    let stored = PathBuf::from(&version.stored_at);
+    if !version.stored_at.trim().is_empty() && stored.is_file() {
+        return Some(stored);
+    }
+    if let Some(dir) = versions_dir {
+        let legacy = dir.join(format!("{}.v{}", sha256_hex(path.as_bytes()), version.id));
+        if legacy.is_file() {
+            return Some(legacy);
+        }
+    }
+    if !version.stored_at.trim().is_empty() {
+        Some(stored)
+    } else {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1409,12 +1445,13 @@ impl Storage {
             path: path.into(),
             stored_at: stored_at.into(),
             created_at: now,
+            content_hash: None,
         })
     }
 
     pub fn list_file_versions(&self, path: &str) -> Result<Vec<FileVersion>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, path, stored_at, created_at FROM file_versions
+            "SELECT id, path, stored_at, created_at, content_hash FROM file_versions
              WHERE path = ?1 ORDER BY id DESC",
         )?;
         let rows = stmt.query_map([path], |row| {
@@ -1423,9 +1460,167 @@ impl Storage {
                 path: row.get(1)?,
                 stored_at: row.get(2)?,
                 created_at: row.get(3)?,
+                content_hash: row.get(4)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Deletes file_versions rows older than `days` (except the latest row per path
+    /// when `keep_latest_per_path` is set) and removes missing-file orphans. Files
+    /// are removed before their rows; a failing file is skipped, not fatal.
+    pub fn prune_file_versions(&self, days: i64, keep_latest_per_path: bool) -> Result<PruneReport> {
+        let versions_dir = self.path.as_ref().and_then(|path| {
+            let db_dir = path.parent()?;
+            let data_dir = if db_dir.file_name().and_then(|name| name.to_str()) == Some("database") {
+                db_dir.parent()?
+            } else {
+                db_dir
+            };
+            Some(data_dir.join("versions"))
+        });
+        self.prune_file_versions_in(versions_dir.as_deref(), days, keep_latest_per_path)
+    }
+
+    pub fn prune_file_versions_in(
+        &self,
+        versions_dir: Option<&Path>,
+        days: i64,
+        keep_latest_per_path: bool,
+    ) -> Result<PruneReport> {
+        let cutoff_epoch = now_epoch_seconds() - days.max(0) * 86_400;
+        let mut report = PruneReport::default();
+        let mut stmt = self.conn.prepare(
+            "SELECT id, path, stored_at, created_at, content_hash
+             FROM file_versions ORDER BY path, id DESC",
+        )?;
+        let rows: Vec<FileVersion> = stmt
+            .query_map([], |row| {
+                Ok(FileVersion {
+                    id: row.get(0)?,
+                    path: row.get(1)?,
+                    stored_at: row.get(2)?,
+                    created_at: row.get(3)?,
+                    content_hash: row.get(4)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+        self.prune_version_rows(&rows, versions_dir, cutoff_epoch, keep_latest_per_path, &mut report);
+        if let Some(dir) = versions_dir {
+            self.prune_orphan_version_files(dir, cutoff_epoch, &mut report);
+        }
+        Ok(report)
+    }
+
+    /// Per-path prune used right after snapshot_file: cheap indexed query, keeps
+    /// the newest version of this path regardless of age.
+    pub fn prune_file_versions_for_path(
+        &self,
+        path: &str,
+        versions_dir: Option<&Path>,
+        days: i64,
+    ) -> Result<PruneReport> {
+        let cutoff_epoch = now_epoch_seconds() - days.max(0) * 86_400;
+        let rows = self.list_file_versions(path)?;
+        let mut report = PruneReport::default();
+        self.prune_version_rows(&rows, versions_dir, cutoff_epoch, true, &mut report);
+        Ok(report)
+    }
+
+    fn prune_version_rows(
+        &self,
+        rows: &[FileVersion],
+        versions_dir: Option<&Path>,
+        cutoff_epoch: i64,
+        keep_latest_per_path: bool,
+        report: &mut PruneReport,
+    ) {
+        let mut latest_per_path: HashMap<&str, i64> = HashMap::new();
+        for row in rows {
+            latest_per_path
+                .entry(row.path.as_str())
+                .and_modify(|latest| *latest = (*latest).max(row.id))
+                .or_insert(row.id);
+        }
+        for row in rows {
+            let is_latest = keep_latest_per_path
+                && latest_per_path.get(row.path.as_str()).copied() == Some(row.id);
+            let stale = parse_iso8601(&row.created_at)
+                .map(|created| created < cutoff_epoch)
+                .unwrap_or(false);
+            let file_path = resolve_version_file(versions_dir, &row.path, row);
+            let file_missing = file_path.as_ref().map(|path| !path.is_file()).unwrap_or(true);
+            if !file_missing && !stale {
+                continue;
+            }
+            if !file_missing && stale && is_latest {
+                continue;
+            }
+            if let Some(file_path) = file_path
+                && file_path.is_file()
+            {
+                match std::fs::remove_file(&file_path) {
+                    Ok(()) => report.files_deleted += 1,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        eprintln!("file_versions prune: не удалось удалить {}: {error}", file_path.display());
+                        report.errors += 1;
+                        continue;
+                    }
+                }
+            }
+            match self.conn.execute("DELETE FROM file_versions WHERE id = ?1", [row.id]) {
+                Ok(_) => report.rows_deleted += 1,
+                Err(error) => {
+                    eprintln!("file_versions prune: не удалось удалить строку #{}: {error}", row.id);
+                    report.errors += 1;
+                }
+            }
+        }
+    }
+
+    fn prune_orphan_version_files(&self, dir: &Path, cutoff_epoch: i64, report: &mut PruneReport) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        let mut stmt = match self.conn.prepare("SELECT stored_at FROM file_versions") {
+            Ok(stmt) => stmt,
+            Err(error) => {
+                eprintln!("file_versions prune: не удалось прочитать строки: {error}");
+                report.errors += 1;
+                return;
+            }
+        };
+        let referenced: HashSet<String> = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map(|rows| rows.flatten().collect())
+            .unwrap_or_default();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(metadata) = entry.metadata() else { continue };
+            if !metadata.is_file() {
+                continue;
+            }
+            if referenced.contains(&path.to_string_lossy().into_owned()) {
+                continue;
+            }
+            let mtime = metadata
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|duration| duration.as_secs() as i64)
+                .unwrap_or(0);
+            if mtime >= cutoff_epoch {
+                continue;
+            }
+            match std::fs::remove_file(&path) {
+                Ok(()) => report.files_deleted += 1,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    eprintln!("file_versions prune: не удалось удалить сироту {}: {error}", path.display());
+                    report.errors += 1;
+                }
+            }
+        }
     }
 
     pub fn add_trash(&self, original_path: &str, stored_path: &str) -> Result<i64> {

@@ -132,6 +132,8 @@ impl<'a> AgentLoop<'a> {
         let mut step = 0usize;
         let mut guard = LoopGuard::new(8, 24, 5, 20);
         let mut run_output_chars = 0usize;
+        let mut saw_todo = false;
+        let mut calls_since_todo_update = 0usize;
 
         loop {
             if self.is_aborted() {
@@ -225,6 +227,19 @@ impl<'a> AgentLoop<'a> {
                     image_path: image_path(&result.output),
                 });
                 messages.push(ProviderMessage::tool(guarded, &call.id));
+            }
+            if calls.iter().any(|call| call.name == "todowrite") {
+                saw_todo = true;
+                calls_since_todo_update = 0;
+            } else {
+                calls_since_todo_update += calls.len();
+            }
+            if saw_todo {
+                let todos = crate::todos::TodoStore::load(self.storage);
+                if let Some(nudge) = todos.nudge(calls_since_todo_update) {
+                    messages.push(ProviderMessage::new(Role::System, nudge));
+                    calls_since_todo_update = 0;
+                }
             }
             let stuck = guard.record(
                 LoopGuard::call_signature(&calls),

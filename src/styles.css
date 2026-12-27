@@ -394,7 +394,15 @@ mark.search-hit { background: #F3D8A9; color: inherit; border-radius: 2px; }
 /* Плавность без свистоперделок: один мягкий вход стрима, курсор и переходы. */
 #streaming-msg .body { animation: stream-in .18s ease-out; }
 @keyframes stream-in { from { opacity: .7; transform: translateY(2px); } to { opacity: 1; transform: translateY(0); } }
-.streaming-text-slot.has-text::after {
+.msg-text-block, .msg-tools-block, .stream-text-block, .stream-tools-block { min-width: 0; }
+.msg-text-block > :last-child, .stream-text-block > :last-child { margin-bottom: 0; }
+.msg-tools-block .tool-stack, .stream-tools-block .tool-stack { margin: 0; }
+.stream-blocks { display: flex; flex-direction: column; gap: 10px; }
+.msg.assistant .body > .msg-text-block + .msg-tools-block,
+.msg.assistant .body > .msg-tools-block + .msg-text-block,
+.msg.assistant .body > .msg-text-block + .msg-text-block,
+.msg.assistant .body > .msg-tools-block + .msg-tools-block { margin-top: 10px; }
+.stream-text-block:last-child::after {
   content: ""; display: inline-block; width: 2px; height: 1em;
   margin-left: 2px; vertical-align: -2px; background: var(--accent);
   animation: stream-caret 1s steps(1) infinite;

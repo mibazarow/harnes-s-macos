@@ -12,6 +12,7 @@ pub mod scheduler;
 pub mod services;
 pub mod storage;
 pub mod style;
+pub mod todos;
 pub mod tools;
 
 use agent::{AgentEvent, AgentLoop, CompactionService};
@@ -159,6 +160,35 @@ fn append_prompt_settings(system: &mut String, settings: &AppSettings) {
     }
     system.push_str("\n\n");
     system.push_str(&answer_length_instruction(&settings.answer_length));
+}
+
+/// Injects the open plan block into the system prompt. Returns whether the plan
+/// came from a previous turn so tool calls in this turn show the carried note.
+fn append_todo_prompt(system: &mut String, storage: &Storage) -> bool {
+    let mut todos = todos::TodoStore::load(storage);
+    todos.begin_turn();
+    let carried = todos.carried_over;
+    if !todos.open_items().is_empty() {
+        let (clipped, omitted) = context::clip_block(&todos.summary(), 2_400);
+        let mut block = format!(
+            "\n\n# Open plan\n{clipped}\nKeep it current: mark progress with `todowrite` (items, update or complete)."
+        );
+        if omitted > 0 {
+            block.push_str(&format!("\n{}", context::omitted_line(omitted)));
+        }
+        system.push_str(&block);
+    }
+    carried
+}
+
+fn record_tool_event(events: &mut Vec<Value>, event: &AgentEvent, text: &str) {
+    let mut value = serde_json::to_value(event).unwrap_or(Value::Null);
+    if matches!(event, AgentEvent::ToolStarted { .. } | AgentEvent::ToolFinished { .. })
+        && let Some(object) = value.as_object_mut()
+    {
+        object.insert("textOffset".into(), json!(text.encode_utf16().count()));
+    }
+    events.push(value);
 }
 
 fn build_provider_history(
@@ -497,6 +527,9 @@ async fn scheduler_loop(runtime: SchedulerRuntime) {
     {
         let _ = SchedulerService::bootstrap(storage);
         let _ = SchedulerService::ensure_memory_report_schedule(storage);
+        if let Err(error) = storage.prune_file_versions(tools::VERSION_RETENTION_DAYS, true) {
+            eprintln!("versions prune при старте: {error}");
+        }
     }
     let period = std::time::Duration::from_secs(scheduler::TICK_SECONDS);
     let start = tokio::time::Instant::now() + period;
@@ -706,11 +739,13 @@ async fn run_scheduled_agent(
         system.push_str(&memory_block);
     }
     append_prompt_settings(&mut system, &settings);
+    let todo_carried_over = append_todo_prompt(&mut system, storage);
     settings.style.analyze_sample(&text);
     let _ = settings.save(&runtime.data_dir);
     let history = build_provider_history(&system, storage, &provider, &settings)?;
     let mut registry = ToolRegistry::new(workspace_path.to_path_buf(), runtime.data_dir.clone());
     registry.embedder = Some(embeddings::default_embedder());
+    registry.todo_carried_over = todo_carried_over;
     let mut full_text = String::new();
     let mut reasoning = String::new();
     let mut tool_events: Vec<Value> = Vec::new();
@@ -731,12 +766,14 @@ async fn run_scheduled_agent(
                 AgentEvent::Delta { text } => full_text.push_str(text),
                 AgentEvent::Reasoning { text } => reasoning.push_str(text),
                 AgentEvent::ToolStarted { .. } | AgentEvent::ToolFinished { .. } => {
-                    tool_events.push(serde_json::to_value(&event).unwrap_or(Value::Null));
+                    record_tool_event(&mut tool_events, &event, &full_text);
                 }
                 _ => {}
             }
         }).await.map_err(|error| error.to_string())
     };
+    let mut todo_store = todos::TodoStore::load(storage);
+    let _ = todo_store.clear_if_finished(storage);
     let assistant_text = if full_text.trim().is_empty() {
         match &result {
             Ok(()) => "_Пустой ответ._".to_string(),
@@ -876,12 +913,14 @@ async fn send_chat_core(
             system.push_str(&memory_block);
         }
     append_prompt_settings(&mut system, &settings);
+    let todo_carried_over = append_todo_prompt(&mut system, storage);
     settings.style.analyze_sample(&text);
     let _ = settings.save(&data_dir);
     let history = build_provider_history(&system, storage, &provider, &settings)?;
 
     let mut registry = ToolRegistry::new(workspace, data_dir.clone());
     registry.embedder = Some(embeddings::default_embedder());
+    registry.todo_carried_over = todo_carried_over;
     let mut full_text = String::new();
     let mut reasoning = String::new();
     let mut tool_events: Vec<Value> = Vec::new();
@@ -905,7 +944,7 @@ async fn send_chat_core(
                 AgentEvent::Delta { text } => full_text.push_str(text),
                 AgentEvent::Reasoning { text } => reasoning.push_str(text),
                 AgentEvent::ToolStarted { .. } | AgentEvent::ToolFinished { .. } => {
-                    tool_events.push(serde_json::to_value(&event).unwrap_or(Value::Null));
+                    record_tool_event(&mut tool_events, &event, &full_text);
                 }
                 _ => {}
             }
@@ -916,6 +955,8 @@ async fn send_chat_core(
     };
     let aborted = !state.running.load(std::sync::atomic::Ordering::SeqCst);
     state.running.store(false, std::sync::atomic::Ordering::SeqCst);
+    let mut todo_store = todos::TodoStore::load(storage);
+    let _ = todo_store.clear_if_finished(storage);
     let assistant_text = if full_text.trim().is_empty() {
         if aborted {
             "_Остановлено._".to_string()

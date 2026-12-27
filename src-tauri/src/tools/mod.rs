@@ -14,7 +14,9 @@ use crate::embeddings::{Embedder, EmbeddingsService};
 use crate::llm::ToolCall;
 use crate::memory::{MemoryService, SearchFilter};
 use crate::platform;
-use crate::storage::repo::{Artifact, MemoryInput, NewAction, NewMessage, ScheduleInput};
+use crate::storage::repo::{
+    resolve_version_file, Artifact, FileVersion, MemoryInput, NewAction, NewMessage, ScheduleInput,
+};
 use crate::storage::Storage;
 use catalog::{Exposure, DEFINITIONS};
 use regex::Regex;
@@ -22,6 +24,10 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+/// File snapshots older than this many days are pruned; the newest version of
+/// each path is always kept regardless of age.
+pub const VERSION_RETENTION_DAYS: i64 = 5;
 
 pub fn operation_hash(tool: &str, workspace: &Path, arguments: &str) -> String {
     let args: Value = serde_json::from_str(arguments).unwrap_or_else(|_| json!({}));
@@ -49,6 +55,7 @@ pub struct ToolRegistry {
     pub embedder: Option<Box<dyn Embedder>>,
     pub browser: portable::BrowserState,
     pub processes: HashMap<String, std::process::Child>,
+    pub todo_carried_over: bool,
 }
 
 impl ToolRegistry {
@@ -60,7 +67,103 @@ impl ToolRegistry {
             embedder: Some(crate::embeddings::default_embedder()),
             browser: portable::BrowserState::default(),
             processes: HashMap::new(),
+            todo_carried_over: false,
         }
+    }
+
+    /// Copies an existing file into `<data_dir>/versions` and records the restore
+    /// point. A missing file needs no snapshot. Any failure is an error: the caller
+    /// must cancel the mutation instead of changing the file without a restore point.
+    fn snapshot_file(&self, storage: &Storage, path: &Path) -> Result<Option<FileVersion>, String> {
+        if !path.exists() {
+            return Ok(None);
+        }
+        let dir = self.data_dir.join("versions");
+        let path_str = path.to_string_lossy().into_owned();
+        let failed = |detail: String| {
+            format!("Версия для восстановления не сохранена, изменение отменено: {detail}")
+        };
+        let bytes = std::fs::read(path).map_err(|error| failed(error.to_string()))?;
+        let hash = crate::storage::sha256_hex(&bytes);
+        // Same content as the last snapshot of this path: reuse it instead of
+        // creating a duplicate row/copy.
+        if let Some(mut latest) = storage
+            .list_file_versions(&path_str)
+            .map_err(|error| failed(error.to_string()))?
+            .into_iter()
+            .next()
+        {
+            let existing_path = resolve_version_file(Some(&dir), &path_str, &latest);
+            let exists = existing_path.as_ref().map(|path| path.is_file()).unwrap_or(false);
+            let existing_hash = latest.content_hash.clone().or_else(|| {
+                existing_path
+                    .as_ref()
+                    .filter(|path| path.is_file())
+                    .and_then(|path| std::fs::read(path).ok())
+                    .map(|bytes| crate::storage::sha256_hex(&bytes))
+            });
+            if exists && existing_hash.as_deref() == Some(hash.as_str()) {
+                if latest.content_hash.is_none()
+                    && let Err(error) = storage.conn.execute(
+                        "UPDATE file_versions SET content_hash = ?1 WHERE id = ?2",
+                        rusqlite::params![hash, latest.id],
+                    )
+                {
+                    eprintln!("file_versions: не удалось обновить хеш #{}: {error}", latest.id);
+                } else {
+                    latest.content_hash = Some(hash);
+                }
+                let _ = storage.prune_file_versions_for_path(
+                    &path_str,
+                    Some(&dir),
+                    VERSION_RETENTION_DAYS,
+                );
+                return Ok(Some(latest));
+            }
+        }
+        std::fs::create_dir_all(&dir).map_err(|error| failed(error.to_string()))?;
+        let created = crate::storage::now_iso8601();
+        storage
+            .conn
+            .execute(
+                "INSERT INTO file_versions (path, stored_at, created_at, content_hash)
+                 VALUES (?1, '', ?2, ?3)",
+                rusqlite::params![path_str, created, hash],
+            )
+            .map_err(|error| failed(error.to_string()))?;
+        let id = storage.conn.last_insert_rowid();
+        let snapshot = dir.join(format!(
+            "{}.v{}",
+            crate::storage::sha256_hex(path_str.as_bytes()),
+            id
+        ));
+        let snapshot_str = snapshot.to_string_lossy().into_owned();
+        if let Err(error) = std::fs::write(&snapshot, &bytes) {
+            let _ = storage.conn.execute("DELETE FROM file_versions WHERE id = ?1", [id]);
+            let _ = std::fs::remove_file(&snapshot);
+            return Err(failed(error.to_string()));
+        }
+        if let Err(error) = storage.conn.execute(
+            "UPDATE file_versions SET stored_at = ?1 WHERE id = ?2",
+            rusqlite::params![snapshot_str, id],
+        ) {
+            let _ = storage.conn.execute("DELETE FROM file_versions WHERE id = ?1", [id]);
+            let _ = std::fs::remove_file(&snapshot);
+            return Err(failed(error.to_string()));
+        }
+        let version = FileVersion {
+            id,
+            path: path_str.clone(),
+            stored_at: snapshot_str,
+            created_at: created,
+            content_hash: Some(hash),
+        };
+        if let Err(error) =
+            storage.prune_file_versions_for_path(&path_str, Some(&dir), VERSION_RETENTION_DAYS)
+        {
+            eprintln!("file_versions prune после снапшота: {error}");
+        }
+        Ok(Some(version))
     }
 
     pub fn definitions() -> &'static [catalog::ToolDef] { DEFINITIONS }
@@ -328,6 +431,7 @@ impl ToolRegistry {
                 if crate::safety::TruncationGuard::is_placeholder(content) {
                     return Err(crate::safety::TruncationGuard::warning(content));
                 }
+                self.snapshot_file(storage, &path)?;
                 if let Some(parent) = path.parent() { std::fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
                 std::fs::write(&path, content).map_err(|e| e.to_string())?;
                 Ok(format!("записано: {} ({} символов)", path.display(), content.chars().count()))
@@ -351,6 +455,7 @@ impl ToolRegistry {
                     lines.splice(start - 1..end.min(lines.len()), new_text.split('\n').map(str::to_string));
                     lines.join("\n")
                 };
+                self.snapshot_file(storage, &path)?;
                 std::fs::write(&path, &updated).map_err(|e| e.to_string())?;
                 Ok(format!("изменено: {} ({} → {} символов)", path.display(), text.chars().count(), updated.chars().count()))
             }
@@ -362,6 +467,7 @@ impl ToolRegistry {
                     } else { return Err("patch или patch_file обязателен".into()); };
                 let before = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
                 let after = portable::apply_unified_patch(&before, &patch)?;
+                self.snapshot_file(storage, &path)?;
                 std::fs::write(&path, &after).map_err(|e| e.to_string())?;
                 Ok(format!("патч применён: {} ({} → {} символов)", path.display(), before.chars().count(), after.chars().count()))
             }
@@ -387,6 +493,9 @@ impl ToolRegistry {
                 if to.exists() && args.get("overwrite").and_then(Value::as_bool) != Some(true) {
                     return Err("цель существует; overwrite: true чтобы перезаписать".into());
                 }
+                if to.exists() && to.is_file() {
+                    self.snapshot_file(storage, &to)?;
+                }
                 if from.is_dir() { copy_dir(&from, &to).map_err(|e| e.to_string())?; }
                 else { std::fs::copy(&from, &to).map_err(|e| e.to_string())?; }
                 Ok(format!("скопировано: {} → {}", from.display(), to.display()))
@@ -395,6 +504,9 @@ impl ToolRegistry {
                 let from = self.path(args, "from"); let to = self.path(args, "to");
                 if to.exists() && args.get("overwrite").and_then(Value::as_bool) != Some(true) {
                     return Err("цель существует; overwrite: true чтобы перезаписать".into());
+                }
+                if to.exists() && to.is_file() {
+                    self.snapshot_file(storage, &to)?;
                 }
                 std::fs::rename(&from, &to).or_else(|_| { std::fs::copy(&from, &to)?; std::fs::remove_file(&from) }).map_err(|e| e.to_string())?;
                 Ok(format!("перемещено: {} → {}", from.display(), to.display()))
@@ -459,11 +571,12 @@ impl ToolRegistry {
             }
             "git" | "git_status" | "git_diff" | "git_log" | "git_commit" | "git_stash" => self.git(storage, name, action, args).await,
             "todowrite" => {
-                let payload = serde_json::to_string(args.get("todos").unwrap_or(&json!([]))).unwrap_or_else(|_| "[]".into());
-                storage.set_todo(&payload).map_err(|e| e.to_string())?;
-                Ok(format!("план сохранён: {payload}"))
+                let (reply, carried) =
+                    crate::todos::tool_todowrite(storage, args, self.todo_carried_over)?;
+                self.todo_carried_over = carried;
+                Ok(reply)
             }
-            "todo_read" => Ok(storage.get_todo().map_err(|e| e.to_string())?.map(|todo| todo.payload).unwrap_or_else(|| "План пуст.".into())),
+            "todo_read" => crate::todos::tool_todo_read(storage, self.todo_carried_over),
             "memory_add" => {
                 let text = args.get("text").and_then(Value::as_str).ok_or("text обязателен")?;
                 let supersedes: Option<Vec<i64>> = match args.get("supersedes_id") {
@@ -895,7 +1008,9 @@ impl ToolRegistry {
                 if crate::safety::TruncationGuard::is_placeholder(&content) {
                     return Err(crate::safety::TruncationGuard::warning(&content));
                 }
-                portable::doc_write(&self.path(args, "path"), &content)
+                let path = self.path(args, "path");
+                self.snapshot_file(storage, &path)?;
+                portable::doc_write(&path, &content)
             }
             "image_read" => portable::image_read(&self.path(args, "path"), args, &self.data_dir.join("artifacts")),
             "browser" => self.browser.execute_with_data_dir(args, &self.data_dir).await,
@@ -1135,16 +1250,43 @@ impl ToolRegistry {
                 Ok(format!("восстановлено: {original}"))
             }
             "file_versions" => {
-                let path = args.get("path").and_then(Value::as_str).ok_or("path обязателен")?;
-                Ok(storage.list_file_versions(path).map_err(|e| e.to_string())?.into_iter().map(|v| format!("#{} {} {}", v.id, v.stored_at, v.path)).collect::<Vec<_>>().join("\n"))
+                let path = self.path(args, "path");
+                let path_str = path.to_string_lossy().into_owned();
+                Ok(storage.list_file_versions(&path_str).map_err(|e| e.to_string())?.into_iter().map(|v| format!("#{} {} {}", v.id, v.stored_at, v.path)).collect::<Vec<_>>().join("\n"))
             }
             "restore_version" => {
-                let path = args.get("path").and_then(Value::as_str).ok_or("path обязателен")?;
-                let target = PathBuf::from(path);
-                let versions = storage.list_file_versions(path).map_err(|e| e.to_string())?;
-                let version = versions.into_iter().find(|v| v.stored_at == args.get("version").and_then(Value::as_str).unwrap_or("")).ok_or("версия не найдена")?;
-                let snapshot = self.data_dir.join("versions").join(format!("{}.v{}", crate::storage::sha256_hex(path.as_bytes()), version.id));
-                std::fs::copy(&snapshot, &target).map_err(|e| e.to_string())?;
+                let target = self.path(args, "path");
+                let path_str = target.to_string_lossy().into_owned();
+                let requested = args.get("version").and_then(Value::as_str).unwrap_or("");
+                let versions = storage.list_file_versions(&path_str).map_err(|e| e.to_string())?;
+                let version = versions
+                    .into_iter()
+                    .find(|v| v.stored_at == requested)
+                    .ok_or_else(|| format!("Версия {requested} не найдена для пути {path_str}."))?;
+                let dir = self.data_dir.join("versions");
+                let snapshot = resolve_version_file(Some(&dir), &path_str, &version)
+                    .filter(|path| path.is_file())
+                    .ok_or_else(|| format!("Файл версии не найден: {}", version.stored_at))?;
+                // Restoring is itself reversible: keep the current file before overwriting.
+                self.snapshot_file(storage, &target)?;
+                if let Some(parent) = target.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+                let staged = target.with_file_name(format!(
+                    ".harness-restore-{}",
+                    crate::storage::repo::uuid_like()
+                ));
+                if let Err(error) = std::fs::copy(&snapshot, &staged) {
+                    let _ = std::fs::remove_file(&staged);
+                    return Err(error.to_string());
+                }
+                if let Err(error) = std::fs::rename(&staged, &target).or_else(|_| {
+                    std::fs::copy(&staged, &target)?;
+                    std::fs::remove_file(&staged)
+                }) {
+                    let _ = std::fs::remove_file(&staged);
+                    return Err(error.to_string());
+                }
                 Ok(format!("восстановлено: {}", target.display()))
             }
             "files" => match action {
@@ -1180,12 +1322,10 @@ impl ToolRegistry {
                 // Snapshot files that are about to be committed into file_versions.
                 for line in git_output(["status", "--porcelain"]).lines() {
                     let path = line.get(3..).unwrap_or("").trim();
-                    if let Ok(content) = std::fs::read(root.join(path))
-                        && let Ok(version) = storage.add_file_version(path, &crate::storage::now_iso8601()) {
-                            let dir = self.data_dir.join("versions");
-                            let _ = std::fs::create_dir_all(&dir);
-                            let _ = std::fs::write(dir.join(format!("{}.v{}", crate::storage::sha256_hex(path.as_bytes()), version.id)), content);
-                        }
+                    let full = root.join(path);
+                    if full.is_file() {
+                        let _ = self.snapshot_file(storage, &full);
+                    }
                 }
                 let mut add = tokio::process::Command::new("git");
                 add.current_dir(&root).arg("add");
