@@ -1,4 +1,4 @@
-//! Schema and migrations v1..v47, ported from `Storage/AppDatabase.swift`.
+//! Schema and migrations v1..v48, ported from `Storage/AppDatabase.swift`.
 //!
 //! The SQL text is kept byte-compatible with GRDB: SQLite stores the original
 //! CREATE statements in `sqlite_master`, and the Swift app must keep opening a
@@ -55,9 +55,10 @@ pub const MIGRATIONS: &[&str] = &[
     "v45_knowledge_observations",
     "v46_file_version_content_hash",
     "v47_messages_warning",
+    "v48_message_attachments",
 ];
 
-pub const SCHEMA_VERSION: i64 = 47;
+pub const SCHEMA_VERSION: i64 = 48;
 
 /// Runs pending migrations in order and records them in `grdb_migrations`.
 pub fn migrate(conn: &mut Connection) -> Result<()> {
@@ -945,6 +946,12 @@ fn apply_migration(tx: &Transaction<'_>, version: usize) -> Result<()> {
         47 => {
             if !has_column(tx, "messages", "warning")? {
                 tx.execute("ALTER TABLE messages ADD COLUMN warning TEXT;", [])?;
+            }
+            Ok(())
+        }
+        48 => {
+            if !has_column(tx, "messages", "attachments")? {
+                tx.execute("ALTER TABLE messages ADD COLUMN attachments TEXT;", [])?;
             }
             Ok(())
         }

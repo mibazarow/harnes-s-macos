@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import "./styles.css";
 
 type Json = Record<string, any>;
@@ -27,6 +28,14 @@ interface ToolTrace {
   output: string;
   isError: boolean;
   running: boolean;
+  imagePath: string;
+}
+
+interface ChatAttachment {
+  name: string;
+  path: string;
+  kind: string;
+  byteCount: number;
 }
 
 interface StreamBlock {
@@ -43,8 +52,11 @@ let pendingTextPaintTimer: number | null = null;
 let commandsCache: [string, string][] | null = null;
 let memorySearchTimer: number | null = null;
 let transcriptSearchTimer: number | null = null;
-interface QueuedMessage { text: string; plan: boolean; }
+interface QueuedMessage { text: string; plan: boolean; attachments: ChatAttachment[]; }
 const messageQueue: QueuedMessage[] = [];
+let pendingAttachments: ChatAttachment[] = [];
+let attachmentNoticeTimer: number | null = null;
+const imagePreviewCache = new Map<string, Promise<string>>();
 let askQueue: Json[] = [];
 let currentAsk: Json | null = null;
 let paletteIndex = 0;
@@ -84,6 +96,83 @@ function escapeHtml(text: string): string {
   return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 }
 
+function parseAttachments(raw: unknown): ChatAttachment[] {
+  let list: unknown[] = [];
+  if (Array.isArray(raw)) {
+    list = raw;
+  } else if (typeof raw === "string" && raw.trim()) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) list = parsed;
+    } catch {
+      return [];
+    }
+  }
+  return list
+    .filter((item): item is Json => Boolean(item) && typeof item === "object" && typeof (item as Json).path === "string")
+    .map((item) => ({
+      name: String(item.name ?? item.path),
+      path: String(item.path),
+      kind: String(item.kind ?? "other"),
+      byteCount: Number(item.byteCount ?? item.byte_count ?? 0) || 0,
+    }));
+}
+
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "";
+  const units = ["Б", "КБ", "МБ", "ГБ"];
+  let value = bytes;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  const rounded = unit === 0 || value >= 10 ? Math.round(value) : Number(value.toFixed(1));
+  return `${rounded} ${units[unit]}`;
+}
+
+function attachmentIcon(kind: string): string {
+  if (kind === "folder") {
+    return `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 6.5A1.5 1.5 0 0 1 5 5h4.6a1.5 1.5 0 0 1 1.06.44L12 6.8h7A1.5 1.5 0 0 1 20.5 8.3v8.7A1.5 1.5 0 0 1 19 18.5H5A1.5 1.5 0 0 1 3.5 17z"/></svg>`;
+  }
+  if (kind === "image") {
+    return `<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="15" rx="2"/><circle cx="8.5" cy="9.5" r="1.4"/><path d="m4.5 16 4.5-4.2 3.2 2.8 2.4-2 4.9 4.1"/></svg>`;
+  }
+  return `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6.5 3.5h7.2L18 7.8v11.7a1 1 0 0 1-1 1H6.5a1 1 0 0 1-1-1v-15a1 1 0 0 1 1-1z"/><path d="M13.5 3.7v4.4h4.3"/></svg>`;
+}
+
+function loadImagePreview(path: string, maxSide: number): Promise<string> {
+  const key = `${maxSide}:${path}`;
+  let pending = imagePreviewCache.get(key);
+  if (!pending) {
+    pending = invoke<string>("image_preview", { path, maxSide });
+    imagePreviewCache.set(key, pending);
+  }
+  return pending;
+}
+
+function hydrateImagePreviews(root: ParentNode): void {
+  root.querySelectorAll<HTMLImageElement>("img[data-image-preview]").forEach((img) => {
+    const path = img.dataset.imagePreview ?? "";
+    if (!path) return;
+    const maxSide = Number(img.dataset.previewMax ?? 900);
+    if (img.dataset.previewStarted === path) return;
+    img.dataset.previewStarted = path;
+    loadImagePreview(path, Number.isFinite(maxSide) && maxSide > 0 ? maxSide : 900)
+      .then((url) => {
+        img.src = url;
+        img.classList.add("loaded");
+        img.closest(".image-preview")?.classList.add("loaded");
+        img.closest(".attachment-chip")?.classList.add("preview-loaded");
+      })
+      .catch(() => {
+        img.classList.add("failed");
+        img.closest(".image-preview")?.classList.add("failed");
+        img.closest(".attachment-chip")?.classList.add("preview-failed");
+      });
+  });
+}
+
 function highlightCode(code: string): string {
   let html = escapeHtml(code);
   html = html.replace(/(\/\/[^\n]*|#[^\n]*)/g, '<span class="tok-c">$1</span>');
@@ -95,15 +184,25 @@ function highlightCode(code: string): string {
 
 function formatInlineSegment(text: string): string {
   let html = escapeHtml(text);
-  const links: string[] = [];
-  const stash = (href: string, label: string): string => {
-    const token = `\u0000L${links.length}\u0000`;
-    links.push(`<a href="${href}" target="_blank" rel="noreferrer">${label}</a>`);
+  const stashed: string[] = [];
+  const stash = (markup: string): string => {
+    const token = `\u0000L${stashed.length}\u0000`;
+    stashed.push(markup);
     return token;
   };
-  // Markdown links first, then bare URLs; placeholders keep emphasis/link passes apart.
+  // Images first: remote pictures load directly, local paths go through image_preview.
+  html = html.replace(/!\[([^\]]*)\]\(([^)\n]+)\)/g, (_match, alt: string, rawTarget: string) => {
+    const target = rawTarget.trim().replace(/\s+&quot;.*&quot;$/, "").replace(/^&lt;(.*)&gt;$/, "$1");
+    const altText = alt || "изображение";
+    if (/^https?:\/\//i.test(target)) {
+      return stash(`<a href="${target}" target="_blank" rel="noreferrer"><img class="md-image" src="${target}" alt="${altText}" loading="lazy"></a>`);
+    }
+    const local = target.startsWith("file://") ? target.slice("file://".length) : target;
+    return stash(`<span class="image-preview md-image-preview"><span class="image-fallback">${attachmentIcon("image")}<span>${altText}</span></span><img class="md-image" data-image-preview="${local}" data-preview-max="900" alt="${altText}" /></span>`);
+  });
+  // Markdown links next, then bare URLs; placeholders keep emphasis/link passes apart.
   html = html.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_match, label: string, url: string) =>
-    stash(url, label)
+    stash(`<a href="${url}" target="_blank" rel="noreferrer">${label}</a>`)
   );
   html = html.replace(/https?:\/\/[^\s<]+/g, (raw: string) => {
     let url = raw;
@@ -113,7 +212,7 @@ function formatInlineSegment(text: string): string {
       url = url.slice(0, -1);
     }
     if (!url || url === "http://" || url === "https://") return raw;
-    return `${stash(url, url)}${trailing}`;
+    return `${stash(`<a href="${url}" target="_blank" rel="noreferrer">${url}</a>`)}${trailing}`;
   });
   html = html.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
   html = html.replace(/__([^_]+)__/g, "<strong>$1</strong>");
@@ -121,7 +220,7 @@ function formatInlineSegment(text: string): string {
   html = html.replace(/\*([^*\n]+)\*/g, "<em>$1</em>");
   html = html.replace(/(^|[^\w])_([^_\n]+)_(?=$|[^\w])/g, "$1<em>$2</em>");
   html = html.replace(/&lt;br\s*\/?&gt;/gi, "<br>");
-  html = html.replace(/\u0000L(\d+)\u0000/g, (_match, index: string) => links[Number(index)] ?? "");
+  html = html.replace(/\u0000L(\d+)\u0000/g, (_match, index: string) => stashed[Number(index)] ?? "");
   return html;
 }
 
@@ -346,7 +445,7 @@ function normalizeTools(events: Json[]): ToolTrace[] {
     if (type === "toolStarted") {
       traces.push({
         key: `pending-${anonymous++}`, name, summary: prettySummary(name, event.summary, ""),
-        arguments: "", output: "", isError: false, running: true,
+        arguments: "", output: "", isError: false, running: true, imagePath: "",
       });
       continue;
     }
@@ -363,6 +462,7 @@ function normalizeTools(events: Json[]): ToolTrace[] {
         output: String(event.output ?? ""),
         isError: Boolean(event.is_error ?? event.isError),
         running: false,
+        imagePath: String(event.image_path ?? event.imagePath ?? ""),
       };
       if (index >= 0) traces[index] = entry; else traces.push(entry);
       continue;
@@ -378,6 +478,7 @@ function normalizeTools(events: Json[]): ToolTrace[] {
         output: String(event.output ?? ""),
         isError: Boolean(event.is_error ?? event.isError),
         running: Boolean(event.running ?? false),
+        imagePath: String(event.image_path ?? event.imagePath ?? ""),
       });
     }
   }
@@ -426,6 +527,17 @@ function currentTool(tools: ToolTrace[]): ToolTrace | undefined {
   return tools.find((tool) => tool.running) ?? tools[tools.length - 1];
 }
 
+function toolImagesHtml(tools: ToolTrace[]): string {
+  const paths: string[] = [];
+  for (const tool of tools) {
+    if (tool.imagePath && !tool.isError && !paths.includes(tool.imagePath)) paths.push(tool.imagePath);
+  }
+  if (paths.length === 0) return "";
+  return `<div class="tool-images">${paths.map((path) => `<button type="button" class="tool-image-button" data-open-path="${escapeHtml(path)}" title="Открыть изображение">
+    <span class="image-preview tool-image-preview"><span class="image-fallback">${attachmentIcon("image")}<span>нет предпросмотра</span></span><img data-image-preview="${escapeHtml(path)}" data-preview-max="900" alt="Изображение из инструмента" /></span>
+  </button>`).join("")}</div>`;
+}
+
 function renderToolStack(tools: ToolTrace[], animateSwitch = false): string {
   if (tools.length === 0) return "";
   const errors = tools.filter((tool) => tool.isError).length;
@@ -466,6 +578,7 @@ function renderToolStack(tools: ToolTrace[], animateSwitch = false): string {
     : "";
   return `<div class="tool-stack collapsed ${running ? "is-running" : ""} ${errors ? "has-errors" : ""}">
     ${currentHead}
+    ${toolImagesHtml(tools)}
     <div class="tool-rows">${rows}</div>
   </div>`;
 }
@@ -569,12 +682,42 @@ function truncationWarningText(reason: string): string {
   return "Ответ обрезан по лимиту вывода провайдера, а не закончен. Продолжить с этого места нельзя: следующий запрос начнётся заново. Попроси разбить задачу на части или скажи «продолжи» — тогда я перескажу сделанное и пойду дальше.";
 }
 
+function renderMessageAttachment(attachment: ChatAttachment): string {
+  const path = attachment.path;
+  const size = formatBytes(attachment.byteCount);
+  if (attachment.kind === "image") {
+    return `<div class="att-card att-image-card" data-kind="image">
+      <button type="button" class="att-open att-image-button" data-open-path="${escapeHtml(path)}" title="Открыть ${escapeHtml(attachment.name)}">
+        <span class="image-preview att-image-preview"><span class="image-fallback">${attachmentIcon("image")}<span>${escapeHtml(attachment.name)}</span></span><img data-image-preview="${escapeHtml(path)}" data-preview-max="900" alt="${escapeHtml(attachment.name)}" /></span>
+        <span class="att-caption"><span class="att-name">${escapeHtml(attachment.name)}</span><span class="att-meta">${escapeHtml(size || "изображение")}</span></span>
+      </button>
+    </div>`;
+  }
+  const meta = attachment.kind === "folder" ? path : (size || (attachment.kind === "text" ? "текст" : "файл"));
+  return `<button type="button" class="att-card att-file-card ${attachment.kind === "folder" ? "folder" : "file"}" data-kind="${escapeHtml(attachment.kind)}" data-open-path="${escapeHtml(path)}" title="Открыть ${escapeHtml(path)}">
+    <span class="att-card-icon">${attachmentIcon(attachment.kind)}</span>
+    <span class="att-file-body">
+      <span class="att-name">${escapeHtml(attachment.name)}</span>
+      <span class="att-meta">${escapeHtml(meta)}</span>
+    </span>
+  </button>`;
+}
+
 function messageHtml(message: Json): string {
   const role = message.role === "user" ? "user" : "assistant";
   const tools = parseToolEvents(message.tools);
-  const body = role === "user"
-    ? `<p>${escapeHtml(message.text || "").replace(/\n/g, "<br>")}</p>`
-    : `${renderReasoning(message.reasoning || "")}${messageBlocksHtml(tools, message.text || "")}${renderWarning(message.warning || "")}`;
+  let body: string;
+  if (role === "user") {
+    const text = String(message.text || "");
+    const attachments = parseAttachments(message.attachments);
+    const textHtml = text ? `<p>${escapeHtml(text).replace(/\n/g, "<br>")}</p>` : "";
+    const attachmentsHtml = attachments.length > 0
+      ? `<div class="msg-attachments">${attachments.map(renderMessageAttachment).join("")}</div>`
+      : "";
+    body = `${textHtml}${attachmentsHtml}`;
+  } else {
+    body = `${renderReasoning(message.reasoning || "")}${messageBlocksHtml(tools, message.text || "")}${renderWarning(message.warning || "")}`;
+  }
   return `<div class="msg ${role}" data-id="${message.id ?? ""}"><div class="body">${body}</div></div>`;
 }
 
@@ -634,6 +777,7 @@ function renderThread(scrollToBottom = true): void {
   thread.innerHTML = html;
   attachReasoningHandlers(thread);
   attachToolHandlers(thread);
+  hydrateImagePreviews(thread);
   thread.querySelector<HTMLElement>("#older-sentinel")?.addEventListener("click", () => void loadOlderMessages());
   if (scrollToBottom) {
     thread.scrollTop = thread.scrollHeight;
@@ -698,6 +842,7 @@ function flushStreaming(): void {
     container.innerHTML = renderStreamBlocks(stream);
     container.dataset.renderedBlocks = String(stream.blocks.length);
     attachToolHandlers(container);
+    hydrateImagePreviews(container);
     return container;
   };
 
@@ -739,6 +884,7 @@ function flushStreaming(): void {
           );
           if (slot) {
             slot.innerHTML = renderMarkdown(lastBlock.text);
+            hydrateImagePreviews(slot);
             if (lastBlock.text) container.querySelector(".status-line")?.remove();
           }
         }
@@ -917,6 +1063,90 @@ async function boot(): Promise<void> {
   }
 }
 
+function showAttachmentNotice(text: string, isError = true): void {
+  const target = document.querySelector<HTMLElement>("#attachment-errors");
+  if (!target) return;
+  if (attachmentNoticeTimer !== null) {
+    window.clearTimeout(attachmentNoticeTimer);
+    attachmentNoticeTimer = null;
+  }
+  if (!text) {
+    target.classList.add("hidden");
+    target.textContent = "";
+    return;
+  }
+  target.textContent = text;
+  target.classList.toggle("error", isError);
+  target.classList.remove("hidden");
+  attachmentNoticeTimer = window.setTimeout(() => {
+    attachmentNoticeTimer = null;
+    target.classList.add("hidden");
+    target.textContent = "";
+  }, 6000);
+}
+
+function renderPendingAttachments(): void {
+  const strip = document.querySelector<HTMLElement>("#attachments-strip");
+  if (!strip) return;
+  if (pendingAttachments.length === 0) {
+    strip.classList.add("hidden");
+    strip.innerHTML = "";
+    updateComposerSendState();
+    return;
+  }
+  strip.classList.remove("hidden");
+  strip.innerHTML = pendingAttachments.map((attachment, index) => {
+    const size = attachment.kind === "folder" ? attachment.path : formatBytes(attachment.byteCount);
+    const title = attachment.kind === "folder"
+      ? attachment.path
+      : `${attachment.name}${size ? ` · ${size}` : ""}`;
+    const thumb = attachment.kind === "image"
+      ? `<img class="att-chip-thumb" data-image-preview="${escapeHtml(attachment.path)}" data-preview-max="80" alt="" />`
+      : "";
+    return `<div class="attachment-chip" data-attachment-index="${index}" data-kind="${escapeHtml(attachment.kind)}" title="${escapeHtml(title)}">
+      <span class="att-chip-icon">${attachmentIcon(attachment.kind)}</span>
+      ${thumb}
+      <span class="att-chip-body">
+        <span class="att-chip-name">${escapeHtml(attachment.name)}</span>
+        <span class="att-chip-meta">${escapeHtml(size)}</span>
+      </span>
+      <button type="button" class="att-chip-remove" data-attachment-remove="${index}" title="Убрать вложение" aria-label="Убрать вложение">✕</button>
+    </div>`;
+  }).join("");
+  hydrateImagePreviews(strip);
+  updateComposerSendState();
+}
+
+function setDropActive(active: boolean): void {
+  document.querySelector("#drop-overlay")?.classList.toggle("hidden", !active);
+  document.querySelector(".win")?.classList.toggle("drag-active", active);
+}
+
+async function addDroppedPaths(paths: string[]): Promise<void> {
+  const unique = Array.from(new Set(paths.map((path) => path.trim()).filter(Boolean)));
+  if (unique.length === 0) return;
+  const results = await Promise.allSettled(
+    unique.map((path) => invoke<ChatAttachment>("inspect_attachment", { path }))
+  );
+  const errors: string[] = [];
+  let added = 0;
+  for (const result of results) {
+    if (result.status === "rejected") {
+      errors.push(String(result.reason));
+      continue;
+    }
+    const attachment = result.value;
+    if (pendingAttachments.some((item) => item.path === attachment.path && item.kind === attachment.kind)) continue;
+    pendingAttachments.push(attachment);
+    added += 1;
+  }
+  if (added > 0) {
+    showAttachmentNotice("");
+    renderPendingAttachments();
+  }
+  if (errors.length > 0) showAttachmentNotice(errors.join(" · "));
+}
+
 function renderQueue(): void {
   const strip = document.querySelector<HTMLElement>("#queue-strip");
   if (!strip) return;
@@ -926,31 +1156,36 @@ function renderQueue(): void {
     return;
   }
   strip.classList.remove("hidden");
-  strip.innerHTML = `<span class="queue-title">В очереди:</span>` + messageQueue.map((item, index) =>
-    `<span class="queue-chip"><span class="text" title="${escapeHtml(item.text)}">${escapeHtml(item.text)}</span><button type="button" data-queue-remove="${index}" title="Убрать из очереди">✕</button></span>`
-  ).join("");
+  strip.innerHTML = `<span class="queue-title">В очереди:</span>` + messageQueue.map((item, index) => {
+    const label = item.text || "вложение";
+    const extra = item.attachments.length > 0 ? ` · +${item.attachments.length}` : "";
+    return `<span class="queue-chip"><span class="text" title="${escapeHtml(label)}">${escapeHtml(label)}${extra}</span><button type="button" data-queue-remove="${index}" title="Убрать из очереди">✕</button></span>`;
+  }).join("");
 }
 
 function updateComposerSendState(): void {
-  btnSend.disabled = !composer.value.trim();
+  btnSend.disabled = !composer.value.trim() && pendingAttachments.length === 0;
 }
 
 async function sendMessage(): Promise<void> {
   const text = composer.value.trim();
-  if (!text) return;
+  const attachments = pendingAttachments.slice();
+  if (!text && attachments.length === 0) return;
   composer.value = "";
+  pendingAttachments = [];
   composer.style.height = "auto";
   slashHints.classList.add("hidden");
+  renderPendingAttachments();
   updateComposerSendState();
   if (streaming) {
     // Enter while the previous answer is still being generated: keep the message
     // in the queue and send it as soon as the current turn finishes.
-    messageQueue.push({ text, plan: planMode });
+    messageQueue.push({ text, plan: planMode, attachments });
     renderQueue();
     composer.focus();
     return;
   }
-  await sendNow({ text, plan: planMode });
+  await sendNow({ text, plan: planMode, attachments });
   await drainMessageQueue();
 }
 
@@ -965,6 +1200,7 @@ async function drainMessageQueue(): Promise<void> {
 
 async function sendNow(item: QueuedMessage): Promise<void> {
   const text = item.text;
+  const attachments = item.attachments ?? [];
   streaming = true;
   currentStream = { reasoning: "", blocks: [], warning: "" };
   streamingDirty = { text: false, reasoning: false, tools: false, warning: false };
@@ -976,11 +1212,16 @@ async function sendNow(item: QueuedMessage): Promise<void> {
   btnSend.classList.remove("hidden");
   btnStop.disabled = false;
   btnStop.classList.remove("hidden");
-  messages.push({ id: `local-${Date.now()}`, role: "user", text });
+  messages.push({
+    id: `local-${Date.now()}`,
+    role: "user",
+    text,
+    attachments: attachments.length > 0 ? JSON.stringify(attachments) : null,
+  });
   stickToBottom = true;
   renderThread();
   try {
-    await invoke("send_chat", { request: { text, plan: item.plan } });
+    await invoke("send_chat", { request: { text, plan: item.plan, attachments } });
     streaming = false;
     currentStream = null;
     await refreshMessages();
@@ -1547,12 +1788,38 @@ function wire(): void {
     if (thread.scrollTop <= 80 && hasOlderMessages && !loadingOlder) void loadOlderMessages();
   });
   document.addEventListener("click", (event) => {
+    const opener = (event.target as HTMLElement).closest<HTMLElement>("[data-open-path]");
+    if (opener) {
+      event.preventDefault();
+      const path = opener.dataset.openPath ?? "";
+      if (path) void invoke("open_path", { path }).catch((error) => console.error("open_path", error));
+      return;
+    }
     const anchor = (event.target as HTMLElement).closest<HTMLAnchorElement>("a[href]");
     if (!anchor) return;
     const href = anchor.getAttribute("href") ?? "";
     if (!/^(https?:\/\/|mailto:)/i.test(href)) return;
     event.preventDefault();
     void invoke("open_external", { url: href }).catch((error) => console.error("open_external", error));
+  });
+  document.addEventListener("dragover", (event) => event.preventDefault());
+  document.addEventListener("drop", (event) => {
+    event.preventDefault();
+    const files = Array.from(event.dataTransfer?.files ?? []) as (File & { path?: string })[];
+    const paths = files.map((file) => file.path).filter((path): path is string => Boolean(path));
+    if (paths.length > 0) {
+      setDropActive(false);
+      void addDroppedPaths(paths);
+    }
+  });
+  $("#attachments-strip").addEventListener("click", (event) => {
+    const button = (event.target as HTMLElement).closest<HTMLElement>("[data-attachment-remove]");
+    if (!button) return;
+    const index = Number(button.dataset.attachmentRemove);
+    if (Number.isInteger(index) && index >= 0 && index < pendingAttachments.length) {
+      pendingAttachments.splice(index, 1);
+      renderPendingAttachments();
+    }
   });
   $("#queue-strip").addEventListener("click", (event) => {
     const button = (event.target as HTMLElement).closest<HTMLElement>("[data-queue-remove]");
@@ -1662,6 +1929,21 @@ function wire(): void {
 }
 
 async function wireEvents(): Promise<void> {
+  try {
+    await getCurrentWebview().onDragDropEvent((event) => {
+      const payload = event.payload;
+      if (payload.type === "enter" || payload.type === "over") {
+        setDropActive(true);
+      } else if (payload.type === "drop") {
+        setDropActive(false);
+        void addDroppedPaths(payload.paths);
+      } else {
+        setDropActive(false);
+      }
+    });
+  } catch (error) {
+    console.error("drag-drop listener failed", error);
+  }
   await listen<Json>("ask-request", (event) => {
     askQueue.push(event.payload);
     if (!currentAsk) showNextAsk();
@@ -1728,6 +2010,7 @@ async function wireEvents(): Promise<void> {
           output: "",
           isError: false,
           running: true,
+          imagePath: "",
         });
         scheduleStreamingUpdate("tools");
         break;
@@ -1744,6 +2027,7 @@ async function wireEvents(): Promise<void> {
           output: String(payload.output ?? ""),
           isError: Boolean(payload.is_error ?? payload.isError),
           running: false,
+          imagePath: String(payload.image_path ?? payload.imagePath ?? ""),
         };
         if (block) {
           let index = block.tools.findIndex((tool) => tool.running && tool.name === payload.name);

@@ -2,7 +2,7 @@ use harness_tauri_lib::storage::{schema, Storage};
 use std::path::PathBuf;
 
 fn fixture() -> Vec<(String, String, String, String)> {
-    let raw = include_str!("fixtures/schema_v47.json");
+    let raw = include_str!("fixtures/schema_v48.json");
     serde_json::from_str(raw).expect("schema fixture")
 }
 
@@ -21,14 +21,14 @@ fn fresh_schema_matches_swift_schema_byte_for_byte() {
     assert_eq!(actual.len(), 91, "sqlite_master row count");
     assert_eq!(
         actual, expected,
-        "fresh Rust schema differs from the v47 sqlite_master"
+        "fresh Rust schema differs from the v48 sqlite_master"
     );
 
     let ledger: i64 = storage
         .conn
         .query_row("SELECT COUNT(*) FROM grdb_migrations", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(ledger, 47);
+    assert_eq!(ledger, 48);
     let version: String = storage
         .conn
         .query_row(
@@ -53,7 +53,7 @@ fn fresh_schema_matches_swift_schema_byte_for_byte() {
             .unwrap();
         assert!(exists, "missing trigger {trigger}");
     }
-    assert_eq!(schema::MIGRATIONS.len(), 47);
+    assert_eq!(schema::MIGRATIONS.len(), 48);
 }
 
 #[test]

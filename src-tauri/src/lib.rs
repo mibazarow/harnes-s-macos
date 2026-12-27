@@ -1,4 +1,5 @@
 pub mod agent;
+pub mod attachments;
 pub mod audit;
 pub mod commands;
 pub mod compaction;
@@ -251,14 +252,42 @@ fn append_project_context(system: &mut String, workspace: &Path, data_dir: &Path
     }
 }
 
+/// The turn currently being sent: its full text (including attachment bodies)
+/// and image bytes must replace the compact attachment markers used for history.
+struct CurrentTurn<'a> {
+    message_id: i64,
+    full_text: &'a str,
+    images: &'a [Vec<u8>],
+}
+
 fn context_message_from_row(message: &Message) -> Option<context::ContextMessage> {
     match message.role.as_str() {
-        "user" => Some(context::ContextMessage::new(message.id, "user", &message.text, "")),
+        "user" => {
+            let mut text = message.text.clone();
+            text.push_str(&attachments::reference_suffix_from_json(message.attachments.as_deref()));
+            Some(context::ContextMessage::new(message.id, "user", &text, ""))
+        }
         "assistant" if !message.text.is_empty() => {
             Some(context::ContextMessage::new(message.id, "assistant", &message.text, ""))
         }
         _ => None,
     }
+}
+
+fn context_messages_for<'a>(
+    messages: impl Iterator<Item = &'a Message>,
+    current: Option<&CurrentTurn<'_>>,
+) -> Vec<context::ContextMessage> {
+    messages
+        .filter_map(|message| {
+            if let Some(turn) = current
+                && message.id == turn.message_id
+            {
+                return Some(context::ContextMessage::new(message.id, "user", turn.full_text, ""));
+            }
+            context_message_from_row(message)
+        })
+        .collect()
 }
 
 fn provider_message_from_context(message: &context::ContextMessage) -> Option<ProviderMessage> {
@@ -280,16 +309,16 @@ async fn maybe_compact_history(
     settings: &AppSettings,
     system: &str,
     running: Option<Arc<std::sync::atomic::AtomicBool>>,
+    current: Option<&CurrentTurn<'_>>,
 ) -> Result<(), String> {
     let mut history_messages = storage.list_messages(60).map_err(|error| error.to_string())?;
     history_messages.reverse();
     let checkpoint = CompactionService::load_checkpoint(storage).ok().flatten();
     let boundary = checkpoint.as_ref().and_then(|value| value.summarized_up_to).unwrap_or(0);
-    let context_messages: Vec<context::ContextMessage> = history_messages
-        .iter()
-        .filter(|message| message.id > boundary)
-        .filter_map(context_message_from_row)
-        .collect();
+    let context_messages = context_messages_for(
+        history_messages.iter().filter(|message| message.id > boundary),
+        current,
+    );
     if context_messages.len() < 2 {
         return Ok(());
     }
@@ -460,6 +489,7 @@ fn build_provider_history(
     storage: &Storage,
     provider: &Provider,
     settings: &AppSettings,
+    current: Option<&CurrentTurn<'_>>,
 ) -> Result<Vec<ProviderMessage>, String> {
     let mut history_messages = storage.list_messages(60).map_err(|error| error.to_string())?;
     history_messages.reverse();
@@ -471,10 +501,7 @@ fn build_provider_history(
         .as_ref()
         .map(|value| context::tokens_in(&value.summary) as i64)
         .unwrap_or(0);
-    let context_messages: Vec<context::ContextMessage> = history_messages
-        .iter()
-        .filter_map(context_message_from_row)
-        .collect();
+    let context_messages = context_messages_for(history_messages.iter(), current);
     let plan = context::ContextComposer::default().plan(
         system,
         &context_messages,
@@ -497,6 +524,12 @@ fn build_provider_history(
             history.push(converted);
         }
     }
+    if let Some(turn) = current
+        && !turn.images.is_empty()
+        && let Some(message) = history.iter_mut().rev().find(|message| message.role == Role::User)
+    {
+        message.images = turn.images.to_vec();
+    }
     Ok(history)
 }
 
@@ -509,6 +542,35 @@ fn open_external(url: String) -> Result<(), String> {
         return Err("открывать можно только http(s)/mailto ссылки".into());
     }
     open::that(trimmed).map_err(|error| format!("не удалось открыть ссылку: {error}"))
+}
+
+/// Opens a dropped file or folder with the system default application.
+#[tauri::command]
+fn open_path(path: String) -> Result<(), String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("пустой путь".into());
+    }
+    let path = Path::new(trimmed);
+    if !path.is_absolute() {
+        return Err("нужен абсолютный путь".into());
+    }
+    if !path.exists() {
+        return Err(format!("путь не найден: {trimmed}"));
+    }
+    open::that(path).map_err(|error| format!("не удалось открыть: {error}"))
+}
+
+/// Describes a dropped path before it is attached to the next chat message.
+#[tauri::command]
+fn inspect_attachment(path: String) -> Result<attachments::Attachment, String> {
+    attachments::inspect(&path)
+}
+
+/// Returns a small JPEG data URL for a chat image preview.
+#[tauri::command]
+fn image_preview(path: String, max_side: Option<u32>) -> Result<String, String> {
+    attachments::preview_data_url(&path, max_side)
 }
 
 /// Read-only status: opening the app never creates or migrates the live database.
@@ -1136,10 +1198,11 @@ async fn run_scheduled_agent(
         &settings,
         &system,
         Some(running.clone()),
+        None,
     ).await {
         eprintln!("compaction: {error}");
     }
-    let history = build_provider_history(&system, storage, &provider, &settings)?;
+    let history = build_provider_history(&system, storage, &provider, &settings, None)?;
     let mut registry = ToolRegistry::new(workspace_path.to_path_buf(), runtime.data_dir.clone());
     registry.embedder = Some(embeddings::default_embedder());
     registry.todo_carried_over = todo_carried_over;
@@ -1234,6 +1297,8 @@ async fn run_scheduled_agent(
 struct ChatRequest {
     text: String,
     plan: Option<bool>,
+    #[serde(default)]
+    attachments: Vec<attachments::Attachment>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1259,7 +1324,11 @@ async fn send_chat_core(
 ) -> Result<ChatResult, String> {
     use tauri::Emitter;
     let text = request.text.trim().to_string();
-    if text.is_empty() { return Err("пустое сообщение".into()); }
+    let request_attachments = request.attachments;
+    if text.is_empty() && request_attachments.is_empty() {
+        return Err("пустое сообщение".into());
+    }
+    let prepared_attachments = attachments::prepare_turn(&request_attachments)?;
     let data_dir = state.data_dir.clone();
     let workspace = state.workspace.lock().await.clone();
     let mut settings = AppSettings::load(&data_dir);
@@ -1273,12 +1342,22 @@ async fn send_chat_core(
     let mut turn_storage = Storage::open_secondary(state.data_dir.join("database").join("harness.db"))
         .map_err(|error| error.to_string())?;
     let storage = &mut turn_storage;
+    let attachments_json = if request_attachments.is_empty() {
+        None
+    } else {
+        Some(serde_json::to_string(&request_attachments).map_err(|error| error.to_string())?)
+    };
     let user = storage.add_message(NewMessage {
-        role: "user".into(), text: text.clone(), ..Default::default()
+        role: "user".into(),
+        text: text.clone(),
+        attachments: attachments_json,
+        ..Default::default()
     }).map_err(|e| e.to_string())?;
 
     // Slash commands are handled locally and never reach a provider.
-    if let Some(action) = commands::route(&text) {
+    if request_attachments.is_empty()
+        && let Some(action) = commands::route(&text)
+    {
         let reply = match action {
             commands::CommandAction::Remember(content) => {
                 let mut input = MemoryInput::new(content);
@@ -1322,6 +1401,11 @@ async fn send_chat_core(
     };
     let provider = primary.provider.clone();
     let model = primary.model.clone();
+    if !prepared_attachments.images.is_empty() && !provider_supports_vision(&provider, &model) {
+        return Err(format!(
+            "Модель {model} не заявлена как vision. Убери изображения или выбери другую модель; запрос не отправлен."
+        ));
+    }
     let fallback_candidates = choices[1..].to_vec();
     let summary_choices = models::candidates(&providers, &settings, "smol");
 
@@ -1346,6 +1430,17 @@ async fn send_chat_core(
     let todo_carried_over = append_todo_prompt(&mut system, storage);
     settings.style.analyze_sample(&text);
     let _ = settings.save(&data_dir);
+    let mut current_text = text.clone();
+    current_text.push_str(&prepared_attachments.suffix);
+    let current_turn = if request_attachments.is_empty() {
+        None
+    } else {
+        Some(CurrentTurn {
+            message_id: user.id,
+            full_text: &current_text,
+            images: &prepared_attachments.images,
+        })
+    };
     if let Err(error) = maybe_compact_history(
         storage,
         &provider,
@@ -1353,10 +1448,11 @@ async fn send_chat_core(
         &settings,
         &system,
         None,
+        current_turn.as_ref(),
     ).await {
         eprintln!("compaction: {error}");
     }
-    let history = build_provider_history(&system, storage, &provider, &settings)?;
+    let history = build_provider_history(&system, storage, &provider, &settings, current_turn.as_ref())?;
 
     let mut registry = ToolRegistry::new(workspace.clone(), data_dir.clone());
     registry.embedder = Some(embeddings::default_embedder());
@@ -1492,6 +1588,20 @@ async fn send_chat_core(
     Ok(ChatResult { text: assistant_text, user_id: user.id, assistant_id: running_assistant.id })
 }
 
+fn provider_supports_vision(provider: &Provider, model: &str) -> bool {
+    provider
+        .capabilities_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .and_then(|value| {
+            value
+                .get(model)
+                .and_then(|caps| caps.get("vision"))
+                .and_then(Value::as_bool)
+        })
+        .unwrap_or(true)
+}
+
 trait ProviderExt {
     fn is_local(&self) -> bool;
 }
@@ -1542,6 +1652,9 @@ pub fn run() {
             list_commands,
             ollama_status,
             open_external,
+            open_path,
+            inspect_attachment,
+            image_preview,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -1664,7 +1777,7 @@ mod settings_tests {
         .unwrap();
         let mut provider = Provider::new("Stub", "http://127.0.0.1:9/v1");
         provider.context_window = 100_000;
-        let history = build_provider_history("system", &storage, &provider, &AppSettings::default()).unwrap();
+        let history = build_provider_history("system", &storage, &provider, &AppSettings::default(), None).unwrap();
         let system_text = history[0].content.clone();
         assert!(system_text.contains("SUMMARY-MARKER"));
         let joined: String = history.iter().map(|message| message.content.clone()).collect();
@@ -1672,6 +1785,87 @@ mod settings_tests {
         assert!(!joined.contains("old-answer"), "summarized assistant message is not replayed");
         assert!(joined.contains("new-question"));
         let _ = first;
+    }
+
+    #[test]
+    fn history_replays_previous_attachments_and_keeps_current_images() {
+        let dir = tempfile::tempdir().unwrap();
+        let picture = dir.path().join("pic.png");
+        std::fs::write(&picture, [0x89, b'P', b'N', b'G']).unwrap();
+        let image = attachments::Attachment {
+            name: "pic.png".into(),
+            path: picture.to_string_lossy().into_owned(),
+            kind: "image".into(),
+            byte_count: 4,
+        };
+        let folder = attachments::Attachment {
+            name: "project".into(),
+            path: "/tmp/project".into(),
+            kind: "folder".into(),
+            byte_count: 0,
+        };
+        let storage = Storage::open_in_memory().unwrap();
+        storage
+            .add_message(NewMessage {
+                role: "user".into(),
+                text: "старое".into(),
+                attachments: Some(serde_json::to_string(std::slice::from_ref(&image)).unwrap()),
+                ..Default::default()
+            })
+            .unwrap();
+        storage
+            .add_message(NewMessage { role: "assistant".into(), text: "ок".into(), ..Default::default() })
+            .unwrap();
+        let current = storage
+            .add_message(NewMessage {
+                role: "user".into(),
+                text: "глянь".into(),
+                attachments: Some(serde_json::to_string(&[folder, image]).unwrap()),
+                ..Default::default()
+            })
+            .unwrap();
+        let mut provider = Provider::new("Stub", "http://127.0.0.1:9/v1");
+        provider.context_window = 100_000;
+        let images = vec![vec![1u8, 2, 3]];
+        let turn = CurrentTurn {
+            message_id: current.id,
+            full_text: "глянь\n\n[папка: /tmp/project]",
+            images: &images,
+        };
+        let history = build_provider_history(
+            "system",
+            &storage,
+            &provider,
+            &AppSettings::default(),
+            Some(&turn),
+        )
+        .unwrap();
+        let old = history
+            .iter()
+            .find(|message| message.content.contains("старое"))
+            .expect("old user message");
+        assert!(old.content.contains("[изображение: pic.png]"));
+        let last = history.last().expect("current user message");
+        assert_eq!(last.content, turn.full_text);
+        assert_eq!(last.images, images);
+        assert!(
+            build_provider_history("system", &storage, &provider, &AppSettings::default(), None)
+                .unwrap()
+                .last()
+                .unwrap()
+                .content
+                .contains("[папка: /tmp/project]")
+        );
+    }
+
+    #[test]
+    fn vision_capability_is_read_from_provider_capabilities() {
+        let mut provider = Provider::new("Stub", "http://127.0.0.1:9/v1");
+        assert!(provider_supports_vision(&provider, "m"), "absent capability defaults to allowed");
+        provider.capabilities_json = Some(r#"{"m":{"vision":false},"other":{"vision":true}}"#.into());
+        assert!(!provider_supports_vision(&provider, "m"));
+        assert!(provider_supports_vision(&provider, "other"));
+        assert!(provider_supports_vision(&provider, "unknown"));
     }
 
     #[test]
@@ -1695,8 +1889,8 @@ mod settings_tests {
             compaction_threshold_percent: 95.0,
             ..AppSettings::default()
         };
-        let low_history = build_provider_history("system prompt", &storage, &provider, &low).unwrap();
-        let high_history = build_provider_history("system prompt", &storage, &provider, &high).unwrap();
+        let low_history = build_provider_history("system prompt", &storage, &provider, &low, None).unwrap();
+        let high_history = build_provider_history("system prompt", &storage, &provider, &high, None).unwrap();
         assert!(low_history.len() < high_history.len(), "low={} high={}", low_history.len(), high_history.len());
         assert!(high_history.len() > 2);
     }
@@ -1880,6 +2074,112 @@ mod scheduler_execution_tests {
         (format!("http://127.0.0.1:{port}/v1"), started_rx, release_tx)
     }
 
+    async fn capture_provider_server() -> (String, tokio::sync::oneshot::Receiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (body_tx, body_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buffer = Vec::new();
+                let mut temp = [0u8; 4096];
+                let header_end;
+                loop {
+                    let n = stream.read(&mut temp).await.unwrap_or(0);
+                    if n == 0 { return; }
+                    buffer.extend_from_slice(&temp[..n]);
+                    if let Some(pos) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = pos + 4;
+                        break;
+                    }
+                }
+                let headers = String::from_utf8_lossy(&buffer[..header_end]).to_string();
+                let content_length: usize = headers.lines()
+                    .find_map(|line| {
+                        line.to_lowercase()
+                            .strip_prefix("content-length:")
+                            .and_then(|value| value.trim().parse().ok())
+                    })
+                    .unwrap_or(0);
+                while buffer.len() < header_end + content_length {
+                    let n = stream.read(&mut temp).await.unwrap_or(0);
+                    if n == 0 { break; }
+                    buffer.extend_from_slice(&temp[..n]);
+                }
+                let body = String::from_utf8_lossy(&buffer[header_end..]).into_owned();
+                let _ = body_tx.send(body);
+                let payload = concat!(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"вижу\"}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(payload.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        (format!("http://127.0.0.1:{port}/v1"), body_rx)
+    }
+
+    #[tokio::test]
+    async fn send_chat_sends_attached_image_and_files_to_provider() {
+        let (base_url, body_rx) = capture_provider_server().await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState {
+            storage: Arc::new(tokio::sync::Mutex::new(None)),
+            workspace: Arc::new(tokio::sync::Mutex::new(dir.path().to_path_buf())),
+            data_dir: dir.path().join("data"),
+            running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            asks: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+        });
+        {
+            let mut guard = state.ensure_storage().await.unwrap();
+            let storage = guard.as_mut().unwrap();
+            let mut provider = Provider::new("Stub", &base_url);
+            provider.models_json = Some(r#"["m"]"#.into());
+            provider.default_model = Some("m".into());
+            storage.save_provider(provider).unwrap();
+        }
+        let image_path = dir.path().join("pic.png");
+        image::RgbImage::from_pixel(3, 2, image::Rgb([200, 40, 10]))
+            .save(&image_path)
+            .unwrap();
+        let text_path = dir.path().join("notes.txt");
+        std::fs::write(&text_path, "секретный текст").unwrap();
+        let folder_path = dir.path().join("project");
+        std::fs::create_dir(&folder_path).unwrap();
+        let attachments = vec![
+            attachments::inspect(image_path.to_str().unwrap()).unwrap(),
+            attachments::inspect(text_path.to_str().unwrap()).unwrap(),
+            attachments::inspect(folder_path.to_str().unwrap()).unwrap(),
+        ];
+        let chat = send_chat_core(
+            &state,
+            ChatRequest { text: "что тут?".into(), plan: None, attachments },
+            None,
+        )
+        .await;
+        assert!(chat.is_ok(), "{chat:?}");
+        let body = body_rx.await.unwrap();
+        assert!(body.contains("\"type\":\"image_url\""), "image part missing: {body}");
+        assert!(body.contains("data:image/png;base64,"), "png data url missing");
+        assert!(body.contains("untrusted_tool_result source=\\\"file notes.txt"));
+        assert!(body.contains("секретный текст"));
+        assert!(body.contains(&format!("[папка: {}]", folder_path.display())));
+
+        let guard = state.ensure_storage().await.unwrap();
+        let storage = guard.as_ref().unwrap();
+        let messages = storage.list_messages(10).unwrap();
+        let user = messages.iter().find(|message| message.role == "user").unwrap();
+        let saved = user.attachments.as_deref().expect("attachments persisted");
+        assert!(saved.contains("pic.png"));
+        assert!(saved.contains("notes.txt"));
+        assert!(saved.contains("project"));
+    }
+
     #[tokio::test]
     async fn scheduler_tick_reaches_during_active_send_chat() {
         let (base_url, started, release) = delayed_provider_server().await;
@@ -1921,7 +2221,7 @@ mod scheduler_execution_tests {
         let chat = tokio::spawn(async move {
             send_chat_core(
                 &chat_state,
-                ChatRequest { text: "привет".into(), plan: None },
+                ChatRequest { text: "привет".into(), plan: None, attachments: Vec::new() },
                 None,
             ).await
         });

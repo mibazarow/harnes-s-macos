@@ -399,7 +399,7 @@
     "table",
     "messages",
     "messages",
-    "CREATE TABLE messages (\n    id         INTEGER PRIMARY KEY AUTOINCREMENT,\n    role       TEXT NOT NULL,\n    text       TEXT NOT NULL,\n    reasoning  TEXT,\n    created_at TEXT NOT NULL\n, exchanges TEXT, tools TEXT, client_id TEXT, run_id TEXT, status TEXT NOT NULL DEFAULT 'complete', sequence INTEGER, updated_at TEXT, project_id TEXT, memory_receipt TEXT, warning TEXT)"
+    "CREATE TABLE messages (\n    id         INTEGER PRIMARY KEY AUTOINCREMENT,\n    role       TEXT NOT NULL,\n    text       TEXT NOT NULL,\n    reasoning  TEXT,\n    created_at TEXT NOT NULL\n, exchanges TEXT, tools TEXT, client_id TEXT, run_id TEXT, status TEXT NOT NULL DEFAULT 'complete', sequence INTEGER, updated_at TEXT, project_id TEXT, memory_receipt TEXT, warning TEXT, attachments TEXT)"
   ],
   [
     "table",

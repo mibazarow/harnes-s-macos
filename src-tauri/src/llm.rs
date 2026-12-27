@@ -256,9 +256,22 @@ pub fn encode_message(message: &ProviderMessage) -> serde_json::Value {
         object.insert("content".into(), serde_json::json!(message.content));
     } else {
         use base64::Engine as _;
-        let mut parts = vec![serde_json::json!({"type": "text", "text": message.content})];
+        let mut parts = Vec::new();
+        if !message.content.is_empty() {
+            parts.push(serde_json::json!({"type": "text", "text": message.content}));
+        }
         for image in &message.images {
-            let mime = if image.starts_with(&[0x89, b'P', b'N', b'G']) { "image/png" } else { "image/jpeg" };
+            let mime = if image.starts_with(&[0x89, b'P', b'N', b'G']) {
+                "image/png"
+            } else if image.starts_with(&[0x47, 0x49, 0x46]) {
+                "image/gif"
+            } else if image.starts_with(&[0x52, 0x49, 0x46, 0x46]) {
+                "image/webp"
+            } else if image.starts_with(&[0x42, 0x4D]) {
+                "image/bmp"
+            } else {
+                "image/jpeg"
+            };
             let encoded = base64::engine::general_purpose::STANDARD.encode(image);
             parts.push(serde_json::json!({
                 "type": "image_url",

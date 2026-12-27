@@ -1,5 +1,5 @@
 //! SQLite storage: same file format as the Swift app (`Storage/AppDatabase.swift`).
-//! No schema changes beyond v47; the Rust side only reads and writes the shared schema.
+//! No schema changes beyond v48; the Rust side only reads and writes the shared schema.
 
 pub mod repo;
 pub mod schema;

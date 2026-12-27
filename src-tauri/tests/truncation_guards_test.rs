@@ -437,3 +437,34 @@ fn message_warning_roundtrips_and_old_rows_read_null() {
     ).unwrap();
     assert!(has_column, "migration v47 adds messages.warning");
 }
+
+#[test]
+fn message_attachments_roundtrip_and_old_rows_read_null() {
+    let storage = Storage::open_in_memory().unwrap();
+    let json = r#"[{"name":"pic.png","path":"/tmp/pic.png","kind":"image","byteCount":12}]"#;
+    let saved = storage
+        .add_message(NewMessage {
+            role: "user".into(),
+            text: "смотри".into(),
+            attachments: Some(json.into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(saved.attachments.as_deref(), Some(json));
+    assert_eq!(
+        storage.get_message(saved.id).unwrap().unwrap().attachments.as_deref(),
+        Some(json)
+    );
+    storage.conn.execute(
+        "INSERT INTO messages (role, text, created_at, status) VALUES ('user', 'старое', '2026-01-01T00:00:00Z', 'complete')",
+        [],
+    ).unwrap();
+    let id = storage.conn.last_insert_rowid();
+    assert_eq!(storage.get_message(id).unwrap().unwrap().attachments, None);
+    let has_column: bool = storage.conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name = 'attachments')",
+        [],
+        |row| row.get(0),
+    ).unwrap();
+    assert!(has_column, "migration v48 adds messages.attachments");
+}

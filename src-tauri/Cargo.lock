@@ -1334,7 +1334,7 @@ dependencies = [
 
 [[package]]
 name = "harness-tauri"
-version = "2.8.1"
+version = "2.9.0"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
