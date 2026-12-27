@@ -290,7 +290,7 @@ pub fn normalize_status(raw: &str) -> Option<String> {
     let status = match normalized.as_str() {
         "done" | "completed" | "complete" | "finished" | "готово" | "сделано" => "done",
         "active" | "in_progress" | "in-progress" | "doing" | "current" | "в работе" => "active",
-        "cancelled" | "canceled" | "skipped" | "отменено" | "отменён" => "cancelled",
+        "cancelled" | "canceled" | "skipped" | "abandoned" | "dropped" | "отменено" | "отменён" | "брошено" => "cancelled",
         "pending" | "todo" | "open" | "waiting" | "ожидает" | "в очереди" => "pending",
         _ => return None,
     };
@@ -322,7 +322,62 @@ pub fn tool_todowrite(
 ) -> Result<(String, bool), String> {
     let mut store = TodoStore::load(storage);
     store.carried_over = carried_over;
-    let outcome = if let Some(updates) = args
+    let op = args.get("op").and_then(Value::as_str).unwrap_or("").trim().to_lowercase();
+    if op == "view" {
+        let summary = if store.items.is_empty() { "План пуст.".into() } else { store.summary() };
+        return Ok((summary, carried_over && !store.items.is_empty()));
+    }
+    let outcome = if op == "append" {
+        let raw_items = args
+            .get("items")
+            .or_else(|| args.get("tasks"))
+            .and_then(Value::as_array)
+            .ok_or("append: нужен массив items")?;
+        if raw_items.is_empty() {
+            return Err("append: нужен непустой массив items".into());
+        }
+        let mut additions: Vec<String> = Vec::new();
+        for entry in raw_items {
+            let text = entry
+                .as_str()
+                .or_else(|| entry.get("text").and_then(Value::as_str))
+                .or_else(|| entry.get("content").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or("append: у каждого пункта нужен текст")?;
+            if store.items.iter().any(|item| item.text.eq_ignore_ascii_case(text))
+                || additions.iter().any(|item| item.eq_ignore_ascii_case(text))
+            {
+                return Err(format!("append: задача «{text}» уже есть в плане"));
+            }
+            additions.push(text.to_string());
+        }
+        for text in additions {
+            store.items.push(TodoItem { text, status: "pending".into(), evidence: None });
+        }
+        let outcome = store.normalize();
+        store.persist(storage)?;
+        outcome
+    } else if op == "drop" {
+        let evidence = args.get("evidence").or_else(|| args.get("reason")).and_then(Value::as_str);
+        let target_indices: Vec<Value> = if let Some(indices) = args.get("indices").and_then(Value::as_array) {
+            indices.clone()
+        } else if let Some(items) = args.get("items").and_then(Value::as_array) {
+            items.clone()
+        } else if let Some(complete) = args.get("complete").and_then(Value::as_array) {
+            complete.clone()
+        } else {
+            (1..=store.items.len()).map(|index| serde_json::json!(index)).collect()
+        };
+        if target_indices.is_empty() {
+            return Err("drop: не указаны шаги".into());
+        }
+        let updates: Vec<Value> = target_indices
+            .into_iter()
+            .map(|index| serde_json::json!({"index": index, "status": "cancelled", "evidence": evidence}))
+            .collect();
+        store.update(storage, &updates)?
+    } else if let Some(updates) = args
         .get("update")
         .or_else(|| args.get("updates"))
         .and_then(Value::as_array)

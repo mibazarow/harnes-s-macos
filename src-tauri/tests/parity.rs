@@ -113,10 +113,10 @@ fn tool_summaries_name_the_real_command_path_or_query() {
 #[test]
 fn tool_catalog_is_complete_and_schemas_are_exact_json() {
     let registry = ToolRegistry::new(std::env::temp_dir(), std::env::temp_dir());
-    assert_eq!(ToolRegistry::exposure_counts(), (14, 10, 64));
-    assert_eq!(registry.schemas().len(), 24);
+    assert_eq!(ToolRegistry::exposure_counts(), (15, 11, 64));
+    assert_eq!(registry.schemas().len(), 26);
     let schemas = ToolRegistry::all_schemas();
-    assert_eq!(schemas.len(), 88);
+    assert_eq!(schemas.len(), 90);
     let fs_read = schemas.iter().find(|schema| schema.name == "fs_read").unwrap();
     assert_eq!(fs_read.parameters["required"], serde_json::json!(["path"]));
     assert_eq!(fs_read.parameters["properties"]["limit"]["type"], "integer");

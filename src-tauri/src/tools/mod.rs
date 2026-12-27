@@ -18,11 +18,12 @@ use crate::storage::repo::{
     resolve_version_file, Artifact, FileVersion, MemoryInput, NewAction, NewMessage, ScheduleInput,
 };
 use crate::storage::Storage;
-use catalog::{Exposure, DEFINITIONS};
+use catalog::{Exposure, ToolDef, DEFINITIONS};
 use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// File snapshots older than this many days are pruned; the newest version of
@@ -48,6 +49,104 @@ impl ToolResult {
     pub fn err(output: impl Into<String>) -> Self { Self { output: output.into(), is_error: true } }
 }
 
+pub type AskPending = Arc<tokio::sync::Mutex<HashMap<String, tokio::sync::oneshot::Sender<Value>>>>;
+
+/// Bridge from the `ask` tool to the chat window. `None` emitter means a
+/// non-interactive run (scheduler/tests): the tool fails instead of hanging.
+#[derive(Clone)]
+pub struct AskBridge {
+    pub pending: AskPending,
+    pub emit: Option<Arc<dyn Fn(Value) + Send + Sync>>,
+}
+
+impl AskBridge {
+    pub fn new(
+        pending: AskPending,
+        emit: Option<Arc<dyn Fn(Value) + Send + Sync>>,
+    ) -> Self {
+        Self { pending, emit }
+    }
+}
+
+static EXTRA_DEFINITIONS: &[ToolDef] = &[
+    ToolDef {
+        name: "ask",
+        exposure: Exposure::Core,
+        description: "Ask the user a structured question with selectable options; pauses the turn until answered. Put the recommended option first and mark it recommended.",
+        parameters_json: r###"{"type":"object","properties":{"question":{"type":"string","description":"Question to show the user"},"header":{"type":"string","description":"Short form title"},"options":{"type":"array","items":{"type":"object","properties":{"label":{"type":"string"},"description":{"type":"string"},"recommended":{"type":"boolean"}},"required":["label"]}},"multiple":{"type":"boolean","description":"Allow selecting several options"},"allow_custom":{"type":"boolean","description":"Allow a free-text answer in addition to options"}},"required":["question"]}"###,
+        concurrency_safe: false,
+    },
+    ToolDef {
+        name: "learn",
+        exposure: Exposure::Normal,
+        description: "Store one durable reusable lesson in memory and optionally create or update a learned skill playbook.",
+        parameters_json: r###"{"type":"object","properties":{"memory":{"type":"string","description":"Self-contained lesson: what, when and why"},"context":{"type":"string","description":"Where the lesson came from (optional)"},"skill":{"type":"object","properties":{"action":{"type":"string","enum":["create","update"]},"name":{"type":"string"},"description":{"type":"string"},"body":{"type":"string"}},"required":["action","name","description","body"]}},"required":["memory"]}"###,
+        concurrency_safe: false,
+    },
+];
+
+pub(crate) fn extra_definitions() -> &'static [ToolDef] {
+    EXTRA_DEFINITIONS
+}
+
+fn all_definitions() -> impl Iterator<Item = &'static ToolDef> {
+    DEFINITIONS.iter().chain(EXTRA_DEFINITIONS.iter())
+}
+
+fn augment_schema(mut schema: ToolSchema, name: &str) -> ToolSchema {
+    match name {
+        "fs_read" => {
+            schema.description.push_str(
+                " Первая строка [path#TAG] — якорь содержимого для edit_file. Селектор в path: :50-100, :5-16,40-80, :N (с N до конца), :A+C, :-N (хвост), :raw, :summary; большие файлы без селектора возвращают структурное саммари с диапазонами для перечитывания.",
+            );
+        }
+        "edit_file" => {
+            schema.description.push_str(
+                " Если передан expected_hash (TAG из [path#TAG] или хеш из ответа fs_read/edit_file), устаревший файл отклоняется без записи. old_text/pattern без совпадений — ошибка, файл не меняется.",
+            );
+            if let Some(properties) = schema
+                .parameters
+                .get_mut("properties")
+                .and_then(Value::as_object_mut)
+            {
+                properties.insert(
+                    "expected_hash".into(),
+                    json!({
+                        "type": "string",
+                        "description": "Optional content anchor from fs_read [path#TAG]; rejects the edit if the file changed"
+                    }),
+                );
+            }
+        }
+        "todowrite" => {
+            schema.description.push_str(
+                " op=\"append\" дописывает items в конец, op=\"view\" только показывает план, op=\"drop\" помечает шаги выполненными как cancelled.",
+            );
+            if let Some(properties) = schema
+                .parameters
+                .get_mut("properties")
+                .and_then(Value::as_object_mut)
+            {
+                properties.insert(
+                    "op".into(),
+                    json!({
+                        "type": "string",
+                        "enum": ["view", "append", "drop"],
+                        "description": "Optional operation: append pending items, drop/abandon items, or view the plan"
+                    }),
+                );
+            }
+        }
+        "skill_read" | "skill_list" => {
+            schema.description.push_str(
+                " Also finds project skills under .agents/skills and .claude/skills of the active workspace.",
+            );
+        }
+        _ => {}
+    }
+    schema
+}
+
 pub struct ToolRegistry {
     pub workspace: PathBuf,
     pub data_dir: PathBuf,
@@ -56,6 +155,7 @@ pub struct ToolRegistry {
     pub browser: portable::BrowserState,
     pub processes: HashMap<String, std::process::Child>,
     pub todo_carried_over: bool,
+    pub ask: Option<AskBridge>,
 }
 
 impl ToolRegistry {
@@ -68,6 +168,7 @@ impl ToolRegistry {
             browser: portable::BrowserState::default(),
             processes: HashMap::new(),
             todo_carried_over: false,
+            ask: None,
         }
     }
 
@@ -169,12 +270,12 @@ impl ToolRegistry {
     pub fn definitions() -> &'static [catalog::ToolDef] { DEFINITIONS }
 
     pub fn find(name: &str) -> Option<&'static catalog::ToolDef> {
-        DEFINITIONS.iter().find(|definition| definition.name == name)
+        all_definitions().find(|definition| definition.name == name)
     }
 
     pub fn exposure_counts() -> (usize, usize, usize) {
         let mut core = 0; let mut normal = 0; let mut deferred = 0;
-        for definition in DEFINITIONS {
+        for definition in all_definitions() {
             match definition.exposure {
                 Exposure::Core => core += 1,
                 Exposure::Normal => normal += 1,
@@ -184,23 +285,27 @@ impl ToolRegistry {
         (core, normal, deferred)
     }
 
-    pub fn schemas(&self) -> Vec<ToolSchema> {
-        DEFINITIONS.iter()
-            .filter(|d| d.exposure != Exposure::Deferred || self.loaded_deferred.contains(d.name))
-            .map(|definition| ToolSchema {
+    fn schema_from_definition(definition: &ToolDef) -> ToolSchema {
+        augment_schema(
+            ToolSchema {
                 name: definition.name.into(),
                 description: definition.description.into(),
-                parameters: serde_json::from_str(definition.parameters_json).unwrap_or_else(|_| json!({"type":"object","properties":{}})),
-            })
+                parameters: serde_json::from_str(definition.parameters_json)
+                    .unwrap_or_else(|_| json!({"type":"object","properties":{}})),
+            },
+            definition.name,
+        )
+    }
+
+    pub fn schemas(&self) -> Vec<ToolSchema> {
+        all_definitions()
+            .filter(|d| d.exposure != Exposure::Deferred || self.loaded_deferred.contains(d.name))
+            .map(Self::schema_from_definition)
             .collect()
     }
 
     pub fn all_schemas() -> Vec<ToolSchema> {
-        DEFINITIONS.iter().map(|definition| ToolSchema {
-            name: definition.name.into(),
-            description: definition.description.into(),
-            parameters: serde_json::from_str(definition.parameters_json).unwrap_or_else(|_| json!({"type":"object","properties":{}})),
-        }).collect()
+        all_definitions().map(Self::schema_from_definition).collect()
     }
 
     fn path(&self, args: &Value, key: &str) -> PathBuf {
@@ -404,24 +509,77 @@ impl ToolRegistry {
                 Ok(entries.join("\n"))
             }
             "fs_read" => {
-                let path = self.path(args, "path");
-                let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+                let raw_path = args.get("path").and_then(Value::as_str).unwrap_or(".");
+                let (path, display_path, selector) = parse_fs_selector(raw_path, &self.workspace);
+                let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+                let text = String::from_utf8(bytes.clone())
+                    .map_err(|_| format!("файл не является UTF-8 текстом: {}", path.display()))?;
+                let tag = anchor_tag(&bytes);
                 let lines: Vec<&str> = text.lines().collect();
-                let offset = args.get("offset").and_then(Value::as_i64).unwrap_or(1);
-                let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(200).min(20_000) as usize;
+                let total = lines.len();
+                if let Some(selector) = selector {
+                    if selector.summary {
+                        if let Some(summary) = structural_summary(&display_path, &lines, &tag) {
+                            return Ok(summary);
+                        }
+                        return Ok(format!(
+                            "[{display_path}#{tag}]\nСтруктурных объявлений не найдено; всего {total} строк. Читай диапазоном {display_path}:1-{limit}.",
+                            limit = total.clamp(1, 200)
+                        ));
+                    }
+                    if selector.ranges.is_empty() {
+                        if selector.raw {
+                            return Ok(text);
+                        }
+                        let intervals = if total == 0 { Vec::new() } else { vec![(1usize, total.min(SELECTOR_TOTAL_LIMIT))] };
+                        let mut out = vec![format!("[{display_path}#{tag}]")];
+                        out.push(format_selected_lines(&lines, &intervals, false));
+                        if total > SELECTOR_TOTAL_LIMIT {
+                            out.push(format!("[обрезано: показано {SELECTOR_TOTAL_LIMIT} из {total} строк]"));
+                        }
+                        return Ok(out.join("\n").trim_end().to_string());
+                    }
+                    let (intervals, truncated) = resolve_selector_ranges(total, &selector);
+                    if intervals.is_empty() {
+                        return Ok(format!(
+                            "[{display_path}#{tag}]\nДиапазон за пределами файла (строк: {total})."
+                        ));
+                    }
+                    let body = format_selected_lines(&lines, &intervals, selector.raw);
+                    let mut out = if selector.raw {
+                        body
+                    } else {
+                        format!("[{display_path}#{tag}]\n{body}")
+                    };
+                    if truncated {
+                        out.push_str("\n[обрезано: показана часть диапазона; читай продолжение следующим диапазоном]");
+                    }
+                    return Ok(out);
+                }
+                let offset_arg = args.get("offset").and_then(Value::as_i64);
+                let limit_arg = args.get("limit").and_then(Value::as_u64);
+                if offset_arg.is_none() && limit_arg.is_none() && total >= 300
+                    && let Some(summary) = structural_summary(&display_path, &lines, &tag)
+                {
+                    return Ok(summary);
+                }
+                let offset = offset_arg.unwrap_or(1);
+                let limit = limit_arg.unwrap_or(200).min(20_000) as usize;
                 let (start, end) = if offset < 0 {
                     let tail = (-offset) as usize;
-                    (lines.len().saturating_sub(tail), lines.len())
+                    (total.saturating_sub(tail), total)
                 } else {
                     let start = (offset.max(1) as usize).saturating_sub(1);
-                    (start, (start + limit).min(lines.len()))
+                    (start, (start + limit).min(total))
                 };
-                let mut out = Vec::new();
-                for (index, line) in lines[start..end].iter().enumerate() {
-                    out.push(format!("{:>4}: {}", start + index + 1, line));
+                let mut out = vec![format!("[{display_path}#{tag}]")];
+                if start < end {
+                    for (index, line) in lines[start..end].iter().enumerate() {
+                        out.push(format!("{:>4}: {}", start + index + 1, line));
+                    }
                 }
-                if end < lines.len() {
-                    out.push(format!("[обрезано: показано {end} из {}, продолжение offset={}]", lines.len(), end + 1));
+                if end < total {
+                    out.push(format!("[обрезано: показано {end} из {total}, продолжение offset={}]", end + 1));
                 }
                 Ok(out.join("\n"))
             }
@@ -431,22 +589,69 @@ impl ToolRegistry {
                 if crate::safety::TruncationGuard::is_placeholder(content) {
                     return Err(crate::safety::TruncationGuard::warning(content));
                 }
+                if let Some(expected) = args.get("expected_hash").and_then(Value::as_str)
+                    && path.exists()
+                {
+                    let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+                    let actual = anchor_tag(&bytes);
+                    if normalize_expected_hash(expected) != actual {
+                        return Err(format!(
+                            "Файл изменился: ожидался якорь #{}, сейчас #{actual}. Перечитай fs_read и повтори.",
+                            normalize_expected_hash(expected)
+                        ));
+                    }
+                }
                 self.snapshot_file(storage, &path)?;
                 if let Some(parent) = path.parent() { std::fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
                 std::fs::write(&path, content).map_err(|e| e.to_string())?;
-                Ok(format!("записано: {} ({} символов)", path.display(), content.chars().count()))
+                let tag = anchor_tag(content.as_bytes());
+                Ok(format!("записано: {} ({} символов; якорь #{tag})", path.display(), content.chars().count()))
             }
             "edit_file" => {
                 let path = self.path(args, "path");
-                let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+                let original_bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+                let text = String::from_utf8(original_bytes.clone())
+                    .map_err(|_| format!("файл не является UTF-8 текстом: {}", path.display()))?;
+                if let Some(expected) = args.get("expected_hash").and_then(Value::as_str).filter(|value| !value.trim().is_empty()) {
+                    let actual = anchor_tag(&original_bytes);
+                    if normalize_expected_hash(expected) != actual {
+                        return Err(format!(
+                            "Файл изменился: ожидался якорь #{}, сейчас #{actual}. Правка отменена; перечитай fs_read и повтори.",
+                            normalize_expected_hash(expected)
+                        ));
+                    }
+                }
                 let new_text = args.get("new_text").and_then(Value::as_str).unwrap_or("");
                 let replace_all = args.get("replace_all").and_then(Value::as_bool).unwrap_or(false);
+                let mut note = String::new();
                 let updated = if let Some(old) = args.get("old_text").and_then(Value::as_str) {
                     if old.is_empty() { return Err("old_text пуст".into()); }
-                    if replace_all { text.replace(old, new_text) } else { text.replacen(old, new_text, 1) }
+                    let matches = text.matches(old).count();
+                    if matches == 0 {
+                        return Err("old_text не найден в файле; файл не изменён. Перечитай fs_read и уточни цитату.".into());
+                    }
+                    if replace_all {
+                        text.replace(old, new_text)
+                    } else {
+                        if matches > 1 {
+                            note = format!(" (найдено совпадений: {matches}; заменено первое — для всех replace_all=true)");
+                        }
+                        text.replacen(old, new_text, 1)
+                    }
                 } else if let Some(pattern) = args.get("pattern").and_then(Value::as_str) {
                     let regex = Regex::new(pattern).map_err(|e| e.to_string())?;
-                    if replace_all { regex.replace_all(&text, new_text).to_string() } else { regex.replace(&text, new_text).to_string() }
+                    let matches = regex.find_iter(&text).count();
+                    if matches == 0 {
+                        return Err("pattern не найден в файле; файл не изменён.".into());
+                    }
+                    if replace_all {
+                        regex.replace_all(&text, new_text).to_string()
+                    } else {
+                        if matches > 1 {
+                            note = format!(" (найдено совпадений: {matches}; заменено первое — для всех replace_all=true)");
+                        }
+                        regex.replace(&text, new_text).to_string()
+                    }
                 } else {
                     let start = args.get("start").and_then(Value::as_i64).ok_or("нужен old_text, pattern или start")? as usize;
                     let end = args.get("end").and_then(Value::as_i64).unwrap_or(start as i64) as usize;
@@ -455,9 +660,18 @@ impl ToolRegistry {
                     lines.splice(start - 1..end.min(lines.len()), new_text.split('\n').map(str::to_string));
                     lines.join("\n")
                 };
+                if updated == text {
+                    return Err("Правка ничего не меняет; файл не изменён.".into());
+                }
                 self.snapshot_file(storage, &path)?;
                 std::fs::write(&path, &updated).map_err(|e| e.to_string())?;
-                Ok(format!("изменено: {} ({} → {} символов)", path.display(), text.chars().count(), updated.chars().count()))
+                let tag = anchor_tag(updated.as_bytes());
+                Ok(format!(
+                    "изменено: {} ({} → {} символов; якорь #{tag}){note}",
+                    path.display(),
+                    text.chars().count(),
+                    updated.chars().count()
+                ))
             }
             "apply_patch" => {
                 let path = self.path(args, "path");
@@ -839,8 +1053,186 @@ impl ToolRegistry {
                 storage.remove_schedule(id).map_err(|e| e.to_string())?;
                 Ok(format!("расписание #{id} удалено"))
             }
-            "skill_list" => list_skills(&self.data_dir.join("config/skills")),
-            "skill_read" => read_skill(&self.data_dir.join("config/skills"), args),
+            "skill_list" => {
+                let mut names = HashSet::new();
+                for root in [
+                    self.data_dir.join("config/skills"),
+                    self.workspace.join(".agents/skills"),
+                    self.workspace.join(".claude/skills"),
+                ] {
+                    if let Ok(entries) = std::fs::read_dir(&root) {
+                        for entry in entries.flatten() {
+                            if entry.path().join("SKILL.md").exists() {
+                                names.insert(entry.file_name().to_string_lossy().to_string());
+                            }
+                        }
+                    }
+                }
+                let mut sorted: Vec<String> = names.into_iter().collect();
+                sorted.sort();
+                Ok(if sorted.is_empty() { "скиллы не установлены".into() } else { sorted.join("\n") })
+            }
+            "skill_read" => {
+                let name = args.get("name").and_then(Value::as_str).ok_or("name обязателен")?;
+                let file = args.get("file").and_then(Value::as_str);
+                let text = crate::services::SkillsService::read_for_workspace(
+                    &self.data_dir,
+                    &self.workspace,
+                    name,
+                    file,
+                )?;
+                let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let max = 12_000usize;
+                let chars: Vec<char> = text.chars().collect();
+                let body: String = chars.iter().skip(offset).take(max).collect();
+                if offset + max < chars.len() {
+                    Ok(format!("{body}\n[обрезано: продолжение offset={}]", offset + max))
+                } else {
+                    Ok(body)
+                }
+            }
+            "ask" => {
+                let question = args.get("question").and_then(Value::as_str).map(str::trim).unwrap_or("");
+                if question.is_empty() {
+                    return Err("question обязателен".into());
+                }
+                let Some(bridge) = self.ask.clone() else {
+                    return Err("Интерактивный вопрос недоступен в фоновом запуске (нет окна чата).".into());
+                };
+                let Some(emit) = bridge.emit.clone() else {
+                    return Err("Интерактивный вопрос недоступен в фоновом запуске (нет окна чата).".into());
+                };
+                let id = crate::storage::repo::uuid_like();
+                let options: Vec<Value> = args
+                    .get("options")
+                    .and_then(Value::as_array)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|item| {
+                                if let Some(label) = item.as_str() {
+                                    return Some(json!({"label": label, "description": "", "recommended": false}));
+                                }
+                                let label = item.get("label").and_then(Value::as_str)?.trim();
+                                if label.is_empty() { return None; }
+                                Some(json!({
+                                    "label": label,
+                                    "description": item.get("description").and_then(Value::as_str).unwrap_or(""),
+                                    "recommended": item.get("recommended").and_then(Value::as_bool).unwrap_or(false),
+                                }))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let payload = json!({
+                    "id": id,
+                    "header": args.get("header").and_then(Value::as_str).unwrap_or("Уточнение"),
+                    "question": question,
+                    "options": options,
+                    "multiple": args.get("multiple").and_then(Value::as_bool).unwrap_or(false),
+                    "allow_custom": args.get("allow_custom").and_then(Value::as_bool).unwrap_or(options_is_empty(args)),
+                });
+                let (sender, receiver) = tokio::sync::oneshot::channel();
+                bridge.pending.lock().await.insert(id.clone(), sender);
+                emit(payload);
+                let answer = match tokio::time::timeout(Duration::from_secs(900), receiver).await {
+                    Ok(Ok(value)) => value,
+                    Ok(Err(_)) => {
+                        bridge.pending.lock().await.remove(&id);
+                        return Err("Пользователь закрыл вопрос без ответа.".into());
+                    }
+                    Err(_) => {
+                        bridge.pending.lock().await.remove(&id);
+                        return Err("Пользователь не ответил за 15 минут.".into());
+                    }
+                };
+                if answer.get("cancelled").and_then(Value::as_bool).unwrap_or(false) {
+                    return Err("Пользователь отменил ответ.".into());
+                }
+                let mut parts = Vec::new();
+                if let Some(selected) = answer.get("selected").and_then(Value::as_array) {
+                    let labels: Vec<String> = selected
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_string)
+                        .collect();
+                    if !labels.is_empty() {
+                        parts.push(format!("выбор: {}", labels.join(", ")));
+                    }
+                }
+                if let Some(text) = answer.get("text").and_then(Value::as_str).map(str::trim).filter(|value| !value.is_empty()) {
+                    parts.push(format!("текст: {text}"));
+                }
+                if parts.is_empty() {
+                    return Err("Пользователь не дал ответа.".into());
+                }
+                Ok(format!("Ответ пользователя: {}", parts.join("; ")))
+            }
+            "learn" => {
+                let memory = args.get("memory").and_then(Value::as_str).map(str::trim).unwrap_or("");
+                if memory.is_empty() {
+                    return Err("memory обязателен".into());
+                }
+                let cleaned = crate::audit::redact_free_text(memory);
+                let cleaned: String = cleaned.chars().take(2_000).collect();
+                if cleaned.contains("<redacted>") {
+                    return Err("В уроке есть секрет; сохрани его через secret_save и убери из текста.".into());
+                }
+                let before = storage.list_memories(true).map(|items| items.len()).unwrap_or(0);
+                let mut input = MemoryInput::new(cleaned.clone());
+                input.kind = "lesson".into();
+                input.area = "lessons".into();
+                input.source = Some("learn".into());
+                input.importance = 2;
+                input.tags = "[\"learn\"]".into();
+                if let Some(context) = args.get("context").and_then(Value::as_str).map(str::trim).filter(|value| !value.is_empty()) {
+                    input.quote = Some(crate::audit::redact_free_text(context).chars().take(400).collect());
+                }
+                let record = storage.add_memory(input).map_err(|e| e.to_string())?;
+                if let Some(embedder) = self.embedder.as_deref() {
+                    let _ = EmbeddingsService::index_memory(storage, embedder, record.id, &record.content);
+                }
+                let after = storage.list_memories(true).map(|items| items.len()).unwrap_or(before);
+                let mut reply = if after > before {
+                    format!("Урок сохранён: #{}.", record.id)
+                } else {
+                    format!("Такой урок уже есть: #{}.", record.id)
+                };
+                if let Some(skill) = args.get("skill").and_then(Value::as_object) {
+                    let action = skill.get("action").and_then(Value::as_str).unwrap_or("create");
+                    let name = skill.get("name").and_then(Value::as_str).ok_or("skill.name обязателен")?;
+                    let description = skill.get("description").and_then(Value::as_str).ok_or("skill.description обязателен")?;
+                    let body = skill.get("body").and_then(Value::as_str).ok_or("skill.body обязателен")?;
+                    let dir = self.data_dir.join("config/learned-skills");
+                    let exists = dir.join(format!("{name}.json")).exists();
+                    match action {
+                        "create" if exists => {
+                            return Ok(format!("{reply} Навык «{name}» уже существует; для изменения используй action=update."));
+                        }
+                        "update" if !exists => {
+                            return Ok(format!("{reply} Навык «{name}» не найден; для создания используй action=create."));
+                        }
+                        "create" | "update" => {}
+                        other => return Err(format!("skill.action: create | update (получено {other})")),
+                    }
+                    let result = portable::learned_skills(
+                        &self.data_dir,
+                        storage,
+                        &json!({
+                            "action": "save",
+                            "name": name,
+                            "description": description,
+                            "body": body,
+                            "source_message_id": args.get("context").and_then(Value::as_str).unwrap_or("learn"),
+                        }),
+                    )?;
+                    reply.push(' ');
+                    reply.push_str(&result);
+                }
+                Ok(reply)
+            }
             "skill_remove" => {
                 let name = args.get("name").and_then(Value::as_str).ok_or("name обязателен")?;
                 let path = self.data_dir.join("config/skills").join(name);
@@ -1868,32 +2260,11 @@ fn project_overview(root: &Path) -> String {
     format!("{}\n{}", stack.join("\n"), commands.join("\n"))
 }
 
-fn list_skills(dir: &Path) -> Result<String, String> {
-    let mut names = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            if entry.path().join("SKILL.md").exists() { names.push(entry.file_name().to_string_lossy().to_string()); }
-        }
-    }
-    names.sort();
-    if names.is_empty() { Ok("скиллы не установлены".into()) } else { Ok(names.join("\n")) }
-}
-
-fn read_skill(dir: &Path, args: &Value) -> Result<String, String> {
-    let name = args.get("name").and_then(Value::as_str).ok_or("name обязателен")?;
-    let file = args.get("file").and_then(Value::as_str).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("SKILL.md"));
-    let path = dir.join(name).join(file);
-    let canonical_base = dir.join(name).canonicalize().map_err(|_| "скилл не найден")?;
-    let canonical = path.canonicalize().map_err(|_| "файл скилла не найден")?;
-    if !canonical.starts_with(&canonical_base) { return Err("выход за папку скилла запрещён".into()); }
-    let text = std::fs::read_to_string(&canonical).map_err(|e| e.to_string())?;
-    let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
-    let max = 12_000usize;
-    let chars: Vec<char> = text.chars().collect();
-    let body: String = chars.iter().skip(offset).take(max).collect();
-    if offset + max < chars.len() {
-        Ok(format!("{body}\n[обрезано: продолжение offset={}]", offset + max))
-    } else { Ok(body) }
+fn options_is_empty(args: &Value) -> bool {
+    args.get("options")
+        .and_then(Value::as_array)
+        .map(|items| items.is_empty())
+        .unwrap_or(true)
 }
 
 fn urlencode(text: &str) -> String {
@@ -1908,6 +2279,301 @@ pub fn record_artifact(storage: &Storage, artifact: Artifact) -> Result<Artifact
     storage.add_artifact(artifact).map_err(|e| e.to_string())
 }
 
+// ---------- fs_read selectors, structural summary and content anchors ----------
+
+pub fn anchor_tag(bytes: &[u8]) -> String {
+    crate::storage::sha256_hex(bytes)
+        .chars()
+        .take(4)
+        .collect::<String>()
+        .to_uppercase()
+}
+
+fn normalize_expected_hash(raw: &str) -> String {
+    let trimmed = raw.trim().trim_start_matches('#');
+    let tail = trimmed.rsplit('#').next().unwrap_or(trimmed);
+    tail.trim().to_uppercase()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SelectorRange {
+    Bare(usize),
+    Range(usize, usize),
+    Open(usize),
+    Count(usize, usize),
+    Tail(usize),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FsSelector {
+    raw: bool,
+    summary: bool,
+    ranges: Vec<SelectorRange>,
+}
+
+fn parse_digits(text: &str) -> Option<usize> {
+    let cleaned = text.trim().trim_start_matches(['L', 'l']);
+    if cleaned.is_empty() || !cleaned.chars().all(|ch| ch.is_ascii_digit()) {
+        return None;
+    }
+    cleaned.parse::<usize>().ok().filter(|value| *value >= 1)
+}
+
+fn parse_range_segment(segment: &str) -> Option<SelectorRange> {
+    let seg = segment.trim().to_lowercase().replace('l', "");
+    if seg.is_empty() {
+        return None;
+    }
+    if let Some((left, right)) = seg.split_once('+') {
+        let start = parse_digits(left)?;
+        let count = parse_digits(right)?;
+        return Some(SelectorRange::Count(start, count));
+    }
+    if let Some((left, right)) = seg.split_once("..") {
+        let start = parse_digits(left)?;
+        if right.trim().is_empty() {
+            return Some(SelectorRange::Open(start));
+        }
+        let end = parse_digits(right)?;
+        if end < start {
+            return None;
+        }
+        return Some(SelectorRange::Range(start, end));
+    }
+    if let Some(rest) = seg.strip_prefix('-') {
+        let count = parse_digits(rest)?;
+        return Some(SelectorRange::Tail(count));
+    }
+    if let Some((left, right)) = seg.split_once('-') {
+        let start = parse_digits(left)?;
+        if right.trim().is_empty() {
+            return Some(SelectorRange::Open(start));
+        }
+        let end = parse_digits(right)?;
+        if end < start {
+            return None;
+        }
+        return Some(SelectorRange::Range(start, end));
+    }
+    Some(SelectorRange::Bare(parse_digits(&seg)?))
+}
+
+fn parse_fs_selector(raw: &str, workspace: &Path) -> (PathBuf, String, Option<FsSelector>) {
+    let resolve = |value: &str| -> PathBuf {
+        let path = Path::new(value);
+        if path.is_absolute() { path.to_path_buf() } else { workspace.join(path) }
+    };
+    let literal = resolve(raw);
+    if literal.exists() {
+        return (literal, raw.to_string(), None);
+    }
+    let mut colon = None;
+    for (index, ch) in raw.char_indices() {
+        if ch == ':' && !(index == 1 && raw.as_bytes().first().map(|byte| byte.is_ascii_alphabetic()).unwrap_or(false) && raw.as_bytes().get(2) == Some(&b'\\')) {
+            colon = Some(index);
+            break;
+        }
+    }
+    let Some(colon) = colon else {
+        return (literal, raw.to_string(), None);
+    };
+    let (path_part, suffix) = raw.split_at(colon);
+    if path_part.trim().is_empty() {
+        return (literal, raw.to_string(), None);
+    }
+    let suffix = &suffix[1..];
+    let mut raw_flag = false;
+    let mut summary = false;
+    let mut ranges = Vec::new();
+    let mut recognized = false;
+    for part in suffix.split(':') {
+        let lower = part.trim().to_lowercase();
+        if lower.is_empty() {
+            return (literal, raw.to_string(), None);
+        }
+        if lower == "raw" {
+            raw_flag = true;
+            recognized = true;
+        } else if lower == "summary" {
+            summary = true;
+            recognized = true;
+        } else {
+            let mut parsed_any = false;
+            for segment in lower.split(',') {
+                let Some(range) = parse_range_segment(segment) else {
+                    return (literal, raw.to_string(), None);
+                };
+                ranges.push(range);
+                parsed_any = true;
+            }
+            if parsed_any {
+                recognized = true;
+            }
+        }
+    }
+    if !recognized {
+        return (literal, raw.to_string(), None);
+    }
+    (resolve(path_part), path_part.to_string(), Some(FsSelector { raw: raw_flag, summary, ranges }))
+}
+
+const SELECTOR_OPEN_LIMIT: usize = 2_000;
+const SELECTOR_TOTAL_LIMIT: usize = 20_000;
+
+fn resolve_selector_ranges(total: usize, selector: &FsSelector) -> (Vec<(usize, usize)>, bool) {
+    let mut intervals: Vec<(usize, usize)> = Vec::new();
+    let mut capped = false;
+    for range in &selector.ranges {
+        let (start, end) = match *range {
+            SelectorRange::Bare(line) => {
+                if selector.raw {
+                    (line, line)
+                } else {
+                    let end = (line + SELECTOR_OPEN_LIMIT - 1).min(total);
+                    if end < total {
+                        capped = true;
+                    }
+                    (line, end)
+                }
+            }
+            SelectorRange::Range(start, end) => (start, end.min(total)),
+            SelectorRange::Open(start) => {
+                let end = (start + SELECTOR_OPEN_LIMIT - 1).min(total);
+                if end < total {
+                    capped = true;
+                }
+                (start, end)
+            }
+            SelectorRange::Count(start, count) => (start, (start + count.saturating_sub(1)).min(total)),
+            SelectorRange::Tail(count) => {
+                let start = total.saturating_sub(count).saturating_add(1);
+                (start.max(1), total)
+            }
+        };
+        if total == 0 || start > total || end < start {
+            continue;
+        }
+        intervals.push((start, end));
+    }
+    intervals.sort_by_key(|(start, _)| *start);
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for interval in intervals {
+        if let Some(last) = merged.last_mut()
+            && interval.0 <= last.1 + 1
+        {
+            last.1 = last.1.max(interval.1);
+            continue;
+        }
+        merged.push(interval);
+    }
+    let mut truncated = capped;
+    let mut budget = SELECTOR_TOTAL_LIMIT;
+    let mut limited = Vec::new();
+    for (start, end) in merged {
+        let count = end - start + 1;
+        if budget == 0 {
+            truncated = true;
+            break;
+        }
+        if count > budget {
+            limited.push((start, start + budget - 1));
+            truncated = true;
+            break;
+        }
+        budget -= count;
+        limited.push((start, end));
+    }
+    (limited, truncated)
+}
+
+fn format_selected_lines(lines: &[&str], intervals: &[(usize, usize)], raw: bool) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for (start, end) in intervals {
+        for number in *start..=*end {
+            if let Some(line) = lines.get(number - 1) {
+                if raw {
+                    out.push((*line).to_string());
+                } else {
+                    out.push(format!("{:>4}: {}", number, line));
+                }
+            }
+        }
+    }
+    out.join("\n")
+}
+
+fn declaration_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if line.starts_with('#') {
+        return true;
+    }
+    static DECL: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r##"^(?:(?:pub(?:\([^)]*\))?|export|default|async|unsafe|static|extern(?:\s+"[^"]*")?|override|public|private|protected|internal|abstract|final|sealed)\s+)*(?:fn|function|def|class|struct|enum|trait|impl|interface|type|const|let|var|func|module|namespace|package|import|use|#include|@[A-Za-z_]\w*|CREATE\s+TABLE|SELECT)\b|^(?:export\s+)?(?:interface|type|enum)\s+\w+|^#{1,6}\s+"##)
+            .unwrap()
+    });
+    DECL.is_match(trimmed)
+}
+
+fn structural_summary(display_path: &str, lines: &[&str], tag: &str) -> Option<String> {
+    let total = lines.len();
+    let mut selected: Vec<(usize, &str)> = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        if declaration_line(line) {
+            selected.push((index + 1, *line));
+            if selected.len() >= 161 {
+                break;
+            }
+        }
+    }
+    if selected.len() < 3 {
+        return None;
+    }
+    let truncated_selection = selected.len() > 160;
+    if truncated_selection {
+        selected.truncate(160);
+    }
+    let mut out = vec![
+        format!("[{display_path}#{tag}]"),
+        format!("[структурное саммари: {total} строк, показаны ключевые объявления; для полного текста читай диапазоны]"),
+    ];
+    let mut last = 0usize;
+    let mut elided = 0usize;
+    let mut ranges: Vec<String> = Vec::new();
+    let push_gap = |from: usize, to: usize, out: &mut Vec<String>, elided: &mut usize, ranges: &mut Vec<String>| {
+        if to < from {
+            return;
+        }
+        let count = to - from + 1;
+        *elided += count;
+        if ranges.len() < 6 {
+            ranges.push(format!("{display_path}:{from}-{to}"));
+        }
+        out.push(format!("… {count} строк пропущено ({from}-{to})"));
+    };
+    for (number, line) in &selected {
+        if *number > last + 1 {
+            push_gap(last + 1, number - 1, &mut out, &mut elided, &mut ranges);
+        }
+        let clipped: String = line.chars().take(180).collect();
+        out.push(format!("{:>4}: {}", number, clipped));
+        last = *number;
+    }
+    if last < total {
+        let end = if truncated_selection { last + 1 } else { total };
+        push_gap(last + 1, end, &mut out, &mut elided, &mut ranges);
+    }
+    if elided > 0 {
+        out.push(format!(
+            "[…{elided} строк не показано; перечитай диапазоны: {}]",
+            ranges.join(", ")
+        ));
+    }
+    Some(out.join("\n"))
+}
+
 /// Unused import guard for NewMessage (kept for future transcript ingestion tests).
 pub fn message_role(role: &str) -> NewMessage {
     NewMessage { role: role.into(), ..Default::default() }
@@ -1920,16 +2586,16 @@ mod tests {
     #[test]
     fn catalog_has_exact_exposure_split_and_eightyeight_unique_names() {
         assert_eq!(DEFINITIONS.len(), 88);
-        assert_eq!(ToolRegistry::exposure_counts(), (14, 10, 64));
+        assert_eq!(ToolRegistry::exposure_counts(), (15, 11, 64));
         let mut names: Vec<&str> = DEFINITIONS.iter().map(|d| d.name).collect();
         names.sort();
         names.dedup();
         assert_eq!(names.len(), 88);
-        for name in ["fs_list", "bash", "memory_add", "tool_load", "mcp_tools"] {
+        for name in ["fs_list", "bash", "memory_add", "tool_load", "mcp_tools", "ask", "learn"] {
             assert!(ToolRegistry::find(name).is_some(), "missing {name}");
         }
         let registry = ToolRegistry::new(PathBuf::from("/tmp"), PathBuf::from("/tmp"));
-        assert_eq!(registry.schemas().len(), 24, "14 core + 10 normal");
+        assert_eq!(registry.schemas().len(), 26, "15 core + 11 normal");
     }
 
     #[test]

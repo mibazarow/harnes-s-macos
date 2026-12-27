@@ -4,11 +4,16 @@
 //! links and a hard visibility filter all stay on the real SQLite path.
 
 use crate::embeddings::{Embedder, EmbeddingsService};
-use crate::storage::repo::MemoryRecord;
+use crate::llm::{ProviderMessage, Role};
+use crate::models::ModelChoice;
+use crate::storage::repo::{MemoryInput, MemoryRecord};
 use crate::storage::{now_iso8601, Result, Storage};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 pub const LINK_WEIGHT: f64 = 0.5;
 pub const LEXICAL_WEIGHT: f64 = 0.7;
@@ -470,6 +475,253 @@ impl MemoryService {
             "never_read": never_read, "tombstones": tombstones
         }))
     }
+}
+
+// ---------- automatic curation and project decisions ----------
+
+pub fn workspace_key(workspace: &Path) -> String {
+    let canonical = workspace.canonicalize().unwrap_or_else(|_| workspace.to_path_buf());
+    crate::storage::sha256_hex(canonical.to_string_lossy().as_bytes())
+        .chars()
+        .take(16)
+        .collect()
+}
+
+pub fn decisions_dir(data_dir: &Path, workspace: &Path) -> PathBuf {
+    data_dir.join("memories").join(workspace_key(workspace))
+}
+
+const DECISION_CATEGORIES: [(&str, &str); 3] = [
+    ("architecture", "Архитектура"),
+    ("product", "Продукт"),
+    ("style", "Стиль"),
+];
+
+/// Stable project-decision block injected into the system prompt for the active
+/// workspace. The files live under `<data>/memories/<workspace-hash>/`.
+pub fn project_decisions_block(data_dir: &Path, workspace: &Path, budget_chars: usize) -> String {
+    let dir = decisions_dir(data_dir, workspace);
+    let mut sections = Vec::new();
+    for (file, title) in DECISION_CATEGORIES {
+        let Ok(text) = std::fs::read_to_string(dir.join(format!("{file}.md"))) else { continue };
+        let text = text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        sections.push(format!("## {title}\n{text}"));
+    }
+    if sections.is_empty() {
+        return String::new();
+    }
+    let mut block = format!("# Решения по проекту\n{}", sections.join("\n"));
+    if block.chars().count() > budget_chars {
+        block = block.chars().take(budget_chars).collect();
+    }
+    block
+}
+
+/// Merges new bullets newest-first, deduplicating by normalized text. Keeps at
+/// most 50 entries per category and never stores likely secrets.
+pub fn merge_project_decisions(
+    data_dir: &Path,
+    workspace: &Path,
+    entries: &[(String, String)],
+) -> std::result::Result<usize, String> {
+    let dir = decisions_dir(data_dir, workspace);
+    let mut added = 0usize;
+    for (category, text) in entries {
+        let category = category.trim().to_lowercase();
+        if !DECISION_CATEGORIES.iter().any(|(name, _)| *name == category) {
+            continue;
+        }
+        let cleaned = clean_curated_text(text, 300);
+        if cleaned.chars().count() < 3 || cleaned.contains("<redacted>") {
+            continue;
+        }
+        let path = dir.join(format!("{category}.md"));
+        let existing = std::fs::read_to_string(&path).unwrap_or_default();
+        let normalized = cleaned.to_lowercase();
+        let already = existing
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("- "))
+            .any(|line| line.trim().to_lowercase() == normalized);
+        if already {
+            continue;
+        }
+        let mut lines: Vec<String> = existing
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(str::to_string)
+            .collect();
+        lines.insert(0, format!("- {cleaned}"));
+        lines.truncate(50);
+        std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+        let temporary = dir.join(format!(".{category}.{}.tmp", crate::storage::repo::uuid_like()));
+        std::fs::write(&temporary, lines.join("\n") + "\n").map_err(|error| error.to_string())?;
+        std::fs::rename(&temporary, &path).map_err(|error| error.to_string())?;
+        added += 1;
+    }
+    Ok(added)
+}
+
+fn clean_curated_text(text: &str, limit: usize) -> String {
+    let redacted = crate::audit::redact_free_text(text.trim());
+    let collapsed = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
+    let clipped: String = collapsed.chars().take(limit).collect();
+    clipped.trim().to_string()
+}
+
+fn strip_json_wrapper(text: &str) -> &str {
+    let trimmed = text.trim();
+    let without_fence = if trimmed.starts_with("```") {
+        let inner = trimmed.trim_start_matches("```json").trim_start_matches("```");
+        inner.trim_end_matches("```").trim()
+    } else {
+        trimmed
+    };
+    match (without_fence.find('{'), without_fence.rfind('}')) {
+        (Some(start), Some(end)) if end > start => &without_fence[start..=end],
+        _ => without_fence,
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CurationOutcome {
+    pub facts_added: usize,
+    pub facts_existing: usize,
+    pub decisions_added: usize,
+    pub last_id: i64,
+    pub processed: usize,
+}
+
+/// Background extraction of durable facts and project decisions from recent
+/// messages. Returns the last consumed message id even when nothing was found;
+/// callers persist it in `app_state` so the same messages are not processed twice.
+pub async fn curate_memory(
+    storage: &mut Storage,
+    data_dir: &Path,
+    workspace: &Path,
+    choices: &[ModelChoice],
+    since_id: i64,
+    running: Option<Arc<AtomicBool>>,
+) -> std::result::Result<CurationOutcome, String> {
+    let mut selected: Vec<(i64, String, String)> = Vec::new();
+    {
+        let mut stmt = storage
+            .conn
+            .prepare(
+                "SELECT id, role, text FROM messages
+                 WHERE id > ?1 AND role IN ('user', 'assistant')
+                   AND trim(text) <> '' AND status <> 'running'
+                   AND text NOT LIKE '_Ответ прерван._%' AND text NOT LIKE '_Пустой ответ._%'
+                 ORDER BY id ASC LIMIT 40",
+            )
+            .map_err(|error| error.to_string())?;
+        let rows = stmt
+            .query_map([since_id], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
+            })
+            .map_err(|error| error.to_string())?;
+        for row in rows {
+            selected.push(row.map_err(|error| error.to_string())?);
+        }
+    }
+    if selected.is_empty() {
+        return Ok(CurationOutcome { last_id: since_id, ..Default::default() });
+    }
+    let mut transcript = String::new();
+    let mut last_id = since_id;
+    let mut processed = 0usize;
+    for (id, role, text) in selected {
+        let trimmed = text.trim();
+        if role == "user" && trimmed.starts_with('/') {
+            last_id = last_id.max(id);
+            continue;
+        }
+        let clean = crate::audit::redact_free_text(trimmed);
+        let clipped: String = clean.chars().take(1_200).collect();
+        let line = format!("[{} #{}] {}\n", role, id, clipped);
+        if transcript.chars().count() + line.chars().count() > 16_000 && processed > 0 {
+            break;
+        }
+        transcript.push_str(&line);
+        processed += 1;
+        last_id = last_id.max(id);
+    }
+    if transcript.trim().is_empty() {
+        return Ok(CurationOutcome { last_id, ..Default::default() });
+    }
+    let system = "Ты ведёшь долговременную память персонального ассистента. Прочитай фрагмент диалога и выдели только устойчивые факты о пользователе, его предпочтениях, привычках, людях, проектах и принятых решениях, которые пригодятся в будущих разговорах. Не сохраняй разовые задачи, пароли, токены, догадки и пересказ разговора. Отдельно выдели устойчивые решения по текущему проекту (архитектура, продукт, стиль), только если пользователь явно их задал или подтвердил. Верни строго JSON без markdown: {\"facts\":[{\"text\":\"...\",\"area\":\"fact|preferences|people|routines|lessons|decision|about\",\"kind\":\"fact|decision|preference|pattern|lesson\",\"important\":false}],\"decisions\":[{\"category\":\"architecture|product|style\",\"text\":\"...\"}]}. Если нечего сохранить: {\"facts\":[],\"decisions\":[]}.";
+    let request = vec![
+        ProviderMessage::new(Role::System, system),
+        ProviderMessage::new(Role::User, format!("<conversation>\n{transcript}</conversation>")),
+    ];
+    if running.as_ref().map(|flag| !flag.load(Ordering::SeqCst)).unwrap_or(false) {
+        return Err("остановлено".into());
+    }
+    let client = crate::models::background_client();
+    let raw = crate::models::complete_with_fallbacks(&client, choices, &request, running)
+        .await
+        .map_err(|error| format!("модель не ответила: {error}"))?;
+    let parsed: serde_json::Value = serde_json::from_str(strip_json_wrapper(&raw))
+        .map_err(|error| format!("ответ модели не JSON: {error}"))?;
+    let mut outcome = CurationOutcome { last_id, processed, ..Default::default() };
+    let allowed_areas = ["fact", "preferences", "people", "routines", "lessons", "decision", "about"];
+    let allowed_kinds = ["fact", "decision", "preference", "pattern", "lesson"];
+    if let Some(facts) = parsed.get("facts").and_then(|value| value.as_array()) {
+        for entry in facts {
+            let text = entry
+                .get("text")
+                .and_then(|value| value.as_str())
+                .or_else(|| entry.as_str())
+                .unwrap_or("");
+            let cleaned = clean_curated_text(text, 500);
+            if cleaned.chars().count() < 4 || cleaned.contains("<redacted>") {
+                continue;
+            }
+            let area = entry
+                .get("area")
+                .and_then(|value| value.as_str())
+                .filter(|value| allowed_areas.contains(value))
+                .unwrap_or("fact");
+            let kind = entry
+                .get("kind")
+                .and_then(|value| value.as_str())
+                .filter(|value| allowed_kinds.contains(value))
+                .unwrap_or("fact");
+            let important = entry.get("important").and_then(|value| value.as_bool()).unwrap_or(false);
+            let before = storage.table_rows("memory").unwrap_or(0);
+            let mut input = MemoryInput::new(cleaned);
+            input.area = area.to_string();
+            input.kind = kind.to_string();
+            input.importance = if important { 2 } else { 1 };
+            input.source = Some("curation".into());
+            input.tags = "[\"curation\"]".into();
+            match storage.add_memory(input) {
+                Ok(_) => {
+                    let after = storage.table_rows("memory").unwrap_or(before);
+                    if after > before {
+                        outcome.facts_added += 1;
+                    } else {
+                        outcome.facts_existing += 1;
+                    }
+                }
+                Err(error) => eprintln!("curation: факт не сохранён: {error}"),
+            }
+        }
+    }
+    if let Some(decisions) = parsed.get("decisions").and_then(|value| value.as_array()) {
+        let entries: Vec<(String, String)> = decisions
+            .iter()
+            .filter_map(|entry| {
+                let category = entry.get("category").and_then(|value| value.as_str())?.to_string();
+                let text = entry.get("text").and_then(|value| value.as_str())?.to_string();
+                Some((category, text))
+            })
+            .collect();
+        outcome.decisions_added = merge_project_decisions(data_dir, workspace, &entries)?;
+    }
+    Ok(outcome)
 }
 
 impl MemoryRecord {

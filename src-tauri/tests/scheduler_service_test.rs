@@ -1,4 +1,6 @@
-use harness_tauri_lib::scheduler::{MEMORY_REPORT_PROMPT, SchedulerService};
+use harness_tauri_lib::scheduler::{
+    INTERRUPTED_RESULT, MEMORY_REPORT_PROMPT, Recovery, RUNNING_STALE_SECONDS, SchedulerService,
+};
 use harness_tauri_lib::storage::repo::{Schedule, ScheduleInput};
 use harness_tauri_lib::storage::{
     iso8601_from_epoch, now_epoch_seconds, parse_iso8601, Storage,
@@ -52,6 +54,240 @@ fn due_one_shot(storage: &Storage, minutes_late: i64, kind: &str, workspace: Opt
     .unwrap();
     force_due(storage, &task, &at_offset(-minutes_late));
     storage.get_schedule(task.id).unwrap().unwrap()
+}
+
+fn insert_occurrence(
+    storage: &Storage,
+    id: &str,
+    schedule_id: i64,
+    status: &str,
+    claimed_at: Option<&str>,
+    finished_at: Option<&str>,
+    result: Option<&str>,
+) {
+    storage
+        .conn
+        .execute(
+            "INSERT INTO schedule_occurrences (id, schedule_id, due_at, status, kind, title,
+                prompt, workspace, task_id, result, claimed_at, finished_at)
+             VALUES (?1, ?2, ?3, ?4, 'action', 't', 'p', NULL, NULL, ?5, ?6, ?7)",
+            params![id, schedule_id, id, status, result, claimed_at, finished_at],
+        )
+        .unwrap();
+}
+
+fn insert_task_row(
+    storage: &Storage,
+    id: &str,
+    status: &str,
+    updated_at: &str,
+    evidence: Option<&str>,
+) {
+    storage
+        .conn
+        .execute(
+            "INSERT INTO tasks (id, goal, workspace, status, evidence, created_at, updated_at)
+             VALUES (?1, 'goal', '/tmp', ?2, ?3, ?4, ?4)",
+            params![id, status, evidence, updated_at],
+        )
+        .unwrap();
+}
+
+fn occurrence_by_id(storage: &Storage, id: &str) -> harness_tauri_lib::storage::repo::ScheduleOccurrence {
+    SchedulerService::occurrences(storage, None, 50)
+        .unwrap()
+        .into_iter()
+        .find(|item| item.id == id)
+        .unwrap()
+}
+
+#[test]
+fn bootstrap_closes_running_occurrence_and_task() {
+    let mut storage = Storage::open_in_memory().unwrap();
+    let now = at_offset(0);
+    insert_occurrence(&storage, "occ-1", 13, "running", Some(&now), None, None);
+    insert_task_row(&storage, "task-1", "running", &now, None);
+
+    let recovery = SchedulerService::bootstrap(&mut storage).unwrap();
+    assert_eq!(recovery, Recovery { occurrences: 1, tasks: 1 });
+
+    let occurrence = occurrence_by_id(&storage, "occ-1");
+    assert_eq!(occurrence.status, "failed");
+    assert_eq!(occurrence.result.as_deref(), Some(INTERRUPTED_RESULT));
+    assert!(occurrence.finished_at.is_some());
+
+    let task = storage.get_task("task-1").unwrap().unwrap();
+    assert_eq!(task.status, "failed");
+    assert_eq!(task.evidence.as_deref(), Some(INTERRUPTED_RESULT));
+}
+
+#[test]
+fn bootstrap_preserves_existing_finished_at() {
+    let mut storage = Storage::open_in_memory().unwrap();
+    let finished = "2026-12-15T10:00:00Z";
+    insert_occurrence(
+        &storage,
+        "occ-old",
+        1,
+        "running",
+        Some("2026-12-15T09:00:00Z"),
+        Some(finished),
+        None,
+    );
+
+    let recovery = SchedulerService::bootstrap(&mut storage).unwrap();
+    assert_eq!(recovery.occurrences, 1);
+    let occurrence = occurrence_by_id(&storage, "occ-old");
+    assert_eq!(occurrence.status, "failed");
+    assert_eq!(occurrence.finished_at.as_deref(), Some(finished));
+    assert_eq!(occurrence.result.as_deref(), Some(INTERRUPTED_RESULT));
+}
+
+#[test]
+fn bootstrap_is_idempotent_and_touches_only_running_rows() {
+    let mut storage = Storage::open_in_memory().unwrap();
+    let now = at_offset(0);
+    insert_occurrence(&storage, "run-occ", 1, "running", Some(&now), None, None);
+    insert_task_row(&storage, "run-task", "running", &now, None);
+    for status in ["succeeded", "failed", "enqueued", "missed"] {
+        insert_occurrence(
+            &storage,
+            &format!("keep-{status}"),
+            2,
+            status,
+            Some(&now),
+            None,
+            Some("mark"),
+        );
+    }
+    insert_task_row(&storage, "keep-completed", "completed", &now, Some("done"));
+    insert_task_row(&storage, "keep-failed", "failed", &now, Some("boom"));
+
+    let first = SchedulerService::bootstrap(&mut storage).unwrap();
+    assert_eq!(first, Recovery { occurrences: 1, tasks: 1 });
+    let second = SchedulerService::bootstrap(&mut storage).unwrap();
+    assert_eq!(second, Recovery::default(), "second bootstrap changes nothing");
+
+    let occurrences = SchedulerService::occurrences(&storage, None, 50).unwrap();
+    assert_eq!(occurrences.len(), 5);
+    for occurrence in &occurrences {
+        if let Some(status) = occurrence.id.strip_prefix("keep-") {
+            assert_eq!(occurrence.status, status);
+            assert_eq!(occurrence.result.as_deref(), Some("mark"));
+            assert_eq!(occurrence.finished_at, None);
+        } else {
+            assert_eq!(occurrence.id, "run-occ");
+            assert_eq!(occurrence.status, "failed");
+        }
+    }
+    assert_eq!(
+        storage.get_task("run-task").unwrap().unwrap().status,
+        "failed"
+    );
+    assert_eq!(
+        storage.get_task("keep-completed").unwrap().unwrap().status,
+        "completed"
+    );
+    assert_eq!(
+        storage.get_task("keep-failed").unwrap().unwrap().status,
+        "failed"
+    );
+    let failed = storage.get_task("keep-failed").unwrap().unwrap();
+    assert_eq!(failed.evidence.as_deref(), Some("boom"));
+}
+
+#[test]
+fn bootstrap_keeps_schedule_clock_and_one_shot_does_not_refire() {
+    let mut storage = Storage::open_in_memory().unwrap();
+    let interval = SchedulerService::add(&storage, input("hourly", "p", 60, None)).unwrap();
+    force_due(&storage, &interval, &at_offset(-1));
+    let phase = SchedulerService::tick_phase(&mut storage, &at_offset(0)).unwrap();
+    assert_eq!(phase.occurrences.len(), 1);
+    let after_tick = storage.get_schedule(interval.id).unwrap().unwrap();
+    assert_eq!(after_tick.last_result.as_deref(), Some("enqueued"));
+
+    let recovery = SchedulerService::bootstrap(&mut storage).unwrap();
+    assert_eq!(recovery.occurrences, 1);
+    let after = storage.get_schedule(interval.id).unwrap().unwrap();
+    assert!(after.enabled, "bootstrap must not disable recurring schedule");
+    assert_eq!(after.next_run_at, after_tick.next_run_at);
+    assert_eq!(after.last_result.as_deref(), Some("interrupted"));
+    assert_eq!(
+        occurrence_by_id(&storage, &phase.occurrences[0].id).status,
+        "failed"
+    );
+
+    let one_shot = due_one_shot(&storage, 1, "action", None);
+    let phase = SchedulerService::tick_phase(&mut storage, &at_offset(0)).unwrap();
+    let occurrence = phase
+        .occurrences
+        .iter()
+        .find(|item| item.schedule_id == one_shot.id)
+        .unwrap()
+        .clone();
+    let before = storage.get_schedule(one_shot.id).unwrap().unwrap();
+    assert!(!before.enabled);
+
+    let recovery = SchedulerService::bootstrap(&mut storage).unwrap();
+    assert_eq!(recovery.occurrences, 1);
+    let after = storage.get_schedule(one_shot.id).unwrap().unwrap();
+    assert!(!after.enabled);
+    assert_eq!(after.next_run_at, before.next_run_at);
+    assert_eq!(after.last_result.as_deref(), Some("interrupted"));
+    assert_eq!(
+        storage.get_schedule(interval.id).unwrap().unwrap().next_run_at,
+        after_tick.next_run_at,
+        "recurring schedule keeps its clock"
+    );
+
+    let next = SchedulerService::tick_phase(&mut storage, &at_offset(0)).unwrap();
+    assert!(
+        !next.occurrences.iter().any(|item| item.schedule_id == one_shot.id),
+        "interrupted one-shot must not fire again"
+    );
+    let stored = occurrence_by_id(&storage, &occurrence.id);
+    assert_eq!(stored.status, "failed");
+    assert_eq!(stored.result.as_deref(), Some(INTERRUPTED_RESULT));
+}
+
+#[test]
+fn tick_phase_closes_only_stale_running_rows() {
+    let mut storage = Storage::open_in_memory().unwrap();
+    let stale_minutes = RUNNING_STALE_SECONDS / 60 + 5;
+    let old = at_offset(-stale_minutes);
+    let fresh = at_offset(-10);
+    insert_occurrence(&storage, "old-occ", 1, "running", Some(&old), None, None);
+    insert_occurrence(&storage, "fresh-occ", 2, "running", Some(&fresh), None, None);
+    insert_task_row(&storage, "old-task", "running", &old, None);
+    insert_task_row(&storage, "old-task-with-evidence", "running", &old, Some("частичный вывод"));
+    insert_task_row(&storage, "fresh-task", "running", &fresh, None);
+
+    let phase = SchedulerService::tick_phase(&mut storage, &at_offset(0)).unwrap();
+    assert!(phase.occurrences.is_empty());
+
+    let old_occ = occurrence_by_id(&storage, "old-occ");
+    assert_eq!(old_occ.status, "failed");
+    assert_eq!(old_occ.result.as_deref(), Some(INTERRUPTED_RESULT));
+    assert!(old_occ.finished_at.is_some());
+    let fresh_occ = occurrence_by_id(&storage, "fresh-occ");
+    assert_eq!(fresh_occ.status, "running");
+    assert_eq!(fresh_occ.result, None);
+
+    let old_task = storage.get_task("old-task").unwrap().unwrap();
+    assert_eq!(old_task.status, "failed");
+    assert_eq!(old_task.evidence.as_deref(), Some(INTERRUPTED_RESULT));
+    let old_with_evidence = storage
+        .get_task("old-task-with-evidence")
+        .unwrap()
+        .unwrap();
+    assert_eq!(old_with_evidence.status, "failed");
+    assert_eq!(old_with_evidence.evidence.as_deref(), Some("частичный вывод"));
+    let fresh_task = storage.get_task("fresh-task").unwrap().unwrap();
+    assert_eq!(fresh_task.status, "running");
+    assert_eq!(fresh_task.evidence, None);
+
+    let second = SchedulerService::recover_stale_running(&mut storage, &at_offset(0)).unwrap();
+    assert_eq!(second, Recovery::default(), "stale recovery is idempotent");
 }
 
 #[test]

@@ -126,7 +126,9 @@ pub fn parse_line(line: &str, counter: &mut usize) -> Option<Vec<ToolCall>> {
 }
 
 fn is_known_tool(name: &str) -> bool {
-    DEFINITIONS.iter().any(|definition| definition.name == name) || name.starts_with("mcp__")
+    DEFINITIONS.iter().any(|definition| definition.name == name)
+        || crate::tools::extra_definitions().iter().any(|definition| definition.name == name)
+        || name.starts_with("mcp__")
 }
 
 fn parse_generic_args(rest: &str) -> Option<Value> {

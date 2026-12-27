@@ -45,6 +45,8 @@ let memorySearchTimer: number | null = null;
 let transcriptSearchTimer: number | null = null;
 interface QueuedMessage { text: string; plan: boolean; }
 const messageQueue: QueuedMessage[] = [];
+let askQueue: Json[] = [];
+let currentAsk: Json | null = null;
 let paletteIndex = 0;
 let paletteItems: Json[] = [];
 let searchMatches: HTMLElement[] = [];
@@ -889,6 +891,8 @@ async function saveGeneralFromForm(): Promise<void> {
   }
   if (autopilotInput) settings.autopilot = autopilotInput.checked;
   if (answerInput) settings.answerLength = answerInput.value;
+  const curationInput = document.querySelector<HTMLInputElement>("#general-memory-curation");
+  if (curationInput) settings.memoryCuration = curationInput.checked;
   if (fontInput) settings.fontSize = clampFontSize(fontInput.value);
   await persistSettings();
   updateChips();
@@ -1001,8 +1005,115 @@ async function stopGeneration(): Promise<void> {
   if (!streaming) return;
   btnStop.disabled = true;
   messageQueue.length = 0;
+  askQueue = [];
+  currentAsk = null;
+  $("#ask-overlay").classList.add("hidden");
   renderQueue();
   await invoke("abort_chat").catch(() => undefined);
+}
+
+function trimEndChars(text: string, count: number): string {
+  if (count <= 0 || !text) return text;
+  const chars = Array.from(text);
+  if (count >= chars.length) return "";
+  return chars.slice(0, chars.length - count).join("");
+}
+
+function retractStream(stream: { reasoning: string; blocks: StreamBlock[] }, textChars: number, reasoningChars: number): void {
+  let remaining = textChars;
+  for (let index = stream.blocks.length - 1; index >= 0 && remaining > 0; index -= 1) {
+    const block = stream.blocks[index];
+    if (block.kind !== "text") continue;
+    const chars = Array.from(block.text);
+    if (remaining >= chars.length) {
+      remaining -= chars.length;
+      block.text = "";
+    } else {
+      block.text = chars.slice(0, chars.length - remaining).join("");
+      remaining = 0;
+    }
+  }
+  while (stream.blocks.length > 0) {
+    const last = stream.blocks[stream.blocks.length - 1];
+    if (last.kind === "text" && last.text === "") stream.blocks.pop();
+    else break;
+  }
+  if (reasoningChars > 0) stream.reasoning = trimEndChars(stream.reasoning, reasoningChars);
+}
+
+function showNextAsk(): void {
+  currentAsk = askQueue.shift() ?? null;
+  const overlay = $("#ask-overlay");
+  if (!currentAsk) {
+    overlay.classList.add("hidden");
+    return;
+  }
+  renderAsk(currentAsk);
+  overlay.classList.remove("hidden");
+}
+
+function renderAsk(request: Json): void {
+  $("#ask-header").textContent = String(request.header || "Уточнение");
+  const body = $("#ask-body");
+  const options: Json[] = Array.isArray(request.options) ? [...request.options] : [];
+  options.sort((a, b) => Number(Boolean(b.recommended)) - Number(Boolean(a.recommended)));
+  const multiple = Boolean(request.multiple);
+  const allowCustom = Boolean(request.allow_custom) || options.length === 0;
+  let html = `<div class="ask-question">${escapeHtml(String(request.question || ""))}</div>`;
+  if (options.length > 0) {
+    html += `<div class="ask-options">${options.map((option) => {
+      const label = String(option.label ?? "");
+      const recommended = Boolean(option.recommended);
+      return `<label class="ask-option ${recommended ? "selected" : ""}">
+        <input type="${multiple ? "checkbox" : "radio"}" name="ask-option" value="${escapeHtml(label)}" ${recommended ? "checked" : ""} />
+        <span><span>${escapeHtml(label)}${recommended ? " · рекомендуется" : ""}</span>${option.description ? `<div class="desc">${escapeHtml(String(option.description))}</div>` : ""}</span>
+      </label>`;
+    }).join("")}</div>`;
+  }
+  if (allowCustom) {
+    html += `<div class="field"><textarea class="ask-text" id="ask-text" placeholder="Свой ответ…"></textarea></div>`;
+  }
+  html += `<div class="row"><button class="btn primary" id="ask-submit">Ответить</button><span class="muted" id="ask-error"></span></div>`;
+  body.innerHTML = html;
+  body.querySelectorAll<HTMLInputElement>("input[name='ask-option']").forEach((input) => {
+    input.addEventListener("change", () => {
+      if (multiple) return;
+      body.querySelectorAll<HTMLElement>(".ask-option").forEach((row) => {
+        const rowInput = row.querySelector<HTMLInputElement>("input");
+        row.classList.toggle("selected", Boolean(rowInput?.checked));
+      });
+    });
+  });
+  const submit = $("#ask-submit");
+  submit.addEventListener("click", async () => {
+    const selected = Array.from(body.querySelectorAll<HTMLInputElement>("input[name='ask-option']:checked"))
+      .map((input) => input.value);
+    const textInput = body.querySelector<HTMLTextAreaElement>("#ask-text");
+    const text = textInput?.value.trim() ?? "";
+    if (selected.length === 0 && !text) {
+      const error = body.querySelector<HTMLElement>("#ask-error");
+      if (error) error.textContent = "Выбери вариант или напиши ответ.";
+      return;
+    }
+    if (!currentAsk) return;
+    const id = String(currentAsk.id);
+    submit.setAttribute("disabled", "disabled");
+    try {
+      await invoke("answer_ask", { id, answer: { selected, text } });
+      await showNextAsk();
+    } catch (error) {
+      submit.removeAttribute("disabled");
+      const target = body.querySelector<HTMLElement>("#ask-error");
+      if (target) target.textContent = String(error);
+    }
+  });
+}
+
+async function cancelAsk(): Promise<void> {
+  if (!currentAsk) return;
+  const id = String(currentAsk.id);
+  await invoke("answer_ask", { id, answer: { cancelled: true } }).catch(() => undefined);
+  await showNextAsk();
 }
 
 function openSettings(tab = settingsTab): void {
@@ -1043,6 +1154,43 @@ async function renderSettings(): Promise<void> {
           <span class="muted">${escapeHtml(choice.provider.name)}</span></div>`;
       }
       html += `</div>`;
+    }
+    html += `</div>`;
+    const roleDefs: [string, string][] = [
+      ["smol", "Быстрая (smol) — сводки и память"],
+      ["slow", "Глубокая (slow)"],
+      ["plan", "Режим плана"],
+      ["vision", "Изображения (vision)"],
+    ];
+    html += `<div class="section"><h3>Роли моделей</h3>`;
+    for (const [role, label] of roleDefs) {
+      const current = String(settings.modelRoles?.[role] ?? "");
+      html += `<div class="field"><label>${label}</label><select class="inline-input" data-role="${role}">
+        <option value="">как основная</option>
+        ${modelChoices.map((choice) => {
+          const raw = `${choice.provider.id}\u001F${choice.model}`;
+          return `<option value="${escapeHtml(raw)}" ${current === raw ? "selected" : ""}>${escapeHtml(choice.provider.name)} · ${escapeHtml(choice.model)}</option>`;
+        }).join("")}
+      </select></div>`;
+    }
+    html += `<div class="muted">Роль smol используется для саммари, автосводки памяти и служебных запросов; если не задана — берётся быстрая модель провайдера.</div></div>`;
+    const chain: string[] = Array.isArray(settings.fallbackChain) ? settings.fallbackChain : [];
+    html += `<div class="section"><h3>Резервные модели</h3>`;
+    if (chain.length === 0) {
+      html += `<div class="muted">Резерв не задан. При ошибке основного провайдера запрос не переключится на другую модель.</div>`;
+    } else {
+      html += chain.map((raw, index) => {
+        const choice = modelChoices.find((item) => `${item.provider.id}\u001F${item.model}` === raw);
+        const label = choice ? `${choice.provider.name} · ${choice.model}` : raw.replace("\u001F", " · ");
+        return `<div class="provider-row"><div class="row"><span class="mono">${index + 1}. ${escapeHtml(label)}</span><span class="spacer" style="flex:1"></span>
+          <button class="btn small" data-action="fallback-up" data-index="${index}" ${index === 0 ? "disabled" : ""}>↑</button>
+          <button class="btn small danger" data-action="fallback-remove" data-index="${index}">Убрать</button></div></div>`;
+      }).join("");
+    }
+    if (modelChoices.length > 0) {
+      html += `<div class="row"><select id="fallback-select" class="inline-input">${modelChoices.map((choice) =>
+        `<option value="${escapeHtml(`${choice.provider.id}\u001F${choice.model}`)}">${escapeHtml(choice.provider.name)} · ${escapeHtml(choice.model)}</option>`
+      ).join("")}</select><button class="btn small" data-action="fallback-add">Добавить в резерв</button></div>`;
     }
     html += `</div><div class="section"><h3>Провайдеры</h3>`;
     if (providers.length === 0) html += `<div class="muted">Провайдеров нет. Добавь OpenAI-совместимый endpoint.</div>`;
@@ -1097,6 +1245,7 @@ async function renderSettings(): Promise<void> {
     body.innerHTML = `<div class="section"><h3>Основные</h3>
       <div class="field"><label>Порог автокомпактации, % окна</label><input class="inline-input" type="number" min="10" max="100" id="general-threshold" value="${Number(settings.compactionThresholdPercent ?? 85)}" /></div>
       <div class="field"><label><input type="checkbox" id="general-autopilot" ${settings.autopilot ? "checked" : ""} /> Автопилот</label></div>
+      <div class="field"><label><input type="checkbox" id="general-memory-curation" ${settings.memoryCuration !== false ? "checked" : ""} /> Автосводка памяти и решений проекта</label></div>
       <div class="field"><label>Длина ответов</label><select id="general-answer" class="inline-input">
         ${[["short", "Кратко"], ["balanced", "По задаче"], ["detailed", "Подробно"]].map(([value, label]) => `<option value="${value}" ${(settings.answerLength ?? "balanced") === value ? "selected" : ""}>${label}</option>`).join("")}
       </select></div>
@@ -1217,6 +1366,34 @@ async function handleSettingsClick(event: Event): Promise<void> {
     await persistSettings();
     updateChips();
     await renderSettings();
+  } else if (action === "fallback-add") {
+    const select = document.querySelector<HTMLSelectElement>("#fallback-select");
+    const raw = select?.value ?? "";
+    if (raw) {
+      const chain: string[] = Array.isArray(settings.fallbackChain) ? [...settings.fallbackChain] : [];
+      if (!chain.includes(raw)) chain.push(raw);
+      settings.fallbackChain = chain;
+      await persistSettings();
+      await renderSettings();
+    }
+  } else if (action === "fallback-remove") {
+    const index = Number(target.dataset.index);
+    const chain: string[] = Array.isArray(settings.fallbackChain) ? [...settings.fallbackChain] : [];
+    if (Number.isInteger(index) && index >= 0 && index < chain.length) {
+      chain.splice(index, 1);
+      settings.fallbackChain = chain;
+      await persistSettings();
+      await renderSettings();
+    }
+  } else if (action === "fallback-up") {
+    const index = Number(target.dataset.index);
+    const chain: string[] = Array.isArray(settings.fallbackChain) ? [...settings.fallbackChain] : [];
+    if (Number.isInteger(index) && index > 0 && index < chain.length) {
+      [chain[index - 1], chain[index]] = [chain[index], chain[index - 1]];
+      settings.fallbackChain = chain;
+      await persistSettings();
+      await renderSettings();
+    }
   } else if (action === "save-style") {
     await saveStyleFromForm();
     await renderSettings();
@@ -1470,6 +1647,7 @@ function wire(): void {
   settingsOverlay.addEventListener("click", (event) => { if (event.target === settingsOverlay) closeSettings(); });
   $("#memory-close").addEventListener("click", () => memoryOverlay.classList.add("hidden"));
   memoryOverlay.addEventListener("click", (event) => { if (event.target === memoryOverlay) memoryOverlay.classList.add("hidden"); });
+  $("#ask-cancel").addEventListener("click", () => void cancelAsk());
   paletteOverlay.addEventListener("click", (event) => { if (event.target === paletteOverlay) paletteOverlay.classList.add("hidden"); });
   document.querySelectorAll<HTMLElement>("#settings-tabs button").forEach((button) => {
     button.addEventListener("click", () => { settingsTab = button.dataset.tab ?? "providers"; openSettings(settingsTab); });
@@ -1478,9 +1656,19 @@ function wire(): void {
   $("#settings-body").addEventListener("change", (event) => {
     const target = event.target as HTMLElement | null;
     if (!target) return;
+    const roleSelect = target.closest<HTMLSelectElement>("select[data-role]");
+    if (roleSelect) {
+      const role = roleSelect.dataset.role ?? "";
+      const roles = { ...(settings.modelRoles ?? {}) };
+      if (roleSelect.value) roles[role] = roleSelect.value;
+      else delete roles[role];
+      settings.modelRoles = roles;
+      void persistSettings().catch((error) => console.error("save roles failed", error));
+      return;
+    }
     if (target.id === "style-profanity" || target.id === "style-manual") {
       void saveStyleFromForm().catch((error) => console.error("save style failed", error));
-    } else if (["general-threshold", "general-autopilot", "general-answer", "general-font"].includes(target.id)) {
+    } else if (["general-threshold", "general-autopilot", "general-answer", "general-font", "general-memory-curation"].includes(target.id)) {
       void saveGeneralFromForm().catch((error) => console.error("save general failed", error));
     }
   });
@@ -1548,6 +1736,10 @@ function wire(): void {
 }
 
 async function wireEvents(): Promise<void> {
+  await listen<Json>("ask-request", (event) => {
+    askQueue.push(event.payload);
+    if (!currentAsk) showNextAsk();
+  });
   await listen<Json>("chat-event", (event) => {
     const payload = event.payload;
     if (!currentStream) return;
@@ -1577,6 +1769,22 @@ async function wireEvents(): Promise<void> {
         currentStream.reasoning += payload.text ?? "";
         scheduleStreamingUpdate("reasoning");
         break;
+      case "retract": {
+        const textChars = Number(payload.text_chars ?? payload.textChars ?? 0);
+        const reasoningChars = Number(payload.reasoning_chars ?? payload.reasoningChars ?? 0);
+        retractStream(currentStream, textChars, reasoningChars);
+        if (textChars > 0) scheduleStreamingUpdate("tools");
+        if (reasoningChars > 0) scheduleStreamingUpdate("reasoning");
+        break;
+      }
+      case "warning": {
+        const note = String(payload.text ?? "");
+        if (note) {
+          currentStream.warning = currentStream.warning ? `${currentStream.warning} ${note}` : note;
+          scheduleStreamingUpdate("warning");
+        }
+        break;
+      }
       case "toolStarted": {
         const last = currentStream.blocks[currentStream.blocks.length - 1];
         let block: StreamBlock;

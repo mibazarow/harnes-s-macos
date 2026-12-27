@@ -13,6 +13,15 @@ pub const TICK_SECONDS: u64 = 30;
 pub const MEMORY_REPORT_PROMPT: &str = "harness:memory-report";
 pub const MISSED_RESULT: &str = "Пропущено, пока приложение не работало";
 pub const MISSED_GRACE_SECONDS: i64 = 10 * 60;
+/// Running rows older than this are considered orphaned even while the process is alive.
+pub const RUNNING_STALE_SECONDS: i64 = 60 * 60;
+pub const INTERRUPTED_RESULT: &str = "Прервано: приложение закрылось во время выполнения";
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Recovery {
+    pub occurrences: usize,
+    pub tasks: usize,
+}
 
 #[derive(Debug, Default)]
 pub struct TickPhase {
@@ -25,8 +34,32 @@ pub struct TickPhase {
 pub struct SchedulerService;
 
 impl SchedulerService {
-    pub fn bootstrap(_storage: &Storage) -> Result<()> {
-        Ok(())
+    /// Closes rows left in `running` by a crashed or killed process. Called once
+    /// on startup before the first tick, so every running row is an orphan.
+    pub fn bootstrap(storage: &mut Storage) -> Result<Recovery> {
+        let now = now_iso8601();
+        let recovery = recover_running(storage, &now, None)?;
+        if recovery.occurrences > 0 || recovery.tasks > 0 {
+            eprintln!(
+                "scheduler bootstrap: закрыто прерванных срабатываний: {}, задач: {}",
+                recovery.occurrences, recovery.tasks
+            );
+        }
+        Ok(recovery)
+    }
+
+    /// Closes `running` rows that have been stuck longer than `RUNNING_STALE_SECONDS`.
+    pub fn recover_stale_running(storage: &mut Storage, now: &str) -> Result<Recovery> {
+        let now_epoch = parse_iso8601(now).unwrap_or_else(now_epoch_seconds);
+        let cutoff = now_epoch - RUNNING_STALE_SECONDS;
+        let recovery = recover_running(storage, now, Some(cutoff))?;
+        if recovery.occurrences > 0 || recovery.tasks > 0 {
+            eprintln!(
+                "scheduler recovery: закрыто зависших срабатываний: {}, задач: {}",
+                recovery.occurrences, recovery.tasks
+            );
+        }
+        Ok(recovery)
     }
 
     pub fn list(storage: &Storage) -> Result<Vec<Schedule>> {
@@ -128,6 +161,9 @@ impl SchedulerService {
 
     pub fn tick_phase(storage: &mut Storage, now: &str) -> Result<TickPhase> {
         let mut phase = TickPhase::default();
+        if let Err(error) = Self::recover_stale_running(storage, now) {
+            eprintln!("scheduler recovery: {error}");
+        }
         if let Ok(mut pending) = storage.claim_enqueued_occurrences(now, 5) {
             phase.occurrences.append(&mut pending);
         }
@@ -192,4 +228,97 @@ impl SchedulerService {
         )?;
         Ok(())
     }
+}
+
+/// Marks matching `running` occurrences and tasks as failed in one transaction.
+/// With `stale_before_epoch = None` every running row is closed (startup);
+/// otherwise only rows older than the cutoff are touched (hung-run watchdog).
+fn recover_running(
+    storage: &mut Storage,
+    now: &str,
+    stale_before_epoch: Option<i64>,
+) -> Result<Recovery> {
+    let tx = storage
+        .conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+
+    let occurrence_rows: Vec<(String, Option<String>, i64)> = {
+        let mut stmt = tx.prepare(
+            "SELECT id, claimed_at, schedule_id FROM schedule_occurrences
+             WHERE status = 'running'",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+
+    let interrupted: String = INTERRUPTED_RESULT.chars().take(500).collect();
+    let mut occurrences = 0usize;
+    let mut closed_schedules: Vec<i64> = Vec::new();
+    for (id, claimed_at, schedule_id) in occurrence_rows {
+        let stale = match stale_before_epoch {
+            None => true,
+            Some(cutoff) => claimed_at
+                .as_deref()
+                .and_then(parse_iso8601)
+                .is_none_or(|at| at < cutoff),
+        };
+        if !stale {
+            continue;
+        }
+        let changed = tx.execute(
+            "UPDATE schedule_occurrences
+             SET status = 'failed', result = ?1,
+                 finished_at = COALESCE(finished_at, ?2)
+             WHERE id = ?3 AND status = 'running'",
+            params![interrupted.as_str(), now, id],
+        )?;
+        if changed > 0 {
+            occurrences += changed;
+            if !closed_schedules.contains(&schedule_id) {
+                closed_schedules.push(schedule_id);
+            }
+        }
+    }
+    for schedule_id in closed_schedules {
+        tx.execute(
+            "UPDATE schedules SET last_result = 'interrupted'
+             WHERE id = ?1 AND last_result = 'enqueued'",
+            params![schedule_id],
+        )?;
+    }
+
+    let task_rows: Vec<(String, String)> = {
+        let mut stmt = tx.prepare("SELECT id, updated_at FROM tasks WHERE status = 'running'")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut tasks = 0usize;
+    for (id, updated_at) in task_rows {
+        let stale = match stale_before_epoch {
+            None => true,
+            Some(cutoff) => parse_iso8601(&updated_at).is_none_or(|at| at < cutoff),
+        };
+        if !stale {
+            continue;
+        }
+        let changed = tx.execute(
+            "UPDATE tasks
+             SET status = 'failed',
+                 evidence = COALESCE(evidence, ?1),
+                 updated_at = ?2
+             WHERE id = ?3 AND status = 'running'",
+            params![interrupted.as_str(), now, id],
+        )?;
+        tasks += changed;
+    }
+    tx.commit()?;
+    Ok(Recovery { occurrences, tasks })
 }

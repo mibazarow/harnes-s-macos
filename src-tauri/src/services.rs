@@ -15,10 +15,9 @@ pub struct SkillInfo {
 pub struct SkillsService;
 
 impl SkillsService {
-    pub fn list(data_dir: &Path) -> Vec<SkillInfo> {
-        let root = data_dir.join("config/skills");
+    fn scan(root: &Path) -> Vec<SkillInfo> {
         let mut result = Vec::new();
-        let Ok(entries) = std::fs::read_dir(&root) else { return result };
+        let Ok(entries) = std::fs::read_dir(root) else { return result };
         for entry in entries.flatten() {
             let manifest = entry.path().join("SKILL.md");
             if !manifest.exists() { continue; }
@@ -43,17 +42,61 @@ impl SkillsService {
                 allowed_tools: allowed,
             });
         }
+        result
+    }
+
+    pub fn list(data_dir: &Path) -> Vec<SkillInfo> {
+        let mut result = Self::scan(&data_dir.join("config/skills"));
         result.sort_by(|a, b| a.name.cmp(&b.name));
         result
     }
 
-    pub fn read(data_dir: &Path, name: &str, file: Option<&str>) -> Result<String, String> {
-        let root = data_dir.join("config/skills");
+    /// Config skills plus project skills discovered from `.agents/skills` and
+    /// `.claude/skills` in the active workspace (project files stay project-scoped).
+    pub fn list_for_workspace(data_dir: &Path, workspace: &Path) -> Vec<SkillInfo> {
+        let mut result = Self::list(data_dir);
+        let mut seen: std::collections::HashSet<String> = result.iter().map(|skill| skill.name.clone()).collect();
+        for root in [workspace.join(".agents/skills"), workspace.join(".claude/skills")] {
+            for skill in Self::scan(&root) {
+                if seen.insert(skill.name.clone()) {
+                    result.push(skill);
+                }
+            }
+        }
+        result.sort_by(|a, b| a.name.cmp(&b.name));
+        result
+    }
+
+    fn read_from_root(root: &Path, name: &str, file: Option<&str>) -> Result<String, String> {
         let base = root.join(name).canonicalize().map_err(|_| "скилл не найден".to_string())?;
+        if !base.starts_with(root.canonicalize().unwrap_or_else(|_| root.to_path_buf())) {
+            return Err("выход за папку скилла запрещён".into());
+        }
         let target = base.join(file.unwrap_or("SKILL.md"));
         let canonical = target.canonicalize().map_err(|_| "файл скилла не найден".to_string())?;
         if !canonical.starts_with(&base) { return Err("выход за папку скилла запрещён".into()); }
         std::fs::read_to_string(&canonical).map_err(|e| e.to_string())
+    }
+
+    pub fn read(data_dir: &Path, name: &str, file: Option<&str>) -> Result<String, String> {
+        Self::read_from_root(&data_dir.join("config/skills"), name, file)
+    }
+
+    pub fn read_for_workspace(
+        data_dir: &Path,
+        workspace: &Path,
+        name: &str,
+        file: Option<&str>,
+    ) -> Result<String, String> {
+        if let Ok(text) = Self::read(data_dir, name, file) {
+            return Ok(text);
+        }
+        for root in [workspace.join(".agents/skills"), workspace.join(".claude/skills")] {
+            if let Ok(text) = Self::read_from_root(&root, name, file) {
+                return Ok(text);
+            }
+        }
+        Err("скилл не найден".into())
     }
 }
 
@@ -139,7 +182,7 @@ pub mod mcp_client {
                 "params": {
                     "protocolVersion": "2024-11-05",
                     "capabilities": {},
-                    "clientInfo": {"name": "HARNESS-S", "version": "2.6.3"}
+                    "clientInfo": {"name": "HARNESS-S", "version": "2.8.0"}
                 }
             })).await?;
             let _ = read_response(&mut lines, 1).await?;

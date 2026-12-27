@@ -135,7 +135,12 @@ pub struct NewMessage {
     pub run_id: Option<String>,
     pub project_id: Option<String>,
     pub warning: Option<String>,
+    /// Empty means the historical `complete` status.
+    pub status: String,
 }
+
+pub const INTERRUPTED_MESSAGE_WARNING: &str =
+    "Прервано: приложение закрылось во время выполнения ответа.";
 
 fn message_from_row(row: &Row<'_>) -> rusqlite::Result<Message> {
     Ok(Message {
@@ -673,11 +678,16 @@ impl Storage {
             [],
             |row| row.get(0),
         )?;
+        let status = if message.status.trim().is_empty() {
+            "complete"
+        } else {
+            message.status.trim()
+        };
         self.conn.execute(
             r#"INSERT INTO messages (
                 role, text, reasoning, created_at, client_id, run_id, status,
                 sequence, updated_at, project_id, warning
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'complete', ?7, ?4, ?8, ?9)"#,
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?4, ?9, ?10)"#,
             params![
                 message.role,
                 message.text,
@@ -685,6 +695,7 @@ impl Storage {
                 now,
                 message.client_id,
                 message.run_id,
+                status,
                 next_sequence,
                 message.project_id,
                 message.warning,
@@ -693,6 +704,70 @@ impl Storage {
         let id = self.conn.last_insert_rowid();
         self.get_message(id)?
             .ok_or_else(|| StorageError::Invalid("сообщение не записалось".into()))
+    }
+
+    /// Persists live answer progress for a message created with status `running`.
+    pub fn update_message_progress(
+        &self,
+        id: i64,
+        text: &str,
+        reasoning: Option<&str>,
+        tools: Option<&str>,
+        now: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE messages
+             SET text = ?1, reasoning = ?2, tools = ?3, updated_at = ?4, status = 'running'
+             WHERE id = ?5",
+            params![text, reasoning, tools, now, id],
+        )?;
+        Ok(())
+    }
+
+    /// Finalizes a streamed assistant message.
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_message(
+        &self,
+        id: i64,
+        text: &str,
+        reasoning: Option<&str>,
+        tools: Option<&str>,
+        warning: Option<&str>,
+        status: &str,
+        now: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE messages
+             SET text = ?1, reasoning = ?2, tools = ?3, warning = ?4, status = ?5,
+                 updated_at = ?6
+             WHERE id = ?7",
+            params![text, reasoning, tools, warning, status, now, id],
+        )?;
+        Ok(())
+    }
+
+    /// Closes assistant messages left in `running` by a killed or crashed process.
+    /// Partial text, reasoning and tool events are preserved; the missing warning
+    /// is filled in and a turn without any visible output gets an honest placeholder.
+    pub fn recover_interrupted_messages(&self, now: &str) -> Result<usize> {
+        let changed = self.conn.execute(
+            "UPDATE messages
+             SET status = 'interrupted',
+                 updated_at = ?1,
+                 warning = CASE
+                     WHEN warning IS NULL OR trim(warning) = '' THEN ?2
+                     ELSE warning
+                 END,
+                 text = CASE
+                     WHEN trim(text) = '' AND reasoning IS NULL
+                          AND (tools IS NULL OR trim(tools) IN ('', '[]'))
+                     THEN '_Ответ прерван._'
+                     ELSE text
+                 END
+             WHERE role = 'assistant' AND status = 'running'",
+            params![now, INTERRUPTED_MESSAGE_WARNING],
+        )?;
+        Ok(changed)
     }
 
     pub fn get_message(&self, id: i64) -> Result<Option<Message>> {

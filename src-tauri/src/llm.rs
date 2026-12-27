@@ -147,7 +147,7 @@ pub enum ProviderEvent {
 #[derive(Debug, Clone)]
 pub enum ProviderError {
     BadUrl(String),
-    Http { status: u16, body: String },
+    Http { status: u16, body: String, retry_after: Option<f64> },
     EmptyResponse,
 }
 
@@ -155,8 +155,8 @@ impl std::fmt::Display for ProviderError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ProviderError::BadUrl(value) => write!(f, "Некорректный Base URL: {value}"),
-            ProviderError::Http { status, body } if body.is_empty() => write!(f, "Провайдер вернул HTTP {status}."),
-            ProviderError::Http { status, body } => write!(f, "HTTP {status}: {body}"),
+            ProviderError::Http { status, body, .. } if body.is_empty() => write!(f, "Провайдер вернул HTTP {status}."),
+            ProviderError::Http { status, body, .. } => write!(f, "HTTP {status}: {body}"),
             ProviderError::EmptyResponse => write!(f, "Провайдер вернул пустой ответ."),
         }
     }
@@ -165,7 +165,7 @@ impl std::error::Error for ProviderError {}
 
 impl ProviderError {
     pub fn is_context_overflow(&self) -> bool {
-        let ProviderError::Http { status, body } = self else { return false };
+        let ProviderError::Http { status, body, .. } = self else { return false };
         if ![400, 413, 422].contains(status) { return false; }
         let text = body.to_lowercase();
         [
@@ -175,6 +175,50 @@ impl ProviderError {
             "tokens exceed", "context overflow",
         ].iter().any(|marker| text.contains(marker))
     }
+
+    /// Transient transport/provider failures that are safe to retry before any
+    /// visible output has been committed. Context overflow is handled separately.
+    pub fn is_retryable(&self) -> bool {
+        if self.is_context_overflow() { return false; }
+        match self {
+            ProviderError::EmptyResponse => true,
+            ProviderError::BadUrl(_) => false,
+            ProviderError::Http { status, body, .. } => {
+                if *status == 0 {
+                    return true;
+                }
+                if is_transient(*status) {
+                    return true;
+                }
+                if *status == 400 || *status == 422 {
+                    let text = body.to_lowercase();
+                    return [
+                        "overloaded", "rate limit", "too many requests", "try again",
+                        "retry your request", "temporarily", "stream_incomplete",
+                        "connection reset", "connection closed", "timeout", "timed out",
+                    ]
+                    .iter()
+                    .any(|marker| text.contains(marker));
+                }
+                false
+            }
+        }
+    }
+
+    pub fn retry_after(&self) -> Option<f64> {
+        match self {
+            ProviderError::Http { retry_after, .. } => *retry_after,
+            _ => None,
+        }
+    }
+}
+
+fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<f64> {
+    let value = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?.trim();
+    if let Ok(seconds) = value.parse::<f64>() {
+        return Some(seconds.max(0.0));
+    }
+    None
 }
 
 pub fn chat_url(base_url: &str) -> Option<String> {
@@ -296,9 +340,17 @@ pub fn rejects_sampling_fields(body: &str) -> bool {
     ].iter().any(|marker| text.contains(marker))
 }
 
+pub const DEFAULT_MAX_RETRIES: usize = 10;
+pub const MAX_BACKOFF_MS: f64 = 8_000.0;
+pub const DEFAULT_MAX_DELAY_MS: f64 = 300_000.0;
+
 #[derive(Debug, Clone)]
 pub struct ProviderClient {
+    /// Explicit legacy/custom delay list. Empty means the exponential policy below.
     pub retry_delays: Vec<f64>,
+    pub max_retries: usize,
+    pub base_delay_ms: f64,
+    pub max_delay_ms: f64,
     http: reqwest::Client,
 }
 
@@ -308,13 +360,55 @@ impl Default for ProviderClient {
             .timeout(Duration::from_secs(300))
             .build()
             .expect("http client");
-        Self { retry_delays: vec![1.0, 2.0, 4.0], http }
+        Self {
+            retry_delays: Vec::new(),
+            max_retries: DEFAULT_MAX_RETRIES,
+            base_delay_ms: 500.0,
+            max_delay_ms: DEFAULT_MAX_DELAY_MS,
+            http,
+        }
     }
 }
 
 impl ProviderClient {
+    /// Fixed delays list; an empty list disables automatic transient retries.
     pub fn with_retries(retry_delays: Vec<f64>) -> Self {
-        Self { retry_delays, ..Self::default() }
+        Self {
+            max_retries: retry_delays.len(),
+            retry_delays,
+            base_delay_ms: 0.0,
+            ..Self::default()
+        }
+    }
+
+    pub fn with_policy(max_retries: usize, base_delay_ms: f64, max_delay_ms: f64) -> Self {
+        Self {
+            retry_delays: Vec::new(),
+            max_retries,
+            base_delay_ms,
+            max_delay_ms,
+            ..Self::default()
+        }
+    }
+
+    /// Exponential backoff with 75–100% jitter, capped at 8s per retry; a
+    /// provider `Retry-After` wins and is bounded by `max_delay_ms`.
+    pub fn delay_for_attempt(&self, attempt: usize, retry_after: Option<f64>) -> Duration {
+        if let Some(seconds) = retry_after {
+            let capped = seconds.clamp(0.0, self.max_delay_ms / 1000.0);
+            return Duration::from_secs_f64(capped);
+        }
+        if !self.retry_delays.is_empty() {
+            let index = attempt.saturating_sub(1).min(self.retry_delays.len() - 1);
+            return Duration::from_secs_f64(self.retry_delays[index].clamp(0.0, 30.0));
+        }
+        if self.base_delay_ms <= 0.0 {
+            return Duration::ZERO;
+        }
+        let exponent = attempt.saturating_sub(1).min(16) as i32;
+        let capped = (self.base_delay_ms * 2f64.powi(exponent)).min(MAX_BACKOFF_MS);
+        let delay = capped * jitter_factor() / 1000.0;
+        Duration::from_secs_f64(delay.min(self.max_delay_ms / 1000.0).max(0.0))
     }
 
     /// Streams one model answer. `emit` receives events in order; the return value is
@@ -346,6 +440,27 @@ impl ProviderClient {
         tools: &[ToolSchema],
         cache_key: Option<&str>,
         running: Option<Arc<AtomicBool>>,
+        emit: F,
+    ) -> Result<Option<String>, ProviderError>
+    where
+        F: FnMut(ProviderEvent),
+    {
+        self.stream_cancellable_ex(provider, model, messages, tools, cache_key, running, None, emit).await
+    }
+
+    /// Like `stream_cancellable`, with an extra per-attempt stop flag used by
+    /// stream rules (TTSR). Both flags cancel the in-flight request; `Ok(None)`
+    /// means cancelled, and the caller inspects which flag was set.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn stream_cancellable_ex<F>(
+        &self,
+        provider: &Provider,
+        model: &str,
+        messages: &[ProviderMessage],
+        tools: &[ToolSchema],
+        cache_key: Option<&str>,
+        running: Option<Arc<AtomicBool>>,
+        local_stop: Option<Arc<AtomicBool>>,
         mut emit: F,
     ) -> Result<Option<String>, ProviderError>
     where
@@ -362,8 +477,8 @@ impl ProviderClient {
         let mut options = full.clone();
         let mut retries = 0usize;
 
-        loop {
-            if aborted(&running) {
+        'request: loop {
+            if aborted_flags(&running, &local_stop) {
                 return Ok(None);
             }
             let body = encode_request(
@@ -376,32 +491,47 @@ impl ProviderClient {
             if !provider.api_key.is_empty() {
                 request = request.bearer_auth(&provider.api_key);
             }
-            let Some(response_result) = wait_or_abort(request.send(), &running).await else {
+            let Some(response_result) = wait_or_abort_flags(request.send(), &running, &local_stop).await else {
                 return Ok(None);
             };
-            let response = response_result.map_err(|error| {
-                ProviderError::Http { status: 0, body: error.to_string() }
-            })?;
+            let response = match response_result {
+                Ok(response) => response,
+                Err(error) => {
+                    let failure = ProviderError::Http { status: 0, body: error.to_string(), retry_after: None };
+                    if failure.is_retryable() && retries < self.max_retries {
+                        retries += 1;
+                        let delay = self.delay_for_attempt(retries, failure.retry_after());
+                        if wait_or_abort_flags(tokio::time::sleep(delay), &running, &local_stop).await.is_none() {
+                            return Ok(None);
+                        }
+                        continue 'request;
+                    }
+                    return Err(failure);
+                }
+            };
             let status = response.status();
             if !status.is_success() {
+                let retry_after = parse_retry_after(response.headers());
                 let text = response.text().await.unwrap_or_default();
                 let text = text.chars().take(2_000).collect::<String>();
                 if options.presence_penalty.is_some() && rejects_sampling_fields(&text) {
                     options = options.minimal();
-                    continue;
+                    continue 'request;
                 }
-                if is_transient(status.as_u16()) && retries < self.retry_delays.len() {
-                    let delay = self.retry_delays[retries].clamp(0.0, 30.0);
-                    retries += 1;
-                    if wait_or_abort(tokio::time::sleep(Duration::from_secs_f64(delay)), &running).await.is_none() {
-                        return Ok(None);
-                    }
-                    continue;
-                }
-                return Err(ProviderError::Http {
+                let failure = ProviderError::Http {
                     status: status.as_u16(),
                     body: text.chars().take(400).collect(),
-                });
+                    retry_after,
+                };
+                if failure.is_retryable() && retries < self.max_retries {
+                    retries += 1;
+                    let delay = self.delay_for_attempt(retries, failure.retry_after());
+                    if wait_or_abort_flags(tokio::time::sleep(delay), &running, &local_stop).await.is_none() {
+                        return Ok(None);
+                    }
+                    continue 'request;
+                }
+                return Err(failure);
             }
 
             let mut stream = response.bytes_stream();
@@ -411,11 +541,11 @@ impl ProviderClient {
             let mut saw_anything = false;
 
             loop {
-                let Some(next) = wait_or_abort(stream.next(), &running).await else {
+                let Some(next) = wait_or_abort_flags(stream.next(), &running, &local_stop).await else {
                     return Ok(None);
                 };
                 let Some(chunk) = next else { break };
-                let chunk = chunk.map_err(|error| ProviderError::Http { status: 0, body: error.to_string() })?;
+                let chunk = chunk.map_err(|error| ProviderError::Http { status: 0, body: error.to_string(), retry_after: None })?;
                 buffer.push_str(&String::from_utf8_lossy(&chunk));
                 while let Some(newline) = buffer.find('\n') {
                     let line = buffer[..newline].trim_end_matches('\r').to_string();
@@ -475,7 +605,7 @@ impl ProviderClient {
                     }
                 }
             }
-            if aborted(&running) {
+            if aborted_flags(&running, &local_stop) {
                 return Ok(None);
             }
             for mut call in pending.into_values().filter(|call| !call.name.is_empty()) {
@@ -488,10 +618,61 @@ impl ProviderClient {
             return Ok(finish_reason);
         }
     }
+
+    /// Single-shot text completion used by summaries, curation and judging.
+    pub async fn complete(
+        &self,
+        provider: &Provider,
+        model: &str,
+        messages: &[ProviderMessage],
+        running: Option<Arc<AtomicBool>>,
+    ) -> Result<String, ProviderError> {
+        let mut text = String::new();
+        let mut failure: Option<String> = None;
+        let finish = self.stream_cancellable(
+            provider,
+            model,
+            messages,
+            &[],
+            None,
+            running,
+            |event| match event {
+                ProviderEvent::Delta(chunk) => text.push_str(&chunk),
+                ProviderEvent::Finished(reason) => failure = Some(reason),
+                _ => {}
+            },
+        ).await?;
+        if let Some(reason) = finish.as_deref().or(failure.as_deref())
+            && reason.to_lowercase() == "content_filter"
+        {
+            return Err(ProviderError::EmptyResponse);
+        }
+        if text.trim().is_empty() {
+            return Err(ProviderError::EmptyResponse);
+        }
+        Ok(text)
+    }
 }
 
 fn aborted(running: &Option<Arc<AtomicBool>>) -> bool {
     running.as_ref().map(|flag| !flag.load(Ordering::SeqCst)).unwrap_or(false)
+}
+
+fn aborted_flags(running: &Option<Arc<AtomicBool>>, local_stop: &Option<Arc<AtomicBool>>) -> bool {
+    aborted(running)
+        || local_stop
+            .as_ref()
+            .map(|flag| flag.load(Ordering::SeqCst))
+            .unwrap_or(false)
+}
+
+fn jitter_factor() -> f64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.subsec_nanos())
+        .unwrap_or(0);
+    0.75 + 0.25 * ((nanos % 1000) as f64 / 999.0)
 }
 
 /// Races a future against a 50 ms cancellation poll. Works for reqwest's non-Unpin
@@ -500,10 +681,21 @@ pub(crate) async fn wait_or_abort<F: std::future::Future>(
     future: F,
     running: &Option<Arc<AtomicBool>>,
 ) -> Option<F::Output> {
-    let Some(flag) = running else { return Some(future.await) };
+    let none: Option<Arc<AtomicBool>> = None;
+    wait_or_abort_flags(future, running, &none).await
+}
+
+async fn wait_or_abort_flags<F: std::future::Future>(
+    future: F,
+    running: &Option<Arc<AtomicBool>>,
+    local_stop: &Option<Arc<AtomicBool>>,
+) -> Option<F::Output> {
+    if running.is_none() && local_stop.is_none() {
+        return Some(future.await);
+    }
     tokio::pin!(future);
     loop {
-        if !flag.load(Ordering::SeqCst) { return None; }
+        if aborted_flags(running, local_stop) { return None; }
         let tick = tokio::time::sleep(Duration::from_millis(50));
         tokio::pin!(tick);
         tokio::select! {
@@ -552,6 +744,47 @@ mod tests {
         assert_eq!(minimal["cache_prompt"], true);
         assert!(rejects_sampling_fields(r#"{"error":{"message":"Некорректный запрос","code":"invalid_request"}}"#));
         assert!(!rejects_sampling_fields(r#"{"error":"bad"}"#));
+    }
+
+    #[test]
+    fn retry_policy_uses_jitter_cap_and_retry_after() {
+        let client = ProviderClient::default();
+        assert_eq!(client.delay_for_attempt(1, Some(2.5)), Duration::from_secs_f64(2.5));
+        assert_eq!(client.delay_for_attempt(1, Some(9999.0)), Duration::from_secs_f64(300.0));
+        let first = client.delay_for_attempt(1, None).as_secs_f64();
+        assert!((0.375..=0.5).contains(&first), "{first}");
+        let capped = client.delay_for_attempt(20, None).as_secs_f64();
+        assert!((6.0..=8.0).contains(&capped), "{capped}");
+        let fixed = ProviderClient::with_retries(vec![1.5, 3.0]);
+        assert_eq!(fixed.delay_for_attempt(1, None), Duration::from_secs_f64(1.5));
+        assert_eq!(fixed.delay_for_attempt(2, None), Duration::from_secs_f64(3.0));
+        assert_eq!(fixed.delay_for_attempt(3, None), Duration::from_secs_f64(3.0));
+        let overflow = ProviderError::Http {
+            status: 400,
+            body: "context length exceeded".into(),
+            retry_after: None,
+        };
+        assert!(overflow.is_context_overflow());
+        assert!(!overflow.is_retryable(), "context overflow goes to compaction, not retries");
+        let rate = ProviderError::Http { status: 429, body: String::new(), retry_after: Some(1.0) };
+        assert!(rate.is_retryable());
+        assert_eq!(rate.retry_after(), Some(1.0));
+        let network = ProviderError::Http { status: 0, body: "reset".into(), retry_after: None };
+        assert!(network.is_retryable());
+        let bad = ProviderError::BadUrl("x".into());
+        assert!(!bad.is_retryable());
+    }
+
+    #[test]
+    fn local_stop_flag_aborts_and_running_flag_aborts_from_the_other_polarity() {
+        let running = Some(Arc::new(AtomicBool::new(true)));
+        let local = Some(Arc::new(AtomicBool::new(false)));
+        assert!(!aborted_flags(&running, &local));
+        local.as_ref().unwrap().store(true, Ordering::SeqCst);
+        assert!(aborted_flags(&running, &local));
+        let stopped = Some(Arc::new(AtomicBool::new(false)));
+        let false_local = Some(Arc::new(AtomicBool::new(false)));
+        assert!(aborted_flags(&stopped, &false_local));
     }
 
     #[tokio::test]

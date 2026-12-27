@@ -1,12 +1,15 @@
 pub mod agent;
 pub mod audit;
 pub mod commands;
+pub mod compaction;
 pub mod context;
 pub mod embeddings;
 pub mod llm;
 pub mod memory;
+pub mod models;
 pub mod platform;
 pub mod prompts;
+pub mod rules;
 pub mod safety;
 pub mod scheduler;
 pub mod services;
@@ -15,7 +18,7 @@ pub mod style;
 pub mod todos;
 pub mod tools;
 
-use agent::{AgentEvent, AgentLoop, CompactionService};
+use agent::{AgentEvent, AgentLoop, CompactionCheckpoint, CompactionService};
 use llm::{ProviderMessage, Role};
 use memory::{MemoryService, SearchFilter};
 use serde::{Deserialize, Serialize};
@@ -33,6 +36,8 @@ pub struct AppState {
     pub workspace: Arc<tokio::sync::Mutex<PathBuf>>,
     pub data_dir: PathBuf,
     pub running: Arc<std::sync::atomic::AtomicBool>,
+    /// Pending interactive `ask` forms keyed by request id.
+    pub asks: Arc<tokio::sync::Mutex<std::collections::HashMap<String, tokio::sync::oneshot::Sender<Value>>>>,
 }
 
 impl Default for AppState {
@@ -49,6 +54,7 @@ impl AppState {
             workspace: Arc::new(tokio::sync::Mutex::new(services::workspace_dir(&dir))),
             data_dir: dir,
             running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            asks: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
         }
     }
 
@@ -56,7 +62,15 @@ impl AppState {
         let mut guard = self.storage.lock().await;
         if guard.is_none() {
             let path = self.data_dir.join("database").join("harness.db");
-            *guard = Some(Storage::open(path).map_err(|error| error.to_string())?);
+            let storage = Storage::open(path).map_err(|error| error.to_string())?;
+            // First open of this process: close chat answers left in `running`
+            // by a killed process before any UI command can read them.
+            match storage.recover_interrupted_messages(&now_iso8601()) {
+                Ok(count) if count > 0 => eprintln!("чат: закрыто прерванных ответов: {count}"),
+                Ok(_) => {}
+                Err(error) => eprintln!("чат: восстановление прерванных ответов: {error}"),
+            }
+            *guard = Some(storage);
         }
         Ok(guard)
     }
@@ -80,6 +94,15 @@ pub struct AppSettings {
     pub answer_length: String,
     #[serde(default)]
     pub style: StyleProfile,
+    /// Model role selectors: default/smol/slow/plan/vision -> provider\u{1F}model.
+    #[serde(default, rename = "modelRoles")]
+    pub model_roles: std::collections::BTreeMap<String, String>,
+    /// Ordered provider\u{1F}model fallbacks used on provider failures.
+    #[serde(default, rename = "fallbackChain")]
+    pub fallback_chain: Vec<String>,
+    /// Background extraction of durable facts and project decisions.
+    #[serde(default = "default_true", rename = "memoryCuration")]
+    pub memory_curation: bool,
 }
 
 fn default_true() -> bool { true }
@@ -98,6 +121,9 @@ impl Default for AppSettings {
             onboarding_completed: true,
             answer_length: "balanced".into(),
             style: StyleProfile::default(),
+            model_roles: std::collections::BTreeMap::new(),
+            fallback_chain: Vec::new(),
+            memory_curation: true,
         }
     }
 }
@@ -122,6 +148,24 @@ impl AppSettings {
         };
         if self.font_family.trim().is_empty() {
             self.font_family = default_font_family();
+        }
+        self.model_roles.retain(|key, value| {
+            models::ROLE_KEYS.contains(&key.as_str()) && !value.trim().is_empty()
+        });
+        for value in self.model_roles.values_mut() {
+            *value = value.trim().to_string();
+        }
+        let mut seen = Vec::new();
+        self.fallback_chain.retain(|value| {
+            let trimmed = value.trim().to_string();
+            if trimmed.is_empty() || seen.contains(&trimmed) {
+                return false;
+            }
+            seen.push(trimmed);
+            true
+        });
+        for value in &mut self.fallback_chain {
+            *value = value.trim().to_string();
         }
         self
     }
@@ -181,6 +225,116 @@ fn append_todo_prompt(system: &mut String, storage: &Storage) -> bool {
     carried
 }
 
+/// Adds project instructions (`AGENTS.md`, `CLAUDE.md`), stable project
+/// decisions and the rule block (always-apply + rulebook) for the workspace.
+fn append_project_context(system: &mut String, workspace: &Path, data_dir: &Path) {
+    let mut remaining = 6_000usize;
+    for (file, label) in [("AGENTS.md", "Project instructions"), ("CLAUDE.md", "Project instructions (CLAUDE.md)")] {
+        if remaining == 0 {
+            break;
+        }
+        let Ok(text) = std::fs::read_to_string(workspace.join(file)) else { continue };
+        if text.trim().is_empty() {
+            continue;
+        }
+        let (clipped, omitted) = context::clip_block(&text, remaining);
+        let used = clipped.chars().count();
+        remaining = remaining.saturating_sub(used + 60);
+        system.push_str(&format!("\n\n# {label}\n{clipped}"));
+        if omitted > 0 {
+            system.push_str(&format!("\n{}", context::omitted_line(omitted)));
+        }
+    }
+    let decisions = memory::project_decisions_block(data_dir, workspace, 6_000);
+    if !decisions.is_empty() {
+        system.push_str("\n\n");
+        system.push_str(&decisions);
+    }
+}
+
+/// Summarizes the portion of history that the context composer would drop,
+/// updating the durable checkpoint before the next request is built.
+async fn maybe_compact_history(
+    storage: &mut Storage,
+    provider: &Provider,
+    choices: &[models::ModelChoice],
+    settings: &AppSettings,
+    system: &str,
+    running: Option<Arc<std::sync::atomic::AtomicBool>>,
+) -> Result<(), String> {
+    let mut history_messages = storage.list_messages(60).map_err(|error| error.to_string())?;
+    history_messages.reverse();
+    let checkpoint = CompactionService::load_checkpoint(storage).ok().flatten();
+    let boundary = checkpoint.as_ref().and_then(|value| value.summarized_up_to).unwrap_or(0);
+    let context_messages: Vec<context::ContextMessage> = history_messages
+        .iter()
+        .filter(|message| message.id > boundary)
+        .filter_map(|message| match message.role.as_str() {
+            "user" => Some(context::ContextMessage::new(message.id, "user", &message.text, "")),
+            "assistant" if !message.text.is_empty() => {
+                Some(context::ContextMessage::new(message.id, "assistant", &message.text, ""))
+            }
+            _ => None,
+        })
+        .collect();
+    if context_messages.len() < 2 {
+        return Ok(());
+    }
+    let summary_tokens = checkpoint
+        .as_ref()
+        .map(|value| context::tokens_in(&value.summary) as i64)
+        .unwrap_or(0);
+    let plan = context::ContextComposer::default().plan(
+        system,
+        &context_messages,
+        provider.context_window,
+        settings.compaction_threshold_percent,
+        summary_tokens,
+        1.0,
+        0,
+    );
+    if !plan.did_compact || plan.compacted.is_empty() {
+        return Ok(());
+    }
+    let compacted_messages: Vec<ProviderMessage> = plan
+        .compacted
+        .iter()
+        .filter_map(|message| match message.role.as_str() {
+            "user" => Some(ProviderMessage::new(Role::User, message.text.clone())),
+            "assistant" if !message.text.is_empty() => {
+                Some(ProviderMessage::new(Role::Assistant, message.text.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    if compacted_messages.is_empty() {
+        return Ok(());
+    }
+    let previous = checkpoint.as_ref().map(|value| value.summary.clone()).unwrap_or_default();
+    let client = models::background_client();
+    let summary = compaction::summarize_prefix(&client, choices, &compacted_messages, &previous, running)
+        .await?;
+    let covered = checkpoint.as_ref().map(|value| value.covered).unwrap_or(0)
+        + plan.compacted.len() as i64;
+    let new_boundary = plan
+        .compacted
+        .iter()
+        .map(|message| message.id)
+        .max()
+        .unwrap_or(boundary)
+        .max(boundary);
+    CompactionService::save_checkpoint(
+        storage,
+        &CompactionCheckpoint {
+            summary,
+            covered,
+            created_at: now_iso8601(),
+            summarized_up_to: Some(new_boundary),
+        },
+    )?;
+    Ok(())
+}
+
 fn record_tool_event(events: &mut Vec<Value>, event: &AgentEvent, text: &str) {
     let mut value = serde_json::to_value(event).unwrap_or(Value::Null);
     if matches!(event, AgentEvent::ToolStarted { .. } | AgentEvent::ToolFinished { .. })
@@ -189,6 +343,44 @@ fn record_tool_event(events: &mut Vec<Value>, event: &AgentEvent, text: &str) {
         object.insert("textOffset".into(), json!(text.encode_utf16().count()));
     }
     events.push(value);
+}
+
+fn ask_emitter(app: Option<&tauri::AppHandle>) -> Option<Arc<dyn Fn(Value) + Send + Sync>> {
+    let handle = app?.clone();
+    Some(Arc::new(move |payload| {
+        use tauri::Emitter;
+        let _ = handle.emit("ask-request", payload);
+    }))
+}
+
+fn truncate_tail_chars(text: &mut String, count: usize) {
+    if count == 0 {
+        return;
+    }
+    let total = text.chars().count();
+    if count >= total {
+        text.clear();
+        return;
+    }
+    let keep = total - count;
+    let cut = text.char_indices().nth(keep).map(|(index, _)| index).unwrap_or(text.len());
+    text.truncate(cut);
+}
+
+fn append_extra_warnings(mut warning: Option<String>, extra: &[String]) -> Option<String> {
+    let mut items: Vec<String> = Vec::new();
+    if let Some(existing) = warning.take()
+        && !existing.trim().is_empty()
+    {
+        items.push(existing);
+    }
+    for note in extra {
+        let note = note.trim();
+        if !note.is_empty() && !items.iter().any(|item| item.contains(note)) {
+            items.push(note.to_string());
+        }
+    }
+    if items.is_empty() { None } else { Some(items.join(" ")) }
 }
 
 /// Finalizes an assistant turn and collects the honest warning block:
@@ -265,6 +457,9 @@ fn build_provider_history(
     let mut history_messages = storage.list_messages(60).map_err(|error| error.to_string())?;
     history_messages.reverse();
     let checkpoint = CompactionService::load_checkpoint(storage).ok().flatten();
+    if let Some(boundary) = checkpoint.as_ref().and_then(|value| value.summarized_up_to) {
+        history_messages.retain(|message| message.id > boundary);
+    }
     let summary_tokens = checkpoint
         .as_ref()
         .map(|value| context::tokens_in(&value.summary) as i64)
@@ -547,7 +742,18 @@ async fn ollama_status() -> Result<embeddings::OllamaStatus, String> {
 #[tauri::command]
 async fn abort_chat(state: tauri::State<'_, AppState>) -> Result<(), String> {
     state.running.store(false, std::sync::atomic::Ordering::SeqCst);
+    // Drop pending `ask` waiters so a stopped turn does not leave them behind.
+    state.asks.lock().await.clear();
     Ok(())
+}
+
+#[tauri::command]
+async fn answer_ask(state: tauri::State<'_, AppState>, id: String, answer: Value) -> Result<(), String> {
+    let sender = state.asks.lock().await.remove(&id);
+    match sender {
+        Some(sender) => sender.send(answer).map_err(|_| "вопрос уже закрыт".to_string()),
+        None => Err("вопрос уже закрыт или не найден".into()),
+    }
 }
 
 #[derive(Clone)]
@@ -590,12 +796,25 @@ async fn scheduler_loop(runtime: SchedulerRuntime) {
     if let Ok(mut guard) = runtime.ensure_storage().await
         && let Some(storage) = guard.as_mut()
     {
-        let _ = SchedulerService::bootstrap(storage);
+        if let Err(error) = SchedulerService::bootstrap(storage) {
+            eprintln!("scheduler bootstrap: {error}");
+        }
+        match storage.recover_interrupted_messages(&now_iso8601()) {
+            Ok(count) if count > 0 => {
+                eprintln!("чат: закрыто прерванных ответов: {count}");
+            }
+            Ok(_) => {}
+            Err(error) => eprintln!("чат: восстановление прерванных ответов: {error}"),
+        }
         let _ = SchedulerService::ensure_memory_report_schedule(storage);
         if let Err(error) = storage.prune_file_versions(tools::VERSION_RETENTION_DAYS, true) {
             eprintln!("versions prune при старте: {error}");
         }
     }
+    let curation_runtime = runtime.clone();
+    tauri::async_runtime::spawn(async move {
+        memory_curation_loop(curation_runtime).await;
+    });
     let period = std::time::Duration::from_secs(scheduler::TICK_SECONDS);
     let start = tokio::time::Instant::now() + period;
     let mut interval = tokio::time::interval_at(start, period);
@@ -661,6 +880,112 @@ async fn run_memory_report(runtime: &SchedulerRuntime) -> Result<(), String> {
         MemoryService::maintenance_report(storage).map_err(|error| error.to_string())?
     };
     MemoryService::save_report(&report, &runtime.data_dir)?;
+    Ok(())
+}
+
+const CURATION_IDLE_SECONDS: i64 = 60;
+const CURATION_INTERVAL_SECONDS: i64 = 6 * 3600;
+const CURATION_MIN_NEW_MESSAGES: i64 = 2;
+
+async fn memory_curation_loop(runtime: SchedulerRuntime) {
+    let mut first = true;
+    loop {
+        let delay = if first { 45 } else { 600 };
+        first = false;
+        tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+        if let Err(error) = run_memory_curation_once(&runtime).await {
+            eprintln!("memory curation: {error}");
+        }
+    }
+}
+
+async fn run_memory_curation_once(runtime: &SchedulerRuntime) -> Result<(), String> {
+    let settings = AppSettings::load(&runtime.data_dir);
+    if !settings.memory_curation {
+        return Ok(());
+    }
+    {
+        let _guard = runtime.ensure_storage().await?;
+    }
+    let workspace = runtime.workspace.lock().await.clone();
+    let mut storage = runtime.open_turn_storage().await?;
+    let providers = storage.list_providers().map_err(|error| error.to_string())?;
+    let choices = models::candidates(&providers, &settings, "smol");
+    if choices.is_empty() {
+        return Ok(());
+    }
+    let now = storage::now_epoch_seconds();
+    if let Some(last_at) = storage.get_state("memory.curation.last_at").ok().flatten()
+        && let Some(epoch) = storage::parse_iso8601(&last_at)
+        && now - epoch < CURATION_INTERVAL_SECONDS
+    {
+        return Ok(());
+    }
+    let latest: Option<(i64, String, String)> = {
+        let mut stmt = storage
+            .conn
+            .prepare("SELECT id, created_at, status FROM messages ORDER BY id DESC LIMIT 1")
+            .map_err(|error| error.to_string())?;
+        let mut rows = stmt.query([]).map_err(|error| error.to_string())?;
+        match rows.next().map_err(|error| error.to_string())? {
+            Some(row) => Some((
+                row.get(0).map_err(|error| error.to_string())?,
+                row.get(1).map_err(|error| error.to_string())?,
+                row.get(2).map_err(|error| error.to_string())?,
+            )),
+            None => None,
+        }
+    };
+    let Some((max_id, latest_created, latest_status)) = latest else { return Ok(()) };
+    if latest_status == "running" {
+        return Ok(());
+    }
+    if let Some(created) = storage::parse_iso8601(&latest_created)
+        && now - created < CURATION_IDLE_SECONDS
+    {
+        return Ok(());
+    }
+    let since_id = match storage.get_state("memory.curation.last_id").ok().flatten()
+        .and_then(|value| value.trim().parse::<i64>().ok())
+    {
+        Some(value) => value,
+        None => max_id.saturating_sub(40),
+    };
+    let new_messages: i64 = storage
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM messages
+             WHERE id > ?1 AND role IN ('user', 'assistant')
+               AND trim(text) <> '' AND status <> 'running'",
+            [since_id],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())?;
+    if new_messages < CURATION_MIN_NEW_MESSAGES {
+        return Ok(());
+    }
+    // Record the attempt timestamp before the model call: a failed run backs off
+    // for the full interval instead of retrying every 10 minutes.
+    storage
+        .set_state("memory.curation.last_at", &now_iso8601())
+        .map_err(|error| error.to_string())?;
+    let outcome = memory::curate_memory(
+        &mut storage,
+        &runtime.data_dir,
+        &workspace,
+        &choices,
+        since_id,
+        None,
+    ).await?;
+    storage
+        .set_state("memory.curation.last_id", &outcome.last_id.to_string())
+        .map_err(|error| error.to_string())?;
+    if outcome.facts_added > 0 || outcome.decisions_added > 0 {
+        eprintln!(
+            "memory curation: фактов +{}, решений +{} (обработано {} сообщений)",
+            outcome.facts_added, outcome.decisions_added, outcome.processed
+        );
+    }
     Ok(())
 }
 
@@ -772,7 +1097,8 @@ async fn run_scheduled_agent(
         .add_message(NewMessage { role: "user".into(), text: text.clone(), ..Default::default() })
         .map_err(|error| error.to_string())?;
     let providers = storage.list_providers().map_err(|error| error.to_string())?;
-    let Some((provider, model)) = resolve_provider(&providers, &settings.selected_main_model) else {
+    let choices = models::candidates(&providers, &settings, "default");
+    let Some(primary) = choices.first().cloned() else {
         let message = "Не выбрана модель. Открой настройки → Провайдеры и выбери модель.".to_string();
         let _ = storage.add_message(NewMessage {
             role: "assistant".into(),
@@ -781,16 +1107,14 @@ async fn run_scheduled_agent(
         });
         return Err(message);
     };
+    let provider = primary.provider.clone();
+    let model = primary.model.clone();
+    let fallback_candidates = choices[1..].to_vec();
+    let summary_choices = models::candidates(&providers, &settings, "smol");
 
     let mut system = prompts::SYSTEM_PROMPT.to_string();
-    if let Ok(instructions) = std::fs::read_to_string(workspace_path.join("AGENTS.md")) {
-        let (clipped, omitted) = context::clip_block(&instructions, 6_000);
-        system.push_str(&format!(
-            "\n\n# Project instructions\n{clipped}\n{}",
-            context::omitted_line(omitted)
-        ));
-    }
-    let skills = services::SkillsService::list(&runtime.data_dir);
+    append_project_context(&mut system, workspace_path, &runtime.data_dir);
+    let skills = services::SkillsService::list_for_workspace(&runtime.data_dir, workspace_path);
     if !skills.is_empty() {
         system.push_str("\n\n# Skills\n");
         for skill in skills.iter().take(40) {
@@ -803,10 +1127,23 @@ async fn run_scheduled_agent(
         system.push_str("\n\n# Память пользователя\n");
         system.push_str(&memory_block);
     }
+    let rules = rules::RuleSet::load(&runtime.data_dir, workspace_path);
+    system.push_str(&rules.prompt_block());
     append_prompt_settings(&mut system, &settings);
     let todo_carried_over = append_todo_prompt(&mut system, storage);
     settings.style.analyze_sample(&text);
     let _ = settings.save(&runtime.data_dir);
+    let running = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    if let Err(error) = maybe_compact_history(
+        storage,
+        &provider,
+        &summary_choices,
+        &settings,
+        &system,
+        Some(running.clone()),
+    ).await {
+        eprintln!("compaction: {error}");
+    }
     let history = build_provider_history(&system, storage, &provider, &settings)?;
     let mut registry = ToolRegistry::new(workspace_path.to_path_buf(), runtime.data_dir.clone());
     registry.embedder = Some(embeddings::default_embedder());
@@ -815,15 +1152,23 @@ async fn run_scheduled_agent(
     let mut reasoning = String::new();
     let mut tool_events: Vec<Value> = Vec::new();
     let mut truncated_reason: Option<String> = None;
+    let mut extra_warnings: Vec<String> = Vec::new();
     let mut tool_call_count = 0usize;
     let mut last_tool_errored = false;
     let cache_key = format!("scheduled-{}", occurrence.id);
-    let running = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let result = {
         let mut agent = AgentLoop::new(provider.clone(), &model, &mut registry, storage);
         agent.max_steps = None;
         agent.cache_key = Some(cache_key.clone());
         agent.running = Some(running);
+        agent.fallback_candidates = fallback_candidates;
+        agent.rules = rules;
+        agent.context_window = provider.context_window;
+        agent.compaction_threshold_percent = settings.compaction_threshold_percent;
+        agent.summary_candidates = summary_choices;
+        if !agent.fallback_candidates.is_empty() {
+            agent.client = llm::ProviderClient::with_policy(2, 500.0, 4_000.0);
+        }
         agent.run(history, |event| {
             match &event {
                 AgentEvent::StepStarted { step } => {
@@ -834,6 +1179,10 @@ async fn run_scheduled_agent(
                 }
                 AgentEvent::Delta { text } => full_text.push_str(text),
                 AgentEvent::Reasoning { text } => reasoning.push_str(text),
+                AgentEvent::Retract { text_chars, reasoning_chars } => {
+                    truncate_tail_chars(&mut full_text, *text_chars);
+                    truncate_tail_chars(&mut reasoning, *reasoning_chars);
+                }
                 AgentEvent::ToolStarted { .. } => {
                     tool_call_count += 1;
                     record_tool_event(&mut tool_events, &event, &full_text);
@@ -845,6 +1194,7 @@ async fn run_scheduled_agent(
                 AgentEvent::Truncated { reason } => {
                     truncated_reason = Some(reason.clone());
                 }
+                AgentEvent::Warning { text } => extra_warnings.push(text.clone()),
                 _ => {}
             }
         }).await.map_err(|error| error.to_string())
@@ -863,6 +1213,7 @@ async fn run_scheduled_agent(
         last_tool_errored,
         !tool_events.is_empty(),
     );
+    let warning = append_extra_warnings(warning, &extra_warnings);
     let assistant = storage.add_message(NewMessage {
         role: "assistant".into(),
         text: assistant_text.clone(),
@@ -969,20 +1320,23 @@ async fn send_chat_core(
         return Ok(ChatResult { text: reply, user_id: user.id, assistant_id: assistant.id });
     }
 
-    // Resolve provider/model exactly like ModelSelection: stored raw choice or first default provider.
     let providers = storage.list_providers().map_err(|e| e.to_string())?;
-    let (provider, model) = resolve_provider(&providers, &settings.selected_main_model)
-        .ok_or("Не выбрана модель. Открой настройки → Провайдеры и выбери модель.")?;
+    let role = if request.plan == Some(true) { "plan" } else { "default" };
+    let choices = models::candidates(&providers, &settings, role);
+    let Some(primary) = choices.first().cloned() else {
+        return Err("Не выбрана модель. Открой настройки → Провайдеры и выбери модель.".into());
+    };
+    let provider = primary.provider.clone();
+    let model = primary.model.clone();
+    let fallback_candidates = choices[1..].to_vec();
+    let summary_choices = models::candidates(&providers, &settings, "smol");
 
     let mut system = prompts::SYSTEM_PROMPT.to_string();
     if request.plan == Some(true) {
         system.push_str("\n\n# Режим плана\nСейчас режим плана: не меняй файлы и не запускай мутирующие инструменты, только исследуй и предложи план.");
     }
-    if let Ok(instructions) = std::fs::read_to_string(workspace.join("AGENTS.md")) {
-        let (clipped, omitted) = context::clip_block(&instructions, 6_000);
-        system.push_str(&format!("\n\n# Project instructions\n{clipped}\n{}", context::omitted_line(omitted)));
-    }
-    let skills = services::SkillsService::list(&data_dir);
+    append_project_context(&mut system, &workspace, &data_dir);
+    let skills = services::SkillsService::list_for_workspace(&data_dir, &workspace);
     if !skills.is_empty() {
         system.push_str("\n\n# Skills\n");
         for skill in skills.iter().take(40) {
@@ -994,28 +1348,60 @@ async fn send_chat_core(
             system.push_str("\n\n# Память пользователя\n");
             system.push_str(&memory_block);
         }
+    let rules = rules::RuleSet::load(&data_dir, &workspace);
+    system.push_str(&rules.prompt_block());
     append_prompt_settings(&mut system, &settings);
     let todo_carried_over = append_todo_prompt(&mut system, storage);
     settings.style.analyze_sample(&text);
     let _ = settings.save(&data_dir);
+    if let Err(error) = maybe_compact_history(
+        storage,
+        &provider,
+        &summary_choices,
+        &settings,
+        &system,
+        None,
+    ).await {
+        eprintln!("compaction: {error}");
+    }
     let history = build_provider_history(&system, storage, &provider, &settings)?;
 
-    let mut registry = ToolRegistry::new(workspace, data_dir.clone());
+    let mut registry = ToolRegistry::new(workspace.clone(), data_dir.clone());
     registry.embedder = Some(embeddings::default_embedder());
     registry.todo_carried_over = todo_carried_over;
+    registry.ask = Some(tools::AskBridge::new(state.asks.clone(), ask_emitter(app)));
+    let cache_key = format!("tauri-{}", std::process::id());
+    let running_assistant = storage.add_message(NewMessage {
+        role: "assistant".into(),
+        text: String::new(),
+        run_id: Some(cache_key.clone()),
+        status: "running".into(),
+        ..Default::default()
+    }).map_err(|e| e.to_string())?;
+    let progress_path = data_dir.join("database").join("harness.db");
+    let mut progress_storage = Storage::open_secondary(&progress_path).ok();
+    let mut last_progress = std::time::Instant::now();
     let mut full_text = String::new();
     let mut reasoning = String::new();
     let mut tool_events: Vec<Value> = Vec::new();
     let mut truncated_reason: Option<String> = None;
+    let mut extra_warnings: Vec<String> = Vec::new();
     let mut tool_call_count = 0usize;
     let mut last_tool_errored = false;
-    let cache_key = format!("tauri-{}", std::process::id());
     state.running.store(true, std::sync::atomic::Ordering::SeqCst);
     let result = {
         let mut agent = AgentLoop::new(provider.clone(), &model, &mut registry, storage);
         agent.max_steps = None;
         agent.cache_key = Some(cache_key.clone());
         agent.running = Some(state.running.clone());
+        agent.fallback_candidates = fallback_candidates;
+        agent.rules = rules;
+        agent.context_window = provider.context_window;
+        agent.compaction_threshold_percent = settings.compaction_threshold_percent;
+        agent.summary_candidates = summary_choices;
+        if !agent.fallback_candidates.is_empty() {
+            agent.client = llm::ProviderClient::with_policy(2, 500.0, 4_000.0);
+        }
         let app_events = app.cloned();
         let running = state.running.clone();
         agent.run(history, |event| {
@@ -1029,6 +1415,10 @@ async fn send_chat_core(
                 }
                 AgentEvent::Delta { text } => full_text.push_str(text),
                 AgentEvent::Reasoning { text } => reasoning.push_str(text),
+                AgentEvent::Retract { text_chars, reasoning_chars } => {
+                    truncate_tail_chars(&mut full_text, *text_chars);
+                    truncate_tail_chars(&mut reasoning, *reasoning_chars);
+                }
                 AgentEvent::ToolStarted { .. } => {
                     tool_call_count += 1;
                     record_tool_event(&mut tool_events, &event, &full_text);
@@ -1040,10 +1430,33 @@ async fn send_chat_core(
                 AgentEvent::Truncated { reason } => {
                     truncated_reason = Some(reason.clone());
                 }
+                AgentEvent::Warning { text } => extra_warnings.push(text.clone()),
                 _ => {}
             }
             if let Some(app_events) = &app_events {
                 let _ = app_events.emit("chat-event", &event);
+            }
+            let force_flush = !matches!(
+                event,
+                AgentEvent::Delta { .. } | AgentEvent::Reasoning { .. } | AgentEvent::Usage { .. }
+            );
+            if force_flush || last_progress.elapsed() >= std::time::Duration::from_millis(500) {
+                if let Some(progress) = progress_storage.as_mut() {
+                    let tools_json = if tool_events.is_empty() {
+                        None
+                    } else {
+                        Some(serde_json::to_string(&tool_events).unwrap_or_else(|_| "[]".into()))
+                    };
+                    let reasoning_opt = if reasoning.is_empty() { None } else { Some(reasoning.as_str()) };
+                    let _ = progress.update_message_progress(
+                        running_assistant.id,
+                        &full_text,
+                        reasoning_opt,
+                        tools_json.as_deref(),
+                        &now_iso8601(),
+                    );
+                }
+                last_progress = std::time::Instant::now();
             }
         }).await
     };
@@ -1063,56 +1476,35 @@ async fn send_chat_core(
         last_tool_errored,
         !tool_events.is_empty(),
     );
-    let assistant = storage.add_message(NewMessage {
-        role: "assistant".into(),
-        text: assistant_text.clone(),
-        reasoning: if reasoning.is_empty() { None } else { Some(reasoning) },
-        warning,
-        run_id: Some(cache_key),
-        ..Default::default()
-    }).map_err(|e| e.to_string())?;
-    if aborted {
-        let _ = storage.conn.execute(
-            "UPDATE messages SET status = 'cancelled' WHERE id = ?1",
-            rusqlite::params![assistant.id],
-        );
-    }
-    if !tool_events.is_empty() {
-        let raw = serde_json::to_string(&tool_events).unwrap_or_else(|_| "[]".into());
-        let _ = storage.conn.execute("UPDATE messages SET tools = ?1 WHERE id = ?2", rusqlite::params![raw, assistant.id]);
-    }
+    let warning = append_extra_warnings(warning, &extra_warnings);
+    let tools_json = if tool_events.is_empty() {
+        None
+    } else {
+        Some(serde_json::to_string(&tool_events).unwrap_or_else(|_| "[]".into()))
+    };
+    let reasoning_opt = if reasoning.is_empty() { None } else { Some(reasoning.as_str()) };
+    let status = if aborted { "cancelled" } else { "complete" };
+    storage.finish_message(
+        running_assistant.id,
+        &assistant_text,
+        reasoning_opt,
+        tools_json.as_deref(),
+        warning.as_deref(),
+        status,
+        &now_iso8601(),
+    ).map_err(|e| e.to_string())?;
+    drop(progress_storage);
     if let Some(app) = app {
         let _ = app.emit("chat-event", json!({"type":"completed"}));
     }
     let _ = CompactionService::load_checkpoint(storage);
-    Ok(ChatResult { text: assistant_text, user_id: user.id, assistant_id: assistant.id })
-}
-
-fn resolve_provider(providers: &[Provider], raw_choice: &str) -> Option<(Provider, String)> {
-    const SEP: char = '\u{1F}';
-    if let Some((provider_id, model)) = raw_choice.split_once(SEP)
-        && let Some(provider) = providers.iter().find(|provider| provider.id == provider_id) {
-            let models = provider.models();
-            if models.contains(&model.to_string()) || provider.default_model.as_deref() == Some(model) {
-                return Some((provider.clone(), model.to_string()));
-            }
-        }
-    let provider = providers.iter().find(|provider| provider.is_default).or_else(|| providers.first())?;
-    let models = provider.models();
-    let model = provider.default_model.clone().or_else(|| models.first().cloned())?;
-    if model.is_empty() { None } else { Some((provider.clone(), model)) }
+    Ok(ChatResult { text: assistant_text, user_id: user.id, assistant_id: running_assistant.id })
 }
 
 trait ProviderExt {
-    fn models(&self) -> Vec<String>;
     fn is_local(&self) -> bool;
 }
 impl ProviderExt for Provider {
-    fn models(&self) -> Vec<String> {
-        self.models_json.as_deref()
-            .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
-            .unwrap_or_default()
-    }
     fn is_local(&self) -> bool {
         let host = self.base_url.split("://").nth(1).and_then(|rest| rest.split('/').next()).unwrap_or("");
         host.starts_with("127.") || host.starts_with("localhost") || host.starts_with("192.168.") || host.starts_with("10.")
@@ -1142,6 +1534,7 @@ pub fn run() {
             list_messages,
             send_chat,
             abort_chat,
+            answer_ask,
             list_memories,
             search_memories,
             add_memory,
@@ -1180,10 +1573,21 @@ mod settings_tests {
             onboarding_completed: false,
             answer_length: "detailed".into(),
             style: StyleProfile::default(),
+            model_roles: std::collections::BTreeMap::from([
+                ("smol".to_string(), "p\u{1F}small".to_string()),
+                ("bogus".to_string(), "ignored".to_string()),
+            ]),
+            fallback_chain: vec![
+                "p\u{1F}backup".to_string(),
+                " p\u{1F}backup ".to_string(),
+                "   ".to_string(),
+            ],
+            memory_curation: true,
         };
         settings.style.mode = style::StyleMode::Manual;
         settings.style.profanity_enabled = false;
         settings.style.manual_card = Some("Коротко и по делу".into());
+        settings = settings.normalized();
         settings.save(dir.path()).unwrap();
         let loaded = AppSettings::load(dir.path());
         assert_eq!(loaded, settings);
@@ -1201,6 +1605,10 @@ mod settings_tests {
         assert_eq!(loaded.selected_main_model, "provider-1\u{1F}model-1");
         assert_eq!(loaded.style.mode, style::StyleMode::Manual);
         assert!(!loaded.style.profanity_enabled);
+        assert_eq!(loaded.model_roles.get("smol").map(String::as_str), Some("p\u{1F}small"));
+        assert!(!loaded.model_roles.contains_key("bogus"));
+        assert_eq!(loaded.fallback_chain, vec!["p\u{1F}backup".to_string()]);
+        assert!(loaded.memory_curation);
     }
 
     #[test]
@@ -1220,6 +1628,59 @@ mod settings_tests {
         append_prompt_settings(&mut system, &settings);
         assert!(!system.contains("# Autopilot"));
         assert!(system.contains("подробно"));
+    }
+
+    #[test]
+    fn project_context_includes_agents_claude_decisions_and_checkpoint_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join("AGENTS.md"), "A-rule").unwrap();
+        std::fs::write(workspace.join("CLAUDE.md"), "C-rule").unwrap();
+        memory::merge_project_decisions(
+            &data_dir,
+            &workspace,
+            &[("architecture".into(), "Rust + Tauri".into())],
+        )
+        .unwrap();
+        let mut system = String::from("base");
+        append_project_context(&mut system, &workspace, &data_dir);
+        assert!(system.contains("A-rule"));
+        assert!(system.contains("C-rule"));
+        assert!(system.contains("Rust + Tauri"));
+
+        // A checkpoint boundary hides messages already summarized.
+        let storage = Storage::open_in_memory().unwrap();
+        let first = storage
+            .add_message(NewMessage { role: "user".into(), text: "old-question".into(), ..Default::default() })
+            .unwrap();
+        let second = storage
+            .add_message(NewMessage { role: "assistant".into(), text: "old-answer".into(), ..Default::default() })
+            .unwrap();
+        storage
+            .add_message(NewMessage { role: "user".into(), text: "new-question".into(), ..Default::default() })
+            .unwrap();
+        CompactionService::save_checkpoint(
+            &storage,
+            &CompactionCheckpoint {
+                summary: "SUMMARY-MARKER".into(),
+                covered: 2,
+                created_at: now_iso8601(),
+                summarized_up_to: Some(second.id),
+            },
+        )
+        .unwrap();
+        let mut provider = Provider::new("Stub", "http://127.0.0.1:9/v1");
+        provider.context_window = 100_000;
+        let history = build_provider_history("system", &storage, &provider, &AppSettings::default()).unwrap();
+        let system_text = history[0].content.clone();
+        assert!(system_text.contains("SUMMARY-MARKER"));
+        let joined: String = history.iter().map(|message| message.content.clone()).collect();
+        assert!(!joined.contains("old-question"), "summarized user message is not replayed");
+        assert!(!joined.contains("old-answer"), "summarized assistant message is not replayed");
+        assert!(joined.contains("new-question"));
+        let _ = first;
     }
 
     #[test]
@@ -1437,6 +1898,7 @@ mod scheduler_execution_tests {
             workspace: Arc::new(tokio::sync::Mutex::new(dir.path().to_path_buf())),
             data_dir: dir.path().join("data"),
             running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            asks: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
         });
         {
             let mut guard = state.ensure_storage().await.unwrap();
