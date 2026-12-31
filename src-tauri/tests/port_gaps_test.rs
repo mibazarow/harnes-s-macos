@@ -244,12 +244,18 @@ fn browser_cdp_missing_engine_returns_hint_and_http_fallback_reads_page() {
         .iter()
         .any(|arg| arg.starts_with("--user-data-dir=")));
 
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    let mut browser = BrowserState::default();
+    struct DisableSystemBrowser;
+    impl Drop for DisableSystemBrowser {
+        fn drop(&mut self) {
+            unsafe { std::env::remove_var("HARNESS_BROWSER_DISABLE_SYSTEM"); }
+        }
+    }
     // Force the missing-engine path even on machines with system Chromium/Chrome installed.
     unsafe { std::env::set_var("HARNESS_BROWSER_DISABLE_SYSTEM", "1"); }
+    let _disable_system_browser = DisableSystemBrowser;
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let mut browser = BrowserState::default();
     let missing = runtime.block_on(browser.execute_with_data_dir(&json!({"action": "eval", "expression": "1+1"}), dir.path()));
-    unsafe { std::env::remove_var("HARNESS_BROWSER_DISABLE_SYSTEM"); }
     let error = missing.unwrap_err();
     assert!(error.contains("--remote-debugging-port=9222"), "{error}");
     assert!(error.contains("--user-data-dir"), "{error}");

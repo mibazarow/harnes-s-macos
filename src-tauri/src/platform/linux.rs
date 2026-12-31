@@ -16,6 +16,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
+static SCREENSHOT_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static CAFFEINATE_PID: OnceLock<Mutex<Option<u32>>> = OnceLock::new();
 
 const DEFAULT_TIMEOUT_MS: u64 = 3_000;
@@ -531,8 +532,6 @@ struct DisplayMode {
     height: i64,
     refresh: f64,
     is_current: bool,
-    is_preferred: bool,
-    scales: Vec<f64>,
 }
 
 #[derive(Clone, Debug)]
@@ -540,7 +539,6 @@ struct DisplayMonitor {
     connector: String,
     vendor: String,
     product: String,
-    serial: String,
     builtin: bool,
     display_name: String,
     modes: Vec<DisplayMode>,
@@ -721,7 +719,6 @@ fn get_display_state() -> PlatformResult<DisplayState> {
         let connector = info.first().and_then(Value::as_str).unwrap_or("").to_string();
         let vendor = info.get(1).and_then(Value::as_str).unwrap_or("").to_string();
         let product = info.get(2).and_then(Value::as_str).unwrap_or("").to_string();
-        let monitor_serial = info.get(3).and_then(Value::as_str).unwrap_or("").to_string();
         let mut modes = Vec::new();
         for mode_item in parts[1].as_array().cloned().unwrap_or_default() {
             let Some(mode_parts) = mode_item.as_array() else { continue };
@@ -735,11 +732,6 @@ fn get_display_state() -> PlatformResult<DisplayState> {
                 height: mode_parts[2].as_i64().unwrap_or(0),
                 refresh: mode_parts[3].as_f64().unwrap_or(0.0),
                 is_current: prop_bool(props, "is-current").unwrap_or(false),
-                is_preferred: prop_bool(props, "is-preferred").unwrap_or(false),
-                scales: mode_parts[5]
-                    .as_array()
-                    .map(|values| values.iter().filter_map(Value::as_f64).collect())
-                    .unwrap_or_default(),
             });
         }
         let props = &parts[2];
@@ -747,7 +739,6 @@ fn get_display_state() -> PlatformResult<DisplayState> {
             connector,
             vendor,
             product,
-            serial: monitor_serial,
             builtin: prop_bool(props, "is-builtin").unwrap_or(false),
             display_name: prop_string(props, "display-name").unwrap_or_default(),
             modes,
@@ -1380,7 +1371,8 @@ fn screenshot_output_path(args: &Value) -> PlatformResult<PathBuf> {
     let dir = data_dir().join("artifacts").join("screenshots");
     fs::create_dir_all(&dir)
         .map_err(|error| err(format!("не создана папка {}: {error}", dir.display())))?;
-    Ok(dir.join(format!("{}.png", timestamp_ms())))
+    let seq = SCREENSHOT_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    Ok(dir.join(format!("{}-{}.png", timestamp_ms(), seq)))
 }
 
 fn capture_full(path: &Path) -> PlatformResult<()> {

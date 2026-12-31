@@ -147,3 +147,114 @@ fn screenshot_writes_png() {
     assert!(width > 0 && height > 0, "{width}x{height}");
     let _ = fs::remove_file(&path);
 }
+
+#[test]
+#[ignore = "требует живой графической сессии"]
+fn live_display_list_reads_config() {
+    let p = platform::current();
+    let listing = p.display("list", &json!({})).expect("display list");
+    assert!(listing.contains("Источник: org.cinnamon.Muffin.DisplayConfig"), "{listing}");
+    assert!(listing.contains("Мониторов: 3"), "{listing}");
+    assert!(listing.contains("eDP-1"), "{listing}");
+    assert!(listing.contains("допустимые масштабы Cinnamon: 1, 1.25, 1.5, 2"), "{listing}");
+}
+
+#[test]
+#[ignore = "требует живой графической сессии"]
+fn live_ui_tree_reads_atspi() {
+    let p = platform::current();
+    let payload = p.ui("tree", &json!({"app": "nemo-desktop", "depth": 1, "max_nodes": 20})).expect("ui tree");
+    assert!(payload.contains("AT-SPI приложение: nemo-desktop"), "{payload}");
+    assert!(payload.contains("frame") || payload.contains("panel"), "{payload}");
+    let apps = p.apps("list", &json!({})).expect("apps list");
+    assert!(apps.contains("AT-SPI"), "{apps}");
+    assert!(apps.contains("nemo-desktop"), "{apps}");
+}
+
+#[test]
+#[ignore = "требует живой графической сессии"]
+fn live_smoke_system_network_power_spotlight_shortcut() {
+    let p = platform::current();
+    assert!(p.permissions().expect("permissions").contains("Сессия: Wayland"));
+    assert!(p.system_report().expect("system").contains("## info"));
+    let pwr = p.power("status", &json!({})).expect("power status");
+    assert!(pwr.to_lowercase().contains("батарея") || pwr.to_lowercase().contains("батареи"), "{pwr}");
+    let ports = p.network("ports", &json!({})).expect("network ports");
+    assert!(!ports.trim().is_empty());
+    let proxy = p.network("proxy", &json!({})).expect("network proxy");
+    assert!(proxy.contains("Системный прокси"), "{proxy}");
+    let vpn = p.network("vpn", &json!({})).expect("network vpn");
+    assert!(vpn.to_lowercase().contains("vpn"), "{vpn}");
+    let ping = p.network("ping", &json!({"host": "127.0.0.1", "count": 1, "timeout_ms": 1000})).expect("ping");
+    assert!(ping.contains("packet loss") || ping.to_lowercase().contains("rtt"), "{ping}");
+    let found = p.file_index_search("harness", 5, "home").expect("spotlight");
+    assert!(found.contains("Найдено") || found.contains("Ничего не найдено"), "{found}");
+    let shortcuts = p.shortcut("list", &json!({})).expect("shortcut list");
+    assert!(shortcuts.contains("Приложений"), "{shortcuts}");
+    let agents = p.autostart("agents", &json!({"limit": 5})).expect("agents");
+    assert!(!agents.trim().is_empty());
+    let notify = p.notify_action("send", &json!({"title": "HARNESS-S", "body": "проверка"}));
+    assert!(notify.is_ok(), "{notify:?}");
+}
+
+#[test]
+#[ignore = "требует живой графической сессии"]
+fn live_autostart_login_item_creates_valid_file() {
+    let p = platform::current();
+    let home = std::env::var("HOME").expect("HOME");
+    let path = std::path::PathBuf::from(&home).join(".config/autostart/harness.desktop");
+    let off = p.autostart("login_item", &json!({"value": "off"})).expect("login_item off");
+    assert!(!off.is_empty());
+    assert!(!path.exists(), "{}", path.display());
+    let on = p.autostart("login_item", &json!({"value": "on"})).expect("login_item on");
+    assert!(on.contains("Автозапуск включён"), "{on}");
+    let content = fs::read_to_string(&path).expect("autostart file");
+    assert!(content.contains("Exec=/usr/bin/harness-tauri --hidden"), "{content}");
+    assert!(content.contains("X-GNOME-Autostart-Delay=8"), "{content}");
+    assert!(content.contains("X-GNOME-Autostart-enabled=true"), "{content}");
+}
+
+#[test]
+#[ignore = "требует живой графической сессии"]
+fn live_display_apply_identical_and_restore_last() {
+    let p = platform::current();
+    let before = p.display("list", &json!({})).expect("display list before");
+    // Parse display 0 logical position from the list output: "позиция (x, y)".
+    let idx = before.find("[0]").expect("display 0");
+    let tail = &before[idx..];
+    let pos_marker = "позиция (";
+    let start = tail.find(pos_marker).expect("позиция") + pos_marker.len();
+    let rest = &tail[start..];
+    let end = rest.find(')').expect("position end");
+    let coords: Vec<i64> = rest[..end]
+        .split(',')
+        .map(|part| part.trim().parse().expect("coordinate"))
+        .collect();
+    assert_eq!(coords.len(), 2, "{rest}");
+    let applied = p
+        .display("arrangement", &json!({"display": 0, "x": coords[0], "y": coords[1], "confirm": true}))
+        .expect("apply identical arrangement");
+    assert!(applied.contains("Раскладка обновлена"), "{applied}");
+    let restored = p
+        .display("restore_last", &json!({"confirm": true}))
+        .expect("restore_last");
+    assert!(restored.contains("восстановлена"), "{restored}");
+    let after = p.display("list", &json!({})).expect("display list after");
+    assert!(after.contains("Мониторов: 3"), "{after}");
+}
+
+#[test]
+#[ignore = "требует живой графической сессии"]
+fn live_ocr_reads_a_cropped_screenshot() {
+    let p = platform::current();
+    let shot = p
+        .screenshot(&json!({"clip": {"x": 320, "y": 1500, "width": 400, "height": 160}}))
+        .expect("screenshot clip");
+    let (width, height) = image::image_dimensions(&shot).expect("png size");
+    assert!(width >= 300 && height >= 100, "{width}x{height}");
+    let text = p
+        .ocr(&json!({"path": shot, "lang": ["ru", "en"], "coords": true, "hit": true}))
+        .expect("ocr");
+    assert!(text.contains("[pixel boxes]"), "{text}");
+    let _ = fs::remove_file(&shot);
+}
