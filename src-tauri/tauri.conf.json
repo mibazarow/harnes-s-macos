@@ -31,17 +31,6 @@
         "depends": [
           "xdg-utils",
           "libnotify-bin"
-        ],
-        "recommends": [
-          "wl-clipboard",
-          "xclip",
-          "ydotool",
-          "brightnessctl",
-          "plocate",
-          "tesseract-ocr",
-          "tesseract-ocr-rus",
-          "playerctl",
-          "ddcutil"
         ]
       }
     },
