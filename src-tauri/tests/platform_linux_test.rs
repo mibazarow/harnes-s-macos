@@ -341,3 +341,15 @@ fn live_power_and_network_extras() {
     let wifi = p.network("wifi", &json!({"scan": true})).expect("wifi scan");
     assert!(wifi.contains("ssid=") || wifi.contains("не найдены"), "{wifi}");
 }
+
+#[test]
+#[ignore = "требует живой графической сессии"]
+fn full_screenshot_is_downscaled_to_logical_size() {
+    let p = platform::current();
+    let path = p.screenshot(&json!({})).expect("full screenshot");
+    let (width, height) = image::image_dimensions(&path).expect("png size");
+    let size = fs::metadata(&path).expect("png metadata").len();
+    assert!(width < 6000 && height < 4440, "expected downscaled screenshot, got {width}x{height}");
+    assert!(size < 15_000_000, "screenshot too large: {size} bytes for {width}x{height}");
+    let _ = fs::remove_file(&path);
+}
