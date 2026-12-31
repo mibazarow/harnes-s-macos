@@ -472,6 +472,21 @@ fn permissions_summary() -> String {
     if which("wtype").is_none() {
         missing.push("wtype (используется ydotool)");
     }
+    if which("wl-copy").is_none() && which("xclip").is_none() {
+        missing.push("буфер обмена (sudo apt install wl-clipboard xclip)");
+    }
+    if which("ydotool").is_none() {
+        missing.push("ydotool (sudo apt install ydotool)");
+    }
+    if which("nmcli").is_none() {
+        missing.push("Wi-Fi (sudo apt install network-manager)");
+    }
+    if which("brightnessctl").is_none() {
+        missing.push("яркость экрана (sudo apt install brightnessctl)");
+    }
+    if which("plocate").is_none() && which("locate").is_none() {
+        missing.push("поиск файлов (sudo apt install plocate)");
+    }
     if session_is_wayland() {
         missing.push("список/активация окон (Cinnamon Wayland не публикует окна, нет foreign-toplevel)");
         missing.push("expect_frontmost без AT-SPI (активное окно недоступно напрямую)");
