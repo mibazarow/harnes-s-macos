@@ -49,6 +49,7 @@ pnpm tauri build    # только release-сборка приложения и 
 ```bash
 pnpm build                      # TypeScript + Vite
 cd src-tauri && cargo test --release   # Rust-ядро, release-профиль
+cd src-tauri && cargo test --release --test platform_linux_test -- --ignored --test-threads=1  # живые проверки Linux-бэкенда (нужна графическая сессия)
 ```
 
 Debug-сборки не используем: они занимают много места, сборка всегда release.
