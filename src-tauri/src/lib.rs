@@ -26,6 +26,7 @@ use serde_json::{json, Value};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use scheduler::SchedulerService;
@@ -2330,7 +2331,6 @@ static TERMINATE_SIGNAL: std::sync::atomic::AtomicI32 = std::sync::atomic::Atomi
 const LOCK_EX: i32 = 2;
 const LOCK_NB: i32 = 4;
 const SIGINT: i32 = 2;
-const SIGUSR1: i32 = 10;
 const SIGTERM: i32 = 15;
 
 unsafe extern "C" {
@@ -2339,17 +2339,12 @@ unsafe extern "C" {
     fn signal(signum: i32, handler: usize) -> usize;
 }
 
-extern "C" fn on_activate_signal(_: i32) {
-    ACTIVATE_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
-}
-
 extern "C" fn on_terminate_signal(sig: i32) {
     TERMINATE_SIGNAL.store(sig, std::sync::atomic::Ordering::SeqCst);
 }
 
 fn install_signal_handlers() {
     unsafe {
-        signal(SIGUSR1, on_activate_signal as *const () as usize);
         signal(SIGTERM, on_terminate_signal as *const () as usize);
         signal(SIGINT, on_terminate_signal as *const () as usize);
     }
@@ -2368,8 +2363,45 @@ fn proc_is_harness(pid: u32) -> bool {
         .unwrap_or(false)
 }
 
+fn activation_socket_path() -> PathBuf {
+    data_dir().join("harness.activate.sock")
+}
+
 fn cleanup_pid_file() {
     let _ = std::fs::remove_file(harness_pid_path());
+    let _ = std::fs::remove_file(activation_socket_path());
+}
+
+/// Listen for activation requests from later launches (a local Unix socket;
+/// SIGUSR1 cannot be used because WebKit's JavaScriptCore claims it for GC).
+fn start_activation_listener() {
+    let path = activation_socket_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::remove_file(&path);
+    match UnixListener::bind(&path) {
+        Ok(listener) => {
+            std::thread::spawn(move || {
+                for _ in listener.incoming() {
+                    ACTIVATE_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            });
+        }
+        Err(error) => eprintln!("HARNESS-S: не создан сокет активации {}: {error}", path.display()),
+    }
+}
+
+fn request_activation() -> bool {
+    let path = activation_socket_path();
+    for _ in 0..40 {
+        if let Ok(mut stream) = UnixStream::connect(&path) {
+            let _ = stream.write_all(b"show");
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    false
 }
 
 /// Try to become the single instance. On failure, activate the running one
@@ -2388,6 +2420,7 @@ fn acquire_single_instance(start_hidden: bool) -> bool {
     };
     let locked = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) } == 0;
     if locked {
+        start_activation_listener();
         let _ = file.set_len(0);
         let _ = file.seek(SeekFrom::Start(0));
         let _ = write!(file, "{}", std::process::id());
@@ -2398,19 +2431,7 @@ fn acquire_single_instance(start_hidden: bool) -> bool {
         return true;
     }
     if !start_hidden {
-        let mut text = String::new();
-        for _ in 0..20 {
-            text.clear();
-            let _ = file.seek(SeekFrom::Start(0));
-            if file.read_to_string(&mut text).is_ok()
-                && let Ok(pid) = text.trim().parse::<u32>()
-                && pid > 1
-            {
-                unsafe { kill(pid as i32, SIGUSR1) };
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(25));
-        }
+        let _ = request_activation();
     }
     false
 }

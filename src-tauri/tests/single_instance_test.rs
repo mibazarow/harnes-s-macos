@@ -70,7 +70,7 @@ impl Drop for KillGuard {
 
 #[test]
 fn second_launch_exits_fast_and_keeps_pid_file_of_first() {
-    let _serial = SERIAL.lock().unwrap();
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     if !live_session() {
         return;
     }
@@ -115,7 +115,7 @@ fn second_launch_exits_fast_and_keeps_pid_file_of_first() {
 
 #[test]
 fn five_simultaneous_launches_leave_exactly_one_instance() {
-    let _serial = SERIAL.lock().unwrap();
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     if !live_session() {
         return;
     }
@@ -149,4 +149,60 @@ fn five_simultaneous_launches_leave_exactly_one_instance() {
     for child in &mut children {
         let _ = child.wait();
     }
+}
+
+#[test]
+fn quit_stops_instance_and_repeat_is_silent_success() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if !live_session() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut first = spawn_hidden(dir.path());
+    let Some(pid) = wait_pid(dir.path(), Duration::from_secs(15)) else {
+        let _ = first.kill();
+        panic!("first instance did not start");
+    };
+    let _guard = KillGuard { pid };
+    let quit = Command::new(bin())
+        .arg("--quit")
+        .env("HARNESS_DATA_DIR", dir.path())
+        .output()
+        .expect("run --quit");
+    assert!(quit.status.success(), "--quit failed: {quit:?}");
+    assert!(quit.stdout.is_empty() && quit.stderr.is_empty(), "unexpected output: {quit:?}");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut reaped = false;
+    while Instant::now() < deadline {
+        if let Ok(Some(status)) = first.try_wait() {
+            reaped = true;
+            assert!(status.code().is_some(), "instance did not exit cleanly after --quit");
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if !reaped {
+        let _ = first.kill();
+    }
+    assert!(reaped, "instance still alive after --quit");
+    assert!(!dir.path().join("harness.pid").exists(), "pid file left after --quit");
+    let repeat = Command::new(bin())
+        .arg("--quit")
+        .env("HARNESS_DATA_DIR", dir.path())
+        .output()
+        .expect("repeat --quit");
+    assert!(repeat.status.success());
+    assert!(repeat.stdout.is_empty() && repeat.stderr.is_empty(), "repeat --quit must be silent: {repeat:?}");
+}
+
+#[test]
+fn unknown_flag_exits_without_starting_gui() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = Command::new(bin())
+        .arg("--definitely-unknown")
+        .env("HARNESS_DATA_DIR", dir.path())
+        .output()
+        .expect("run unknown flag");
+    assert!(!output.status.success());
+    assert!(!dir.path().join("harness.pid").exists());
 }
