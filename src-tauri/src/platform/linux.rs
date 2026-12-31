@@ -1718,6 +1718,71 @@ fn ocr_impl(args: &Value) -> PlatformResult<String> {
 // Clipboard
 // ---------------------------------------------------------------------------
 
+/// Run `wl-copy` with data on stdin. wl-copy can either exit quickly (daemonized
+/// owner) or stay alive holding the selection; in both cases success is confirmed
+/// by the clipboard announcing its types, without waiting for the daemon to exit.
+fn wl_copy_apply(args: &[&str], input: Option<&[u8]>, expect_types: bool) -> PlatformResult<()> {
+    let mut child = Command::new("wl-copy")
+        .args(args)
+        .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| err(format!("не удалось запустить wl-copy: {error}")))?;
+    if let (Some(data), Some(mut stdin)) = (input, child.stdin.take()) {
+        let _ = stdin.write_all(data);
+    }
+    let started = Instant::now();
+    let mut exited_success = false;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return fail(format!("wl-copy завершился с ошибкой (код {:?})", status.code()));
+                }
+                exited_success = true;
+                break;
+            }
+            Ok(None) => {
+                if started.elapsed().as_millis() >= 1_000 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => return fail(format!("wl-copy: {error}")),
+        }
+    }
+    if !exited_success {
+        if expect_types {
+            let mut ready = false;
+            for _ in 0..12 {
+                if let Ok(out) = run_command("wl-paste", &["--list-types"], 600) {
+                    if out.ok && !out.stdout.trim().is_empty() {
+                        ready = true;
+                        break;
+                    }
+                }
+                if let Ok(Some(status)) = child.try_wait() {
+                    if status.success() {
+                        ready = true;
+                    }
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            if !ready {
+                let _ = child.kill();
+                let _ = child.wait();
+                return fail("wl-copy не установил буфер обмена (типы не появились)");
+            }
+        }
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+    Ok(())
+}
+
 fn clipboard_impl(action: &str, text: Option<&str>) -> PlatformResult<String> {
     let action = action.to_lowercase();
     let wayland = session_is_wayland() && which("wl-copy").is_some() && which("wl-paste").is_some();
@@ -1741,13 +1806,7 @@ fn clipboard_impl(action: &str, text: Option<&str>) -> PlatformResult<String> {
             }
             "write" => {
                 let text = text.ok_or_else(|| err("clipboard write: text обязателен"))?;
-                let out = run_with_input("wl-copy", &[], text.as_bytes(), 3_000)?;
-                if !out.ok {
-                    return fail(format!(
-                        "wl-copy не записал буфер (код {:?})",
-                        out.code
-                    ));
-                }
+                wl_copy_apply(&[], Some(text.as_bytes()), true)?;
                 Ok(format!("Записано в буфер: {} символов.", text.chars().count()))
             }
             "types" => {
@@ -1762,7 +1821,7 @@ fn clipboard_impl(action: &str, text: Option<&str>) -> PlatformResult<String> {
                 }
             }
             "clear" => {
-                run_ok("wl-copy", &["--clear"], 3_000)?;
+                wl_copy_apply(&["--clear"], None, false)?;
                 Ok("Буфер очищен.".into())
             }
             other => fail(format!("clipboard: неизвестное действие {other}; action: read | write | types | clear")),
