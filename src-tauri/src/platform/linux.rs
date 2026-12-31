@@ -2943,11 +2943,8 @@ fn autostart_tool(action: &str, args: &Value) -> PlatformResult<String> {
             }
             Ok(text)
         }
-        "tm_status" | "tm_start" | "tm_list" | "tm_exclusions" => fail(
-            "Time Machine нет; на Linux бэкапы делает Timeshift, он не настроен.",
-        ),
         other => fail(format!(
-            "launchd: неизвестное действие {other}; доступно: login_item, agents, tm_status, tm_start, tm_list, tm_exclusions"
+            "launchd: неизвестное действие {other}; доступно: login_item, agents"
         )),
     }
 }

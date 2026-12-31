@@ -242,6 +242,15 @@ def main() -> int:
             print(repr(props_text[:300]))
             raise
         schema = neutralize_schema({"type": "object", "properties": properties, "required": required})
+        if name == "launchd":
+            # Linux backend supports only login item and autostart/agents listing.
+            description = "Autostart item on/off and list autostart entries and user services."
+            schema["properties"]["action"]["enum"] = ["login_item", "agents"]
+            if "value" in schema["properties"]:
+                schema["properties"]["value"]["description"] = "login_item on/off"
+            if "limit" in schema["properties"]:
+                schema["properties"]["limit"]["description"] = "agents default 60"
+            schema["properties"].pop("path", None)
         rows.append((name, exposure, description, schema))
 
     assert len(rows) == 88, f"expected 88 tools, got {len(rows)}"

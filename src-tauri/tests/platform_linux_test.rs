@@ -51,7 +51,9 @@ fn platform_linux_honest_refusals() {
 
     let tm = p.autostart("tm_status", &json!({}));
     assert!(tm.is_err(), "{tm:?}");
-    assert!(tm.unwrap_err().0.contains("Time Machine"));
+    let tm_error = tm.unwrap_err().0;
+    assert!(tm_error.contains("неизвестное действие"), "{tm_error}");
+    assert!(!tm_error.contains("Time Machine"), "{tm_error}");
 
     let notify_read = p.notify_action("read", &json!({}));
     assert!(notify_read.is_err(), "{notify_read:?}");

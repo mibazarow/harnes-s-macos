@@ -332,8 +332,8 @@ pub static DEFINITIONS: &[ToolDef] = &[
     ToolDef {
         name: "launchd",
         exposure: Exposure::Deferred,
-        description: "Autostart item, autostart entries, backup status, manual start, list, exclusions.",
-        parameters_json: r###"{"type":"object","properties":{"action":{"type":"string","enum":["login_item","agents","tm_status","tm_start","tm_list","tm_exclusions"]},"value":{"type":["boolean","string"],"description":"login_item on/off; tm_exclusions add/remove/check"},"filter":{"type":"string","description":"agents: label substring"},"limit":{"type":"integer","description":"agents default 60, tm_list default 20"},"path":{"type":"string","description":"tm_exclusions target"}},"required":["action"]}"###,
+        description: "Autostart item on/off and list autostart entries and user services.",
+        parameters_json: r###"{"type":"object","properties":{"action":{"type":"string","enum":["login_item","agents"]},"value":{"type":["boolean","string"],"description":"login_item on/off"},"filter":{"type":"string","description":"agents: label substring"},"limit":{"type":"integer","description":"agents default 60"}},"required":["action"]}"###,
         concurrency_safe: false,
     },
     ToolDef {
