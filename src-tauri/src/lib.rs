@@ -1306,7 +1306,7 @@ async fn run_scheduled_agent(
     let cache_key = format!("scheduled-{}", occurrence.id);
     let result = {
         let mut agent = AgentLoop::new(provider.clone(), &model, &mut registry, storage);
-        agent.max_steps = None;
+        agent.max_steps = Some(agent::MAX_STEPS);
         agent.cache_key = Some(cache_key.clone());
         agent.running = Some(running);
         agent.fallback_candidates = fallback_candidates;
@@ -1570,7 +1570,7 @@ async fn send_chat_core(
     state.running.store(true, std::sync::atomic::Ordering::SeqCst);
     let result = {
         let mut agent = AgentLoop::new(provider.clone(), &model, &mut registry, storage);
-        agent.max_steps = None;
+        agent.max_steps = Some(agent::MAX_STEPS);
         agent.cache_key = Some(cache_key.clone());
         agent.running = Some(state.running.clone());
         agent.fallback_candidates = fallback_candidates;
@@ -2176,7 +2176,7 @@ async fn run_subagent_task(
     let mut last_tool_errored = false;
     let result = {
         let mut agent = AgentLoop::new(provider.clone(), &model, &mut registry, &mut storage);
-        agent.max_steps = None;
+        agent.max_steps = Some(agent::MAX_STEPS);
         agent.cache_key = Some(cache_key);
         agent.running = Some(cancel.clone());
         agent.fallback_candidates = fallback_candidates;
