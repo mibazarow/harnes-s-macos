@@ -39,11 +39,49 @@ pub fn browser_executable(data_dir: &Path) -> Option<PathBuf> {
             }
         }
     }
+    // Linux: look for a system Chromium/Chrome engine first. Tests set
+    // HARNESS_BROWSER_DISABLE_SYSTEM=1 to exercise the "no engine" contract.
+    if std::env::var("HARNESS_BROWSER_DISABLE_SYSTEM").ok().as_deref() == Some("1") {
+        return None;
+    }
+    const NAMES: [&str; 5] = [
+        "google-chrome-stable",
+        "google-chrome",
+        "chromium",
+        "chromium-browser",
+        "chrome",
+    ];
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(path_env) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_env) {
+            for name in NAMES {
+                candidates.push(dir.join(name));
+            }
+        }
+    }
+    for name in NAMES {
+        candidates.push(PathBuf::from("/usr/bin").join(name));
+        candidates.push(PathBuf::from("/usr/local/bin").join(name));
+    }
+    candidates.push(PathBuf::from("/snap/bin/chromium"));
+    for path in candidates {
+        if path.is_file() {
+            return Some(path);
+        }
+    }
     let bundle = data_dir.join("HarnessBrowser.app/Contents/MacOS/Google Chrome for Testing");
     if bundle.is_file() {
         return Some(bundle);
     }
     None
+}
+
+/// Human-readable list of engine paths checked by `browser_executable`.
+pub fn checked_browser_engines(data_dir: &Path) -> String {
+    format!(
+        "PATH (google-chrome-stable, google-chrome, chromium, chromium-browser, chrome), /usr/bin, /usr/local/bin, /snap/bin/chromium, {}",
+        data_dir.join("HarnessBrowser.app/Contents/MacOS/Google Chrome for Testing").display()
+    )
 }
 
 fn endpoint() -> String {
@@ -115,8 +153,12 @@ struct LaunchedBrowser {
 }
 
 fn launch_browser(data_dir: &Path) -> Result<LaunchedBrowser, String> {
-    let executable = browser_executable(data_dir)
-        .ok_or_else(|| format!("браузер не найден в {}", data_dir.join("HarnessBrowser.app").display()))?;
+    let executable = browser_executable(data_dir).ok_or_else(|| {
+        format!(
+            "браузер (Chromium/Chrome) не найден. Проверены: {}. Укажи путь явно через HARNESS_BROWSER_BIN или HARNESS_CHROME_BIN.",
+            checked_browser_engines(data_dir)
+        )
+    })?;
     let profile = data_dir.join("browser-profile");
     std::fs::create_dir_all(&profile).map_err(|error| error.to_string())?;
     let logs = data_dir.join("logs");

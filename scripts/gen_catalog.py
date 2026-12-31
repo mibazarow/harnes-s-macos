@@ -19,6 +19,57 @@ CONCURRENCY_SAFE = {
     "search_code", "memory_search", "websearch", "webfetch",
 }
 
+# OS-neutral wording: the Swift source is macOS-first, the catalog is shared with Linux.
+REPLACEMENTS = [
+    ("AX tree, search, press or focus by path", "Accessibility tree, search, press or focus by path"),
+    ("read the Notification Center via AX", "read the notification center via accessibility tree"),
+    ("AX tree", "accessibility tree"),
+    ("Needs the Accessibility grant", "Needs accessibility access"),
+    ("Needs Accessibility", "Needs accessibility access"),
+    ("Check Accessibility and Screen Recording grants", "Check accessibility access and screen recording permissions"),
+    ("System Events is refused by TCC", "System Events is refused by system permissions"),
+    ("TCC", "system permissions"),
+    ("Run macOS Shortcuts by name (list, run, view); this is the text channel for Calendar, Mail and other app actions.",
+     "Run host automation shortcuts by name (list, run, view); on Linux these are .desktop applications from the menu."),
+    ("Run AppleScript or JXA against an application dictionary (Safari, Finder, Mail).",
+     "Run a host automation script (macOS: AppleScript/JXA; Linux: shell) against an application."),
+    ("Extract text via Vision.", "Extract text via host OCR engine."),
+    ("cmd+v", "paste combo"),
+    ("Also Spaces, Mission Control and Stage Manager.", "Also virtual desktops."),
+    ("through the Spotlight index", "through the system file index"),
+    ("Login item, launch agents, Time Machine status", "Autostart item, autostart entries, backup status"),
+    ("Login item", "Autostart item"),
+    ("LaunchAgents", "autostart entries"),
+    ("launch agents", "autostart entries"),
+    ("Time Machine", "backup status"),
+    ("Notification Center", "notification center"),
+    ("screen points", "screen coordinates"),
+    ("mount or unmount a DMG", "mount or unmount a disk image"),
+    ("bundle id", "app id"),
+    ("disable SIP", "disable system protection"),
+    ("bounds in points and pixels", "bounds in pixels"),
+]
+
+
+def neutralize(text: str) -> str:
+    for old, new in REPLACEMENTS:
+        text = text.replace(old, new)
+    return text
+
+
+def neutralize_schema(value):
+    if isinstance(value, list):
+        return [neutralize_schema(item) for item in value]
+    if isinstance(value, dict):
+        result = {}
+        for key, item in value.items():
+            if key == "description" and isinstance(item, str):
+                result[key] = neutralize(item)
+            else:
+                result[key] = neutralize_schema(item)
+        return result
+    return value
+
 
 class Parser:
     def __init__(self, text: str):
@@ -153,7 +204,7 @@ def main() -> int:
         exp_match = re.search(r'exposure: \.(\w+)', block)
         exposure = exp_match.group(1) if exp_match else "normal"
         desc_literal = re.search(r'description: ("(?:\\.|[^"\\])*")', block).group(1)
-        description = json.loads(desc_literal.replace("\\'", "'"))
+        description = neutralize(json.loads(desc_literal.replace("\\'", "'")))
         p = block.find("parameters: schema(")
         inner = balanced(block, p + len("parameters: schema"))
         # parser needs the outer dict literal: wrap as array [inner] then split.
@@ -190,7 +241,7 @@ def main() -> int:
             print("parse failure in", name, "at", error)
             print(repr(props_text[:300]))
             raise
-        schema = {"type": "object", "properties": properties, "required": required}
+        schema = neutralize_schema({"type": "object", "properties": properties, "required": required})
         rows.append((name, exposure, description, schema))
 
     assert len(rows) == 88, f"expected 88 tools, got {len(rows)}"

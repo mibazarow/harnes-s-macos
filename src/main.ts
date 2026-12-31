@@ -83,12 +83,30 @@ const searchBar = $("#search-bar");
 const slashHints = $("#slash-hints");
 const paletteInput = $<HTMLInputElement>("#palette-input");
 
+const MOD = navigator.platform.toLowerCase().includes("mac") ? "⌘" : "Ctrl+";
+
+function applyPlatformHints(): void {
+  const hints: Record<string, [string, string]> = {
+    "btn-memory": ["Память", `${MOD}⇧M`],
+    "btn-plan": ["Режим плана", `${MOD}⇧P`],
+    "btn-search": ["Найти в чате", `${MOD}F`],
+    "btn-palette": ["Палитра команд", `${MOD}K`],
+    "btn-settings": ["Настройки", `${MOD},`],
+  };
+  for (const [id, [label, hint]] of Object.entries(hints)) {
+    const element = document.getElementById(id);
+    if (!element) continue;
+    element.title = `${label} (${hint})`;
+    if (id === "btn-palette") element.textContent = hint;
+  }
+}
+
 const PALETTE = [
   { title: "Новая задача субагенту", hint: "+", action: "subagent" },
-  { title: "Память…", hint: "⌘⇧M", action: "memory" },
-  { title: "Настройки", hint: "⌘,", action: "settings" },
-  { title: "Режим плана", hint: "⌘⇧P", action: "plan" },
-  { title: "Очистить вид", hint: "⌘⇧K", action: "clear" },
+  { title: "Память…", hint: `${MOD}⇧M`, action: "memory" },
+  { title: "Настройки", hint: `${MOD},`, action: "settings" },
+  { title: "Режим плана", hint: `${MOD}⇧P`, action: "plan" },
+  { title: "Очистить вид", hint: `${MOD}⇧K`, action: "clear" },
   { title: "Остановить", hint: "Esc", action: "stop" },
   { title: "/compact — сжать историю", hint: "команда", command: "/compact" },
   { title: "/memory — статистика памяти", hint: "команда", command: "/memory" },
@@ -841,7 +859,7 @@ function streamingBodyHtml(stream: { reasoning: string; blocks: StreamBlock[]; w
 function renderThread(scrollToBottom = true): void {
   const visible = messages;
   if (visible.length === 0 && !currentStream) {
-    thread.innerHTML = `<div class="empty">Один чат, одна память. Напиши сообщение — или нажми <code>⌘K</code>, чтобы открыть палитру команд.</div>`;
+    thread.innerHTML = `<div class="empty">Один чат, одна память. Напиши сообщение — или нажми <code>${MOD}K</code>, чтобы открыть палитру команд.</div>`;
     return;
   }
   let html = "";
@@ -1123,6 +1141,7 @@ async function saveGeneralFromForm(): Promise<void> {
 }
 
 async function boot(): Promise<void> {
+  applyPlatformHints();
   try {
     settings = await invoke<Json>("get_settings");
     applyAppSettings();

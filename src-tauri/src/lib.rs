@@ -193,6 +193,22 @@ impl AppSettings {
     }
 }
 
+/// Base system prompt with the platform-specific environment block. The prompt
+/// file itself stays byte-exact for `tests/parity.rs`; the OS wording and the
+/// live availability summary are substituted here.
+fn base_system_prompt() -> String {
+    let mut system = prompts::SYSTEM_PROMPT.to_string();
+    #[cfg(target_os = "linux")]
+    {
+        system = system.replacen("running natively on macOS", "running natively on Linux", 1);
+        if let Ok(environment) = platform::current().permissions() {
+            system.push_str("\n\n# Среда\n");
+            system.push_str(&environment);
+        }
+    }
+    system
+}
+
 fn answer_length_instruction(mode: &str) -> String {
     match mode {
         "short" => "# Длина ответа\nОтвечай кратко: 2–5 предложений, без воды. Если задача требует полноты, полнота важнее краткости.".into(),
@@ -1241,7 +1257,7 @@ async fn run_scheduled_agent(
     let fallback_candidates = choices[1..].to_vec();
     let summary_choices = models::candidates(&providers, &settings, "smol");
 
-    let mut system = prompts::SYSTEM_PROMPT.to_string();
+    let mut system = base_system_prompt();
     append_project_context(&mut system, workspace_path, &runtime.data_dir);
     let skills = services::SkillsService::list_for_workspace(&runtime.data_dir, workspace_path);
     if !skills.is_empty() {
@@ -1479,7 +1495,7 @@ async fn send_chat_core(
     let fallback_candidates = choices[1..].to_vec();
     let summary_choices = models::candidates(&providers, &settings, "smol");
 
-    let mut system = prompts::SYSTEM_PROMPT.to_string();
+    let mut system = base_system_prompt();
     if request.plan == Some(true) {
         system.push_str("\n\n# Режим плана\nСейчас режим плана: не меняй файлы и не запускай мутирующие инструменты, только исследуй и предложи план.");
     }
@@ -2099,7 +2115,7 @@ async fn run_subagent_task(
         return;
     }
     let fallback_candidates = choices[1..].to_vec();
-    let mut system = prompts::SYSTEM_PROMPT.to_string();
+    let mut system = base_system_prompt();
     system.push_str(subagent_prompt_block());
     append_project_context(&mut system, &workspace, &data_dir);
     let skills = services::SkillsService::list_for_workspace(&data_dir, &workspace);
