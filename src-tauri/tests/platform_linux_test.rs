@@ -258,3 +258,63 @@ fn live_ocr_reads_a_cropped_screenshot() {
     assert!(text.contains("[pixel boxes]"), "{text}");
     let _ = fs::remove_file(&shot);
 }
+
+#[test]
+#[ignore = "требует живой графической сессии"]
+fn live_power_and_network_extras() {
+    use std::process::Command;
+    let p = platform::current();
+
+    // brightness: remember current value, set 50%, restore.
+    let current = Command::new("brightnessctl").args(["-d", "amdgpu_bl2", "get"]).output().ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok()).and_then(|s| s.trim().parse::<u64>().ok());
+    let maximum = Command::new("brightnessctl").args(["-d", "amdgpu_bl2", "max"]).output().ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok()).and_then(|s| s.trim().parse::<u64>().ok());
+    let bright = p.power("brightness", &json!({"value": 50})).expect("brightness 50");
+    assert!(bright.contains("50%"), "{bright}");
+    if let (Some(current), Some(maximum)) = (current, maximum) {
+        if maximum > 0 {
+            let restored = ((current as f64 / maximum as f64) * 100.0).round() as u64;
+            let _ = p.power("brightness", &json!({"value": restored}));
+        }
+    }
+
+    // volume/mute roundtrip
+    if std::path::Path::new("/usr/bin/wpctl").exists() {
+        if let Ok(out) = Command::new("wpctl").args(["get-volume", "@DEFAULT_AUDIO_SINK@"]).output() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let original = text.split_whitespace().nth(1).and_then(|v| v.parse::<f64>().ok());
+            let vol = p.power("volume", &json!({"value": 35})).expect("volume 35");
+            assert!(vol.contains("35%"), "{vol}");
+            if let Some(original) = original {
+                let percent = (original * 100.0).round() as u64;
+                let _ = p.power("volume", &json!({"value": percent}));
+            }
+        }
+        let muted = p.power("mute", &json!({"value": "on"})).expect("mute on");
+        assert!(muted.contains("Mute"), "{muted}");
+        let unmuted = p.power("mute", &json!({"value": "off"})).expect("mute off");
+        assert!(unmuted.contains("Mute"), "{unmuted}");
+    }
+
+    // network: interfaces, dns, local http (no proxy), wifi scan
+    let interfaces = p.network("interfaces", &json!({})).expect("interfaces");
+    assert!(interfaces.contains("lo:"), "{interfaces}");
+    let dns = p.network("dns", &json!({"host": "localhost"})).expect("dns localhost");
+    assert!(!dns.trim().is_empty());
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind local http");
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+            let _ = stream.flush();
+        }
+    });
+    let http = p.network("http", &json!({"url": format!("http://127.0.0.1:{port}/"), "method": "GET"})).expect("http");
+    assert!(http.contains("200"), "{http}");
+    let wifi = p.network("wifi", &json!({"scan": true})).expect("wifi scan");
+    assert!(wifi.contains("ssid=") || wifi.contains("не найдены"), "{wifi}");
+}

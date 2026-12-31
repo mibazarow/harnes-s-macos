@@ -3693,11 +3693,16 @@ fn network_tool(action: &str, args: &Value) -> PlatformResult<String> {
                     truncate_chars(detail.trim(), 400)
                 ));
             }
-            let out = run_command(
-                "nmcli",
-                &["-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY", "device", "wifi", "list", "--rescan", "yes"],
-                5_000,
-            )?;
+            let scan_requested = args.get("scan").and_then(Value::as_bool).unwrap_or(false);
+            let mut wifi_cli: Vec<&str> = vec![
+                "-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY", "device", "wifi", "list",
+            ];
+            if scan_requested {
+                wifi_cli.push("--rescan");
+                wifi_cli.push("yes");
+            }
+            let wifi_timeout = if scan_requested { 10_000 } else { DEFAULT_TIMEOUT_MS };
+            let out = run_command("nmcli", &wifi_cli, wifi_timeout)?;
             if !out.ok {
                 return fail(format!(
                     "nmcli wifi list: {}",
