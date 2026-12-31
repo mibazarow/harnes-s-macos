@@ -23,8 +23,11 @@ use llm::{ProviderMessage, Role};
 use memory::{MemoryService, SearchFilter};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use scheduler::SchedulerService;
 use storage::repo::{MemoryInput, Message, NewMessage, Provider, ScheduleOccurrence, SubagentTask, Task};
 use storage::{data_dir, database_path, now_iso8601, Storage, StorageStatus};
@@ -2320,9 +2323,110 @@ impl ProviderExt for Provider {
 }
 
 static QUITTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static INSTANCE_LOCK: Mutex<Option<File>> = Mutex::new(None);
+static ACTIVATE_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static TERMINATE_SIGNAL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+const LOCK_EX: i32 = 2;
+const LOCK_NB: i32 = 4;
+const SIGINT: i32 = 2;
+const SIGUSR1: i32 = 10;
+const SIGTERM: i32 = 15;
+
+unsafe extern "C" {
+    fn flock(fd: i32, operation: i32) -> i32;
+    fn kill(pid: i32, sig: i32) -> i32;
+    fn signal(signum: i32, handler: usize) -> usize;
+}
+
+extern "C" fn on_activate_signal(_: i32) {
+    ACTIVATE_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+extern "C" fn on_terminate_signal(sig: i32) {
+    TERMINATE_SIGNAL.store(sig, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn install_signal_handlers() {
+    unsafe {
+        signal(SIGUSR1, on_activate_signal as *const () as usize);
+        signal(SIGTERM, on_terminate_signal as *const () as usize);
+        signal(SIGINT, on_terminate_signal as *const () as usize);
+    }
+}
 
 fn harness_pid_path() -> PathBuf {
     data_dir().join("harness.pid")
+}
+
+fn proc_is_harness(pid: u32) -> bool {
+    if pid <= 1 {
+        return false;
+    }
+    std::fs::read(format!("/proc/{pid}/cmdline"))
+        .map(|bytes| String::from_utf8_lossy(&bytes).contains("harness-tauri"))
+        .unwrap_or(false)
+}
+
+fn cleanup_pid_file() {
+    let _ = std::fs::remove_file(harness_pid_path());
+}
+
+/// Try to become the single instance. On failure, activate the running one
+/// (unless this launch is `--hidden`, e.g. autostart) and return `false`.
+fn acquire_single_instance(start_hidden: bool) -> bool {
+    let pid_path = harness_pid_path();
+    if let Some(parent) = pid_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut file = match OpenOptions::new().read(true).write(true).create(true).open(&pid_path) {
+        Ok(file) => file,
+        Err(error) => {
+            eprintln!("HARNESS-S: не открыт {}: {error}", pid_path.display());
+            return false;
+        }
+    };
+    let locked = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) } == 0;
+    if locked {
+        let _ = file.set_len(0);
+        let _ = file.seek(SeekFrom::Start(0));
+        let _ = write!(file, "{}", std::process::id());
+        let _ = file.flush();
+        if let Ok(mut guard) = INSTANCE_LOCK.lock() {
+            *guard = Some(file);
+        }
+        return true;
+    }
+    if !start_hidden {
+        let mut text = String::new();
+        for _ in 0..20 {
+            text.clear();
+            let _ = file.seek(SeekFrom::Start(0));
+            if file.read_to_string(&mut text).is_ok()
+                && let Ok(pid) = text.trim().parse::<u32>()
+                && pid > 1
+            {
+                unsafe { kill(pid as i32, SIGUSR1) };
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    }
+    false
+}
+
+fn spawn_signal_watcher(app: tauri::AppHandle) {
+    std::thread::spawn(move || loop {
+        let sig = TERMINATE_SIGNAL.load(std::sync::atomic::Ordering::SeqCst);
+        if sig != 0 {
+            cleanup_pid_file();
+            std::process::exit(128 + sig);
+        }
+        if ACTIVATE_REQUESTED.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            show_main_window(&app);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    });
 }
 
 fn show_main_window(app: &tauri::AppHandle) {
@@ -2336,36 +2440,48 @@ fn show_main_window(app: &tauri::AppHandle) {
 #[tauri::command]
 fn quit_app(app: tauri::AppHandle) {
     QUITTING.store(true, std::sync::atomic::Ordering::SeqCst);
-    let _ = std::fs::remove_file(harness_pid_path());
+    cleanup_pid_file();
     app.exit(0);
 }
 
 fn quit_existing_instance() {
     let pid_path = harness_pid_path();
-    let Ok(text) = std::fs::read_to_string(&pid_path) else {
-        eprintln!("HARNESS-S не запущен (нет {})", pid_path.display());
+    let Ok(mut file) = OpenOptions::new().read(true).write(true).open(&pid_path) else {
         return;
     };
-    let Ok(pid) = text.trim().parse::<u32>() else {
-        eprintln!("HARNESS-S: некорректный pid в {}", pid_path.display());
-        return;
-    };
-    if pid <= 1 || pid == std::process::id() {
-        eprintln!("HARNESS-S: некорректный pid {pid}");
-        return;
-    }
-    let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-    let cmdline = String::from_utf8_lossy(&cmdline);
-    if !cmdline.contains("harness-tauri") {
+    // If nobody holds the lock, there is no running instance: clean the stale file silently.
+    if unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) } == 0 {
         let _ = std::fs::remove_file(&pid_path);
-        eprintln!("HARNESS-S не запущен (pid {pid} не harness-tauri; устаревший pid-файл удалён)");
         return;
     }
-    let _ = std::process::Command::new("kill")
-        .args(["-TERM", &pid.to_string()])
-        .status();
-    let _ = std::fs::remove_file(&pid_path);
-    println!("HARNESS-S: отправлен SIGTERM процессу {pid}");
+    let mut text = String::new();
+    let mut pid = None;
+    for _ in 0..20 {
+        text.clear();
+        let _ = file.seek(SeekFrom::Start(0));
+        if file.read_to_string(&mut text).is_ok()
+            && let Ok(value) = text.trim().parse::<u32>()
+            && value > 1
+        {
+            pid = Some(value);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let Some(pid) = pid else { return };
+    if pid == std::process::id() || !proc_is_harness(pid) {
+        return;
+    }
+    unsafe { kill(pid as i32, SIGTERM) };
+    for _ in 0..50 {
+        if !Path::new(&format!("/proc/{pid}")).exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    if !Path::new(&format!("/proc/{pid}")).exists() {
+        let _ = std::fs::remove_file(&pid_path);
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -2382,17 +2498,24 @@ pub fn run() {
         );
         return;
     }
+    if let Some(unknown) = args.iter().find(|arg| !matches!(arg.as_str(), "--hidden" | "--quit")) {
+        eprintln!("HARNESS-S: неизвестный параметр {unknown}; см. harness-tauri --help");
+        std::process::exit(2);
+    }
     if args.iter().any(|arg| arg == "--quit") {
         quit_existing_instance();
         return;
     }
     let start_hidden = args.iter().any(|arg| arg == "--hidden");
+    install_signal_handlers();
+    if !acquire_single_instance(start_hidden) {
+        return;
+    }
     let state = AppState::new();
     platform::current().configure(&state.data_dir);
     let _ = std::fs::create_dir_all(&state.data_dir);
-    let _ = std::fs::write(state.data_dir.join("harness.pid"), std::process::id().to_string());
     let scheduler_runtime = SchedulerRuntime::from_state(&state);
-    tauri::Builder::default()
+    let result = tauri::Builder::default()
         .manage(state)
         .setup(move |app| {
             let runtime = scheduler_runtime.clone();
@@ -2415,6 +2538,7 @@ pub fn run() {
                 })
                 .build(app)?;
             app.manage(tray);
+            spawn_signal_watcher(app.handle().clone());
             if start_hidden {
                 if let Some(window) = app.get_webview_window("main") {
                     let _ = window.hide();
@@ -2465,8 +2589,9 @@ pub fn run() {
             image_preview,
             quit_app,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .run(tauri::generate_context!());
+    cleanup_pid_file();
+    result.expect("error while running tauri application");
 }
 
 #[cfg(test)]
