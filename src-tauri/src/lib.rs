@@ -2370,11 +2370,23 @@ fn quit_existing_instance() {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    if std::env::args().any(|arg| arg == "--quit") {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|arg| arg == "--version" || arg == "-V") {
+        println!("HARNESS-S {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+        println!(
+            "HARNESS-S {}\nИспользование: harness-tauri [--hidden] [--quit] [--version]",
+            env!("CARGO_PKG_VERSION")
+        );
+        return;
+    }
+    if args.iter().any(|arg| arg == "--quit") {
         quit_existing_instance();
         return;
     }
-    let start_hidden = std::env::args().any(|arg| arg == "--hidden");
+    let start_hidden = args.iter().any(|arg| arg == "--hidden");
     let state = AppState::new();
     platform::current().configure(&state.data_dir);
     let _ = std::fs::create_dir_all(&state.data_dir);
