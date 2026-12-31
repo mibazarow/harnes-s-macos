@@ -2735,11 +2735,15 @@ pub fn search_index_with(
         DEFAULT_TIMEOUT_MS.max(3_000),
     )?;
     if !out.ok {
-        let detail = if out.stderr.trim().is_empty() { out.stdout } else { out.stderr };
-        return fail(format!(
-            "plocate завершился с ошибкой: {}",
-            truncate_chars(detail.trim(), 400)
-        ));
+        // plocate exits 1 with no output when nothing matched; that is not an error.
+        let no_matches = out.code == Some(1) && out.stdout.trim().is_empty() && out.stderr.trim().is_empty();
+        if !no_matches {
+            let detail = if out.stderr.trim().is_empty() { out.stdout } else { out.stderr };
+            return fail(format!(
+                "plocate завершился с ошибкой: {}",
+                truncate_chars(detail.trim(), 400)
+            ));
+        }
     }
     let home_string = home.to_string_lossy().trim_end_matches('/').to_string();
     let scope_abs = if scope_normalized.starts_with('/') {

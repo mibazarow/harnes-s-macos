@@ -96,6 +96,27 @@ fn plocate_scope_filters_home() {
 
     let network = platform::linux::search_index_with("target", "network", 5, &fixture, &home);
     assert!(network.is_err());
+
+    // plocate rc=1 with no output means "no matches", not an error.
+    let empty_fixture = dir.path().join("empty-plocate");
+    fs::write(&empty_fixture, "#!/bin/sh\nexit 1\n").unwrap();
+    let mut perms = fs::metadata(&empty_fixture).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&empty_fixture, perms).unwrap();
+    let empty_result = platform::linux::search_index_with("definitely-absent-name", "home", 10, &empty_fixture, &home)
+        .expect("empty plocate result must not be an error");
+    assert!(empty_result.contains("Ничего не найдено"), "{empty_result}");
+
+    // A real failure (non-empty stderr / non-1 exit code) stays a visible error.
+    let broken_fixture = dir.path().join("broken-plocate");
+    fs::write(&broken_fixture, "#!/bin/sh\necho 'boom' >&2\nexit 2\n").unwrap();
+    let mut perms = fs::metadata(&broken_fixture).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&broken_fixture, perms).unwrap();
+    let broken = platform::linux::search_index_with("target", "home", 10, &broken_fixture, &home);
+    let broken_error = broken.expect_err("real plocate error must stay an error").0;
+    assert!(broken_error.contains("plocate завершился с ошибкой"), "{broken_error}");
+    assert!(broken_error.contains("boom"), "{broken_error}");
 }
 
 #[test]
