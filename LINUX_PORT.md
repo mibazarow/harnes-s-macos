@@ -1130,13 +1130,13 @@ cargo test --release           # 90 тестов в tests/*.rs + 2 юнит-те
 - **`MAX_STEPS`**: во всех трёх петлях агента включён предохранитель `Some(MAX_STEPS)` (300 шагов).
 - **`screenshot`**: полный снимок с несколькими мониторами уменьшается до логического размера экрана (PNG вместо ~20 МБ становится в разы меньше); `clip`/`ocr hit` пересчитываются автоматически.
 - **`/tmp`**: `harness-tauri.pid` и `harness-start.log` удалены; код их не создаёт.
-- **Живые тесты**: 9 тестов `tests/platform_linux_test.rs` остаются `#[ignore]`; полный прогон:
+- **Живые тесты**: 10 тестов `tests/platform_linux_test.rs` остаются `#[ignore]`; полный прогон:
   `cargo test --release --test platform_linux_test -- --ignored --test-threads=1`.
 - **`mouse position`**: такого действия нет ни в схеме, ни в Swift-версии (есть только `move/click/double_click/right_click/drag/scroll`) — не добавлялось.
 - **`windows list`**: честный отказ под Cinnamon Wayland остаётся; `permissions()` и блок среды это повторяют.
 
 ### Проверка
-- `cargo test --release` — 53 юнит-теста + 98 интеграционных (включая 4 теста единственного экземпляра), 0 упавших; 9 живых `#[ignore]`-тестов зелёные отдельным прогоном с `--test-threads=1`.
+- `cargo test --release` — 53 юнит-теста + 98 интеграционных (включая 4 теста единственного экземпляра), 0 упавших; 10 живых `#[ignore]`-тестов зелёные отдельным прогоном с `--test-threads=1`.
 - `pnpm tauri build` — release-deb `HARNES-S_2.11.3_amd64.deb`.
 - Живой прогон единственного экземпляра: второй запуск выходит за <2 с, `pgrep -c -x harness-tauri` = 1, `--quit` гасит процесс и удаляет pid-файл.
 - Не пушить и не делать GitHub release без слова Михи.
