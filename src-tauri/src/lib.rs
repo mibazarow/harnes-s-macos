@@ -28,6 +28,7 @@ use std::sync::Arc;
 use scheduler::SchedulerService;
 use storage::repo::{MemoryInput, Message, NewMessage, Provider, ScheduleOccurrence, SubagentTask, Task};
 use storage::{data_dir, database_path, now_iso8601, Storage, StorageStatus};
+use tauri::Manager;
 use style::StyleProfile;
 use tools::ToolRegistry;
 
@@ -2318,19 +2319,101 @@ impl ProviderExt for Provider {
     }
 }
 
+static QUITTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn show_main_window(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+#[tauri::command]
+fn quit_app(app: tauri::AppHandle) {
+    QUITTING.store(true, std::sync::atomic::Ordering::SeqCst);
+    let _ = std::fs::remove_file(data_dir().join("harness.pid"));
+    app.exit(0);
+}
+
+fn quit_existing_instance() {
+    let dir = data_dir();
+    let pid_path = dir.join("harness.pid");
+    let Ok(text) = std::fs::read_to_string(&pid_path) else {
+        eprintln!("HARNESS-S не запущен (нет {})", pid_path.display());
+        return;
+    };
+    let Ok(pid) = text.trim().parse::<u32>() else {
+        eprintln!("HARNESS-S: некорректный pid в {}", pid_path.display());
+        return;
+    };
+    if pid <= 1 || pid == std::process::id() {
+        eprintln!("HARNESS-S: некорректный pid {pid}");
+        return;
+    }
+    let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+    let cmdline = String::from_utf8_lossy(&cmdline);
+    if !cmdline.contains("harness-tauri") {
+        let _ = std::fs::remove_file(&pid_path);
+        eprintln!("HARNESS-S не запущен (pid {pid} не harness-tauri; устаревший pid-файл удалён)");
+        return;
+    }
+    let _ = std::process::Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status();
+    let _ = std::fs::remove_file(&pid_path);
+    println!("HARNESS-S: отправлен SIGTERM процессу {pid}");
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    if std::env::args().any(|arg| arg == "--quit") {
+        quit_existing_instance();
+        return;
+    }
+    let start_hidden = std::env::args().any(|arg| arg == "--hidden");
     let state = AppState::new();
     platform::current().configure(&state.data_dir);
+    let _ = std::fs::create_dir_all(&state.data_dir);
+    let _ = std::fs::write(state.data_dir.join("harness.pid"), std::process::id().to_string());
     let scheduler_runtime = SchedulerRuntime::from_state(&state);
     tauri::Builder::default()
         .manage(state)
-        .setup(move |_app| {
+        .setup(move |app| {
             let runtime = scheduler_runtime.clone();
             tauri::async_runtime::spawn(async move {
                 scheduler_loop(runtime).await;
             });
+            let icon = tauri::image::Image::from_bytes(include_bytes!("../icons/32x32.png"))?;
+            let menu = tauri::menu::Menu::new(app)?;
+            let tray = tauri::tray::TrayIconBuilder::with_id("harness")
+                .icon(icon)
+                .tooltip("HARNESS-S")
+                .menu(&menu)
+                .on_tray_icon_event(|tray, event| {
+                    if let tauri::tray::TrayIconEvent::Click { button, button_state, .. } = event
+                        && button_state == tauri::tray::MouseButtonState::Up
+                        && matches!(button, tauri::tray::MouseButton::Left | tauri::tray::MouseButton::Middle)
+                    {
+                        show_main_window(tray.app_handle());
+                    }
+                })
+                .build(app)?;
+            app.manage(tray);
+            if start_hidden {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.hide();
+                }
+            }
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() == "main" && !QUITTING.load(std::sync::atomic::Ordering::SeqCst) {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             storage_status,
@@ -2365,6 +2448,7 @@ pub fn run() {
             open_path,
             inspect_attachment,
             image_preview,
+            quit_app,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -2115,6 +2115,7 @@ function wire(): void {
   $("#btn-palette").addEventListener("click", openPalette);
   $("#btn-plan").addEventListener("click", togglePlan);
   $("#btn-search").addEventListener("click", openSearch);
+  $("#btn-quit").addEventListener("click", () => void invoke("quit_app"));
   $("#settings-close").addEventListener("click", closeSettings);
   settingsOverlay.addEventListener("click", (event) => { if (event.target === settingsOverlay) closeSettings(); });
   $("#memory-close").addEventListener("click", () => memoryOverlay.classList.add("hidden"));
