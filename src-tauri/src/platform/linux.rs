@@ -1540,6 +1540,32 @@ fn process_captured_image(args: &Value, path: &Path) -> PlatformResult<()> {
     Ok(())
 }
 
+/// Full-screen captures come back at the compositor's legacy buffer scale
+/// (2x on this rig), which makes multi-monitor PNGs 20+ MB. Downscale the
+/// full frame to the logical desktop size; clip/OCR coordinate mapping works
+/// unchanged because it derives its factor from image size and logical bbox.
+fn downscale_full_screenshot(path: &Path) -> PlatformResult<()> {
+    let Ok(state) = get_display_state() else { return Ok(()); };
+    let (_, _, bbox_w, bbox_h) = logical_bbox(&state);
+    let (width, height) = image::image_dimensions(path)
+        .map_err(|error| err(format!("не открыт снимок {}: {error}", path.display())))?;
+    if width == 0 || height == 0 {
+        return Ok(());
+    }
+    let factor = (width as f64 / bbox_w).max(height as f64 / bbox_h);
+    if factor <= 1.05 {
+        return Ok(());
+    }
+    let target_w = (width as f64 / factor).round().max(1.0) as u32;
+    let target_h = (height as f64 / factor).round().max(1.0) as u32;
+    let image = image::open(path).map_err(|error| err(format!("не открыт снимок {}: {error}", path.display())))?;
+    image
+        .resize(target_w, target_h, image::imageops::FilterType::Lanczos3)
+        .save(path)
+        .map_err(|error| err(format!("не сохранён снимок {}: {error}", path.display())))?;
+    Ok(())
+}
+
 fn screenshot_impl(args: &Value) -> PlatformResult<String> {
     if arg_str(args, "window").is_some() && args.get("window_id").and_then(Value::as_u64).is_none() {
         return fail(
@@ -1572,6 +1598,7 @@ fn screenshot_impl(args: &Value) -> PlatformResult<String> {
                 capture_window(&frame_path, id)?;
             } else {
                 capture_full(&frame_path)?;
+                downscale_full_screenshot(&frame_path)?;
             }
             process_captured_image(args, &frame_path)?;
             paths.push(frame_path.display().to_string());
@@ -1590,6 +1617,7 @@ fn screenshot_impl(args: &Value) -> PlatformResult<String> {
         capture_window(&path, id)?;
     } else {
         capture_full(&path)?;
+        downscale_full_screenshot(&path)?;
     }
     process_captured_image(args, &path)?;
     Ok(path.display().to_string())
