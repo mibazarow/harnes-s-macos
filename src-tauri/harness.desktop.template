@@ -1,0 +1,10 @@
+[Desktop Entry]
+Categories=Utility;Development;
+Comment={{comment}}
+Exec={{exec}}{{exec_arg}}
+StartupWMClass=harness-tauri
+Icon={{icon}}
+Name={{name}}
+Keywords=harness;agent;assistant;
+Terminal=false
+Type=Application
