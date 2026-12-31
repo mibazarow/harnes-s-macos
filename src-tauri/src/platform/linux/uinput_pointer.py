@@ -25,17 +25,15 @@ def io(base, nr):
 
 UI_SET_EVBIT = iow("U", 100, 4)
 UI_SET_KEYBIT = iow("U", 101, 4)
-UI_SET_RELBIT = iow("U", 102, 4)
 UI_SET_ABSBIT = iow("U", 103, 4)
 UI_DEV_CREATE = io("U", 1)
 UI_DEV_DESTROY = io("U", 2)
 UI_DEV_SETUP = iow("U", 3, 92)
 UI_ABS_SETUP = iow("U", 4, 28)
 
-EV_SYN, EV_KEY, EV_REL, EV_ABS = 0, 1, 2, 3
+EV_SYN, EV_KEY, EV_ABS = 0, 1, 3
 SYN_REPORT = 0
 ABS_X, ABS_Y = 0, 1
-REL_HWHEEL, REL_WHEEL = 6, 8
 BTN_LEFT, BTN_RIGHT = 0x110, 0x111
 ABS_MAX = 32767
 
@@ -126,13 +124,6 @@ class Pointer:
         self._emit(EV_KEY, code, 1 if down else 0)
         self._sync()
 
-    def scroll(self, dx, dy):
-        if dx:
-            self._emit(EV_REL, REL_HWHEEL, int(dx))
-        if dy:
-            self._emit(EV_REL, REL_WHEEL, int(dy))
-        self._sync()
-
     def close(self):
         try:
             self._ioctl(UI_DEV_DESTROY, 0)
@@ -144,7 +135,7 @@ def main():
     args = sys.argv[1:]
     if len(args) < 5:
         sys.stderr.write(
-            "использование: uinput_pointer.py <min_x> <min_y> <width> <height> <move|click|double_click|drag|scroll> ...\n"
+            "использование: uinput_pointer.py <min_x> <min_y> <width> <height> <move|click|double_click|drag> ...\n"
         )
         return 2
     min_x, min_y, width, height = (float(value) for value in args[:4])
@@ -181,9 +172,6 @@ def main():
                 pointer.move(x1 + (x2 - x1) * step / steps, y1 + (y2 - y1) * step / steps)
                 time.sleep(0.02)
             pointer.button(BTN_LEFT, False)
-        elif action == "scroll" and len(command) >= 3:
-            pointer.scroll(int(float(command[1])), int(float(command[2])))
-            time.sleep(0.05)
         else:
             sys.stderr.write(f"uinput_pointer: непонятная команда {' '.join(command)}\n")
             return 2

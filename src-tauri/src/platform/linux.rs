@@ -85,6 +85,13 @@ struct RunOutcome {
     stderr: String,
 }
 
+impl RunOutcome {
+    /// Best human-readable error text: stderr when present, stdout otherwise.
+    fn detail(&self) -> &str {
+        if self.stderr.is_empty() { &self.stdout } else { &self.stderr }
+    }
+}
+
 fn run_command_env(
     program: &str,
     args: &[&str],
@@ -696,7 +703,7 @@ fn get_display_state() -> PlatformResult<DisplayState> {
     if !out.ok {
         return fail(format!(
             "Cinnamon DisplayConfig недоступен (нужна сессия Cinnamon Wayland): {}",
-            truncate_chars(if out.stderr.is_empty() { &out.stdout } else { &out.stderr }, 400)
+            truncate_chars(out.detail(), 400)
         ));
     }
     let root: Value = serde_json::from_str(&out.stdout)
@@ -852,7 +859,7 @@ fn apply_logicals(
     if !out.ok {
         return fail(format!(
             "ApplyMonitorsConfig отклонён Cinnamon: {}",
-            truncate_chars(if out.stderr.is_empty() { &out.stdout } else { &out.stderr }, 600)
+            truncate_chars(out.detail(), 600)
         ));
     }
     save_last_layout(state, logicals)?;
@@ -962,10 +969,8 @@ fn load_last_layout() -> PlatformResult<Vec<LogicalMonitor>> {
     Ok(logicals)
 }
 
-fn display_apply_confirm() -> u32 {
-    // 2 = persistent (Mutter/Cinnamon DisplayConfig method enum)
-    2
-}
+/// DisplayConfig method: 2 = persistent (Mutter/Cinnamon enum).
+const DISPLAY_PERSISTENT_METHOD: u32 = 2;
 
 fn display_tool(action: &str, args: &Value) -> PlatformResult<String> {
     let action = action.to_lowercase();
@@ -990,14 +995,12 @@ fn display_tool(action: &str, args: &Value) -> PlatformResult<String> {
                 };
                 let resolutions: Vec<String> = {
                     let mut seen = Vec::new();
-                    for mode in &state
-                        .monitor(&view.connector)
-                        .map(|m| m.modes.clone())
-                        .unwrap_or_default()
-                    {
-                        let label = format!("{}x{}", mode.width, mode.height);
-                        if !seen.contains(&label) {
-                            seen.push(label);
+                    if let Some(monitor) = state.monitor(&view.connector) {
+                        for mode in &monitor.modes {
+                            let label = format!("{}x{}", mode.width, mode.height);
+                            if !seen.contains(&label) {
+                                seen.push(label);
+                            }
                         }
                     }
                     seen
@@ -1045,7 +1048,7 @@ fn display_tool(action: &str, args: &Value) -> PlatformResult<String> {
             let monitor = state
                 .monitor(&view.connector)
                 .ok_or_else(|| err(format!("монитор {} не найден в состоянии", view.connector)))?;
-            let mut candidates: Vec<(String, f64)> = monitor
+            let candidates: Vec<(String, f64)> = monitor
                 .modes
                 .iter()
                 .filter(|mode| mode.width == width && mode.height == height)
@@ -1065,8 +1068,8 @@ fn display_tool(action: &str, args: &Value) -> PlatformResult<String> {
                     truncate_chars(&available.join(", "), 600)
                 ));
             }
-            let chosen = if let Some(refresh) = wanted_refresh {
-                candidates
+            let chosen = match wanted_refresh {
+                Some(refresh) => candidates
                     .iter()
                     .min_by(|a, b| {
                         (a.1 - refresh)
@@ -1074,16 +1077,13 @@ fn display_tool(action: &str, args: &Value) -> PlatformResult<String> {
                             .partial_cmp(&(b.1 - refresh).abs())
                             .unwrap_or(std::cmp::Ordering::Equal)
                     })
-                    .cloned()
-                    .unwrap()
-            } else {
-                candidates
+                    .cloned(),
+                None => candidates
                     .iter()
                     .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
-                    .cloned()
-                    .unwrap()
-            };
-            candidates.clear();
+                    .cloned(),
+            }
+            .ok_or_else(|| err(format!("режим {width}x{height} недоступен для {}", view.connector)))?;
             for lm in &mut state.logicals {
                 for monitor_ref in &mut lm.monitors {
                     if monitor_ref.connector == view.connector {
@@ -1096,17 +1096,7 @@ fn display_tool(action: &str, args: &Value) -> PlatformResult<String> {
                     }
                 }
             }
-            if let Some(scale) = arg_f64(args, "scale") {
-                if lm_scale_after(&state, &view.connector) != Some(scale) {
-                    // ensure scale applied even if connector wasn't found above
-                    for lm in &mut state.logicals {
-                        if lm.monitors.iter().any(|m| m.connector == view.connector) {
-                            lm.scale = scale;
-                        }
-                    }
-                }
-            }
-            apply_logicals(&state, &state.logicals, display_apply_confirm(), 5_000)?;
+            apply_logicals(&state, &state.logicals, DISPLAY_PERSISTENT_METHOD, 5_000)?;
             Ok(format!(
                 "Режим {} установлен: {} ({:.2} Гц), масштаб {}",
                 view.connector, chosen.0, chosen.1, lm_scale_after(&state, &view.connector).unwrap_or(view.scale)
@@ -1133,7 +1123,7 @@ fn display_tool(action: &str, args: &Value) -> PlatformResult<String> {
                     }
                 }
             }
-            apply_logicals(&state, &state.logicals, display_apply_confirm(), 5_000)?;
+            apply_logicals(&state, &state.logicals, DISPLAY_PERSISTENT_METHOD, 5_000)?;
             Ok(format!("Раскладка обновлена: {} -> ({x}, {y})", view.connector))
         }
         "rotate" => {
@@ -1161,7 +1151,7 @@ fn display_tool(action: &str, args: &Value) -> PlatformResult<String> {
                     lm.transform = transform;
                 }
             }
-            apply_logicals(&state, &state.logicals, display_apply_confirm(), 5_000)?;
+            apply_logicals(&state, &state.logicals, DISPLAY_PERSISTENT_METHOD, 5_000)?;
             Ok(format!("Поворот {} установлен: {degrees}°", view.connector))
         }
         "mirror" => {
@@ -1211,7 +1201,7 @@ fn display_tool(action: &str, args: &Value) -> PlatformResult<String> {
                     return fail("мастер-монитор не найден в раскладке");
                 };
                 master_lm.monitors.push(target_ref_master);
-                apply_logicals(&state, &state.logicals, display_apply_confirm(), 5_000)?;
+                apply_logicals(&state, &state.logicals, DISPLAY_PERSISTENT_METHOD, 5_000)?;
                 Ok(format!("Зеркало включено: {} = {}", target.connector, master_connector))
             } else {
                 let is_mirrored = state
@@ -1255,7 +1245,7 @@ fn display_tool(action: &str, args: &Value) -> PlatformResult<String> {
                     monitors: vec![monitor_ref],
                 };
                 state.logicals.push(new_lm);
-                apply_logicals(&state, &state.logicals, display_apply_confirm(), 5_000)?;
+                apply_logicals(&state, &state.logicals, DISPLAY_PERSISTENT_METHOD, 5_000)?;
                 Ok(format!("Зеркало выключено: {} вынесен справа от {}", target.connector, master_connector))
             }
         }
@@ -1284,7 +1274,7 @@ fn display_tool(action: &str, args: &Value) -> PlatformResult<String> {
                     missing.join("; ")
                 ));
             }
-            apply_logicals(&state, &saved, display_apply_confirm(), 5_000)?;
+            apply_logicals(&state, &saved, DISPLAY_PERSISTENT_METHOD, 5_000)?;
             Ok("Последняя сохранённая раскладка восстановлена.".into())
         }
         other => fail(format!(
@@ -1412,7 +1402,7 @@ fn capture_full(path: &Path) -> PlatformResult<()> {
         }
         return fail(format!(
             "cinnamon-screenshot не снял экран: {}",
-            truncate_chars(if out.stderr.is_empty() { &out.stdout } else { &out.stderr }, 300)
+            truncate_chars(out.detail(), 300)
         ));
     }
     fail("снимок экрана недоступен: нет org.cinnamon.Screenshot и cinnamon-screenshot")
@@ -1449,7 +1439,7 @@ fn capture_window(path: &Path, window_id: u64) -> PlatformResult<()> {
         fail(format!(
             "ScreenshotWindowById({window_id}) не сработал: {}",
             truncate_chars(
-                if out.stderr.is_empty() { &out.stdout } else { &out.stderr },
+                out.detail(),
                 400
             )
         ))
@@ -1721,6 +1711,16 @@ fn ocr_impl(args: &Value) -> PlatformResult<String> {
 /// Run `wl-copy` with data on stdin. wl-copy can either exit quickly (daemonized
 /// owner) or stay alive holding the selection; in both cases success is confirmed
 /// by the clipboard announcing its types, without waiting for the daemon to exit.
+fn limit_clipboard_output(text: String) -> String {
+    const LIMIT: usize = 200_000;
+    if text.len() <= LIMIT {
+        return text;
+    }
+    let mut cut = String::from_utf8_lossy(&text.as_bytes()[..LIMIT]).into_owned();
+    cut.push_str("\n[обрезано: буфер больше 200 КБ]");
+    cut
+}
+
 fn wl_copy_apply(args: &[&str], input: Option<&[u8]>, expect_types: bool) -> PlatformResult<()> {
     let mut child = Command::new("wl-copy")
         .args(args)
@@ -1793,16 +1793,10 @@ fn clipboard_impl(action: &str, text: Option<&str>) -> PlatformResult<String> {
                 if !out.ok {
                     return fail(format!(
                         "wl-paste не прочитал буфер: {}",
-                        truncate_chars(if out.stderr.is_empty() { &out.stdout } else { &out.stderr }, 300)
+                        truncate_chars(out.detail(), 300)
                     ));
                 }
-                let bytes = out.stdout.as_bytes();
-                if bytes.len() > 200_000 {
-                    let mut cut = String::from_utf8_lossy(&bytes[..200_000]).into_owned();
-                    cut.push_str("\n[обрезано: буфер больше 200 КБ]");
-                    return Ok(cut);
-                }
-                Ok(out.stdout)
+                Ok(limit_clipboard_output(out.stdout))
             }
             "write" => {
                 let text = text.ok_or_else(|| err("clipboard write: text обязателен"))?;
@@ -1833,13 +1827,7 @@ fn clipboard_impl(action: &str, text: Option<&str>) -> PlatformResult<String> {
                 if !out.ok {
                     return fail(format!("xclip не прочитал буфер: {}", truncate_chars(&out.stderr, 300)));
                 }
-                let bytes = out.stdout.as_bytes();
-                if bytes.len() > 200_000 {
-                    let mut cut = String::from_utf8_lossy(&bytes[..200_000]).into_owned();
-                    cut.push_str("\n[обрезано: буфер больше 200 КБ]");
-                    return Ok(cut);
-                }
-                Ok(out.stdout)
+                Ok(limit_clipboard_output(out.stdout))
             }
             "write" => {
                 let text = text.ok_or_else(|| err("clipboard write: text обязателен"))?;
@@ -1874,18 +1862,21 @@ fn clipboard_impl(action: &str, text: Option<&str>) -> PlatformResult<String> {
 // AT-SPI helper
 // ---------------------------------------------------------------------------
 
-fn atspi_script_path() -> PlatformResult<PathBuf> {
+fn embedded_helper_path(file_name: &str, wanted: &str) -> PlatformResult<PathBuf> {
     let dir = data_dir().join("bin");
     fs::create_dir_all(&dir)
         .map_err(|error| err(format!("не создана папка {}: {error}", dir.display())))?;
-    let path = dir.join("atspi_helper.py");
-    let wanted = include_str!("linux/atspi_helper.py");
+    let path = dir.join(file_name);
     let current = fs::read_to_string(&path).unwrap_or_default();
     if current != wanted {
         fs::write(&path, wanted)
             .map_err(|error| err(format!("не записан {}: {error}", path.display())))?;
     }
     Ok(path)
+}
+
+fn atspi_script_path() -> PlatformResult<PathBuf> {
+    embedded_helper_path("atspi_helper.py", include_str!("linux/atspi_helper.py"))
 }
 
 fn atspi_run(args: &[String], timeout_ms: u64) -> PlatformResult<String> {
@@ -2252,17 +2243,7 @@ fn xdotool_run(args: &[&str], timeout_ms: u64) -> PlatformResult<String> {
 }
 
 fn pointer_helper_path() -> PlatformResult<PathBuf> {
-    let dir = data_dir().join("bin");
-    fs::create_dir_all(&dir)
-        .map_err(|error| err(format!("не создана папка {}: {error}", dir.display())))?;
-    let path = dir.join("uinput_pointer.py");
-    let wanted = include_str!("linux/uinput_pointer.py");
-    let current = fs::read_to_string(&path).unwrap_or_default();
-    if current != wanted {
-        fs::write(&path, wanted)
-            .map_err(|error| err(format!("не записан {}: {error}", path.display())))?;
-    }
-    Ok(path)
+    embedded_helper_path("uinput_pointer.py", include_str!("linux/uinput_pointer.py"))
 }
 
 /// Inject absolute pointer events through a temporary /dev/uinput EV_ABS device.
@@ -2872,7 +2853,7 @@ fn autostart_tool(action: &str, args: &Value) -> PlatformResult<String> {
                     if !out.ok {
                         return fail(format!(
                             "desktop-file-validate: {}",
-                            truncate_chars(if out.stderr.is_empty() { &out.stdout } else { &out.stderr }, 300)
+                            truncate_chars(out.detail(), 300)
                         ));
                     }
                 }
@@ -3340,7 +3321,7 @@ fn power_tool(action: &str, args: &Value) -> PlatformResult<String> {
             if !out.ok {
                 return fail(format!(
                     "playerctl {command}: {}",
-                    truncate_chars(if out.stderr.is_empty() { &out.stdout } else { &out.stderr }, 300)
+                    truncate_chars(out.detail(), 300)
                 ));
             }
             Ok(if out.stdout.trim().is_empty() {
@@ -3588,7 +3569,7 @@ fn network_tool(action: &str, args: &Value) -> PlatformResult<String> {
                 fail(format!(
                     "{host} не отвечает: {}",
                     truncate_chars(
-                        if out.stderr.is_empty() { &out.stdout } else { &out.stderr }.trim(),
+                        out.detail().trim(),
                         400
                     )
                 ))
@@ -3649,7 +3630,7 @@ fn network_tool(action: &str, args: &Value) -> PlatformResult<String> {
             let out = run_command("curl", &refs, 18_000)?;
             if !out.ok {
                 // Never echo the header value.
-                let detail = if out.stderr.is_empty() { &out.stdout } else { &out.stderr };
+                let detail = out.detail();
                 let safe = match arg_str(args, "_secret_header_value") {
                     Some(secret) => detail.replace(secret, "***"),
                     None => detail.to_string(),
@@ -3706,7 +3687,7 @@ fn network_tool(action: &str, args: &Value) -> PlatformResult<String> {
             if !out.ok {
                 return fail(format!(
                     "nmcli wifi list: {}",
-                    truncate_chars(if out.stderr.is_empty() { &out.stdout } else { &out.stderr }, 400)
+                    truncate_chars(out.detail(), 400)
                 ));
             }
             let mut lines: Vec<String> = Vec::new();
@@ -3761,7 +3742,7 @@ fn network_tool(action: &str, args: &Value) -> PlatformResult<String> {
             if !out.ok {
                 return fail(format!(
                     "avahi-browse: {}",
-                    truncate_chars(if out.stderr.is_empty() { &out.stdout } else { &out.stderr }, 300)
+                    truncate_chars(out.detail(), 300)
                 ));
             }
             let mut lines = Vec::new();

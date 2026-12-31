@@ -103,6 +103,7 @@ impl PlatformOps for UnimplementedPlatformOps {
     fn system_report(&self) -> PlatformResult<String> { unavailable("system_report") }
 }
 
+#[cfg(not(target_os = "linux"))]
 static PORTABLE: UnimplementedPlatformOps = UnimplementedPlatformOps;
 
 #[cfg(target_os = "linux")]

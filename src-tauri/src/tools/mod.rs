@@ -161,6 +161,46 @@ pub struct ToolRegistry {
     pub disabled_tools: HashSet<String>,
 }
 
+/// Resolve `network http` `secret_alias` into an internal header value without
+/// exposing it to the call journal or error text. Returns args to pass onward.
+fn resolve_http_secret(storage: &Storage, action: &str, args: &Value) -> Result<Value, String> {
+    let mut effective = args.clone();
+    if action != "http" {
+        return Ok(effective);
+    }
+    let Some(alias) = args.get("secret_alias").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(effective);
+    };
+    if args.get("confirm").and_then(Value::as_bool) != Some(true) {
+        return Err("network http: secret_alias требует confirm: true".into());
+    }
+    let secret_host = args.get("secret_host").and_then(Value::as_str).map(str::trim)
+        .ok_or("network http: secret_host обязателен при secret_alias")?;
+    let url = args.get("url").and_then(Value::as_str).ok_or("network http: url обязателен")?;
+    let host = url.split_once("://").and_then(|(_, rest)| rest.split('/').next())
+        .map(|authority| authority.rsplit('@').next().unwrap_or(authority))
+        .map(|host_port| {
+            if let Some(rest) = host_port.strip_prefix('[') {
+                rest.split(']').next().unwrap_or("").to_string()
+            } else {
+                host_port.split(':').next().unwrap_or("").to_string()
+            }
+        })
+        .unwrap_or_default();
+    if !host.eq_ignore_ascii_case(secret_host) {
+        return Err(format!(
+            "network http: secret_alias можно отправить только на host «{secret_host}», а url указывает на «{host}»"
+        ));
+    }
+    let secret = storage.get_secret(alias).map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("секрет «{alias}» не найден"))?;
+    let header = args.get("secret_header").and_then(Value::as_str).unwrap_or("Authorization");
+    let prefix = args.get("secret_prefix").and_then(Value::as_str).unwrap_or("");
+    effective["_secret_header_name"] = json!(header);
+    effective["_secret_header_value"] = json!(format!("{prefix}{secret}"));
+    Ok(effective)
+}
+
 impl ToolRegistry {
     pub fn new(workspace: PathBuf, data_dir: PathBuf) -> Self {
         Self {
@@ -1426,38 +1466,7 @@ impl ToolRegistry {
             "display" => platform::current().display(action, args).map_err(|e| e.to_string()),
             "power" => platform::current().power(action, args).map_err(|e| e.to_string()),
             "network" => {
-                let mut effective = args.clone();
-                if action == "http"
-                    && let Some(alias) = args.get("secret_alias").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
-                {
-                    if args.get("confirm").and_then(Value::as_bool) != Some(true) {
-                        return Err("network http: secret_alias требует confirm: true".into());
-                    }
-                    let secret_host = args.get("secret_host").and_then(Value::as_str).map(str::trim)
-                        .ok_or("network http: secret_host обязателен при secret_alias")?;
-                    let url = args.get("url").and_then(Value::as_str).ok_or("network http: url обязателен")?;
-                    let host = url.split_once("://").and_then(|(_, rest)| rest.split('/').next())
-                        .map(|authority| authority.rsplit('@').next().unwrap_or(authority))
-                        .map(|host_port| {
-                            if let Some(rest) = host_port.strip_prefix('[') {
-                                rest.split(']').next().unwrap_or("").to_string()
-                            } else {
-                                host_port.split(':').next().unwrap_or("").to_string()
-                            }
-                        })
-                        .unwrap_or_default();
-                    if !host.eq_ignore_ascii_case(secret_host) {
-                        return Err(format!(
-                            "network http: secret_alias можно отправить только на host «{secret_host}», а url указывает на «{host}»"
-                        ));
-                    }
-                    let secret = storage.get_secret(alias).map_err(|e| e.to_string())?
-                        .ok_or_else(|| format!("секрет «{alias}» не найден"))?;
-                    let header = args.get("secret_header").and_then(Value::as_str).unwrap_or("Authorization");
-                    let prefix = args.get("secret_prefix").and_then(Value::as_str).unwrap_or("");
-                    effective["_secret_header_name"] = json!(header);
-                    effective["_secret_header_value"] = json!(format!("{prefix}{secret}"));
-                }
+                let effective = resolve_http_secret(storage, action, args)?;
                 platform::current().network(action, &effective).map_err(|e| e.to_string())
             }
             "notify" => platform::current().notify_action(action, args).map_err(|e| e.to_string()),

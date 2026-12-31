@@ -30,6 +30,32 @@ pub fn launch_arguments(profile: &Path, port: u16) -> Vec<String> {
     ]
 }
 
+const BROWSER_ENGINE_NAMES: [&str; 5] = [
+    "google-chrome-stable",
+    "google-chrome",
+    "chromium",
+    "chromium-browser",
+    "chrome",
+];
+
+fn browser_candidates(data_dir: &Path) -> Vec<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(path_env) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_env) {
+            for name in BROWSER_ENGINE_NAMES {
+                candidates.push(dir.join(name));
+            }
+        }
+    }
+    for name in BROWSER_ENGINE_NAMES {
+        candidates.push(PathBuf::from("/usr/bin").join(name));
+        candidates.push(PathBuf::from("/usr/local/bin").join(name));
+    }
+    candidates.push(PathBuf::from("/snap/bin/chromium"));
+    candidates.push(data_dir.join("HarnessBrowser.app/Contents/MacOS/Google Chrome for Testing"));
+    candidates
+}
+
 pub fn browser_executable(data_dir: &Path) -> Option<PathBuf> {
     for key in ["HARNESS_BROWSER_BIN", "HARNESS_CHROME_BIN"] {
         if let Ok(value) = std::env::var(key) {
@@ -44,42 +70,16 @@ pub fn browser_executable(data_dir: &Path) -> Option<PathBuf> {
     if std::env::var("HARNESS_BROWSER_DISABLE_SYSTEM").ok().as_deref() == Some("1") {
         return None;
     }
-    const NAMES: [&str; 5] = [
-        "google-chrome-stable",
-        "google-chrome",
-        "chromium",
-        "chromium-browser",
-        "chrome",
-    ];
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(path_env) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path_env) {
-            for name in NAMES {
-                candidates.push(dir.join(name));
-            }
-        }
-    }
-    for name in NAMES {
-        candidates.push(PathBuf::from("/usr/bin").join(name));
-        candidates.push(PathBuf::from("/usr/local/bin").join(name));
-    }
-    candidates.push(PathBuf::from("/snap/bin/chromium"));
-    for path in candidates {
-        if path.is_file() {
-            return Some(path);
-        }
-    }
-    let bundle = data_dir.join("HarnessBrowser.app/Contents/MacOS/Google Chrome for Testing");
-    if bundle.is_file() {
-        return Some(bundle);
-    }
-    None
+    browser_candidates(data_dir)
+        .into_iter()
+        .find(|path| path.is_file())
 }
 
 /// Human-readable list of engine paths checked by `browser_executable`.
 pub fn checked_browser_engines(data_dir: &Path) -> String {
     format!(
-        "PATH (google-chrome-stable, google-chrome, chromium, chromium-browser, chrome), /usr/bin, /usr/local/bin, /snap/bin/chromium, {}",
+        "PATH ({}), /usr/bin, /usr/local/bin, /snap/bin/chromium, {}",
+        BROWSER_ENGINE_NAMES.join(", "),
         data_dir.join("HarnessBrowser.app/Contents/MacOS/Google Chrome for Testing").display()
     )
 }

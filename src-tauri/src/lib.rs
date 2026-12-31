@@ -2321,6 +2321,10 @@ impl ProviderExt for Provider {
 
 static QUITTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+fn harness_pid_path() -> PathBuf {
+    data_dir().join("harness.pid")
+}
+
 fn show_main_window(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
@@ -2332,13 +2336,12 @@ fn show_main_window(app: &tauri::AppHandle) {
 #[tauri::command]
 fn quit_app(app: tauri::AppHandle) {
     QUITTING.store(true, std::sync::atomic::Ordering::SeqCst);
-    let _ = std::fs::remove_file(data_dir().join("harness.pid"));
+    let _ = std::fs::remove_file(harness_pid_path());
     app.exit(0);
 }
 
 fn quit_existing_instance() {
-    let dir = data_dir();
-    let pid_path = dir.join("harness.pid");
+    let pid_path = harness_pid_path();
     let Ok(text) = std::fs::read_to_string(&pid_path) else {
         eprintln!("HARNESS-S не запущен (нет {})", pid_path.display());
         return;
