@@ -2321,6 +2321,7 @@ impl ProviderExt for Provider {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let state = AppState::new();
+    platform::current().configure(&state.data_dir);
     let scheduler_runtime = SchedulerRuntime::from_state(&state);
     tauri::Builder::default()
         .manage(state)

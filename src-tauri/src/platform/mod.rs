@@ -1,11 +1,14 @@
 //! Platform seam (`PlatformOps`) for native "hands".
 //!
-//! Core agent/tools stay platform-independent and only talk to this trait. No OS-specific
-//! code lives in the tree yet: the default implementation is a neutral stub that answers
-//! honestly on every OS. Native backends (Windows, macOS, Linux) are added later as
-//! separate modules selected by `current()`; they will not leak into the core.
+//! Core agent/tools stay platform-independent and only talk to this trait. On Linux
+//! `current()` returns the native Cinnamon/Wayland backend; every other target (and
+//! tests on non-Linux) uses the neutral stub that answers honestly.
 
 use serde_json::Value;
+use std::path::Path;
+
+#[cfg(target_os = "linux")]
+pub mod linux;
 
 #[derive(Debug, Clone)]
 pub struct PlatformError(pub String);
@@ -19,10 +22,11 @@ impl std::error::Error for PlatformError {}
 
 pub type PlatformResult<T> = Result<T, PlatformError>;
 
-/// Every OS capability the agent may ask for. A future Windows implementation maps
-/// these to Win32/UI Automation, clipboard, screen capture, OCR, etc.; macOS/Linux
-/// implementations map the same methods to their own APIs.
+/// Every OS capability the agent may ask for. Linux maps these to Cinnamon/Wayland
+/// tools (AT-SPI, ydotool, wl-clipboard, DisplayConfig, plocate, ...).
 pub trait PlatformOps: Send + Sync {
+    /// Called once at startup with the application data directory.
+    fn configure(&self, _data_dir: &Path) {}
     fn name(&self) -> &'static str;
     fn ui(&self, action: &str, args: &Value) -> PlatformResult<String>;
     fn mouse(&self, action: &str, args: &Value) -> PlatformResult<String>;
@@ -36,15 +40,37 @@ pub trait PlatformOps: Send + Sync {
     fn power(&self, action: &str, args: &Value) -> PlatformResult<String>;
     fn network(&self, action: &str, args: &Value) -> PlatformResult<String>;
     fn notify(&self, title: &str, message: &str) -> PlatformResult<String>;
-    fn file_index_search(&self, query: &str, limit: usize) -> PlatformResult<String>;
+    fn notify_action(&self, action: &str, args: &Value) -> PlatformResult<String> {
+        let title = args
+            .get("title")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("HARNESS-S");
+        let body = args.get("body").and_then(Value::as_str).unwrap_or("");
+        let _ = action;
+        self.notify(title, body)
+    }
+    fn file_index_search(&self, query: &str, limit: usize, scope: &str) -> PlatformResult<String>;
     fn autostart(&self, action: &str, args: &Value) -> PlatformResult<String>;
     fn script(&self, lang: &str, source: &str) -> PlatformResult<String>;
+    fn shortcut(&self, action: &str, args: &Value) -> PlatformResult<String> {
+        let _ = action;
+        let source = args
+            .get("source")
+            .or_else(|| args.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        self.script("applescript", source)
+    }
     fn permissions(&self) -> PlatformResult<String>;
     fn system_report(&self) -> PlatformResult<String>;
+    fn system_report_with(&self, _args: &Value) -> PlatformResult<String> {
+        self.system_report()
+    }
 }
 
-/// Neutral stub for all targets: compiles everywhere, contains no macOS/Linux/Windows
-/// APIs, and never pretends an OS action happened.
+/// Neutral stub for non-Linux targets: compiles everywhere, contains no macOS/Linux/
+/// Windows APIs, and never pretends an OS action happened.
 #[derive(Default)]
 pub struct UnimplementedPlatformOps;
 
@@ -68,15 +94,23 @@ impl PlatformOps for UnimplementedPlatformOps {
     fn power(&self, action: &str, _: &Value) -> PlatformResult<String> { unavailable(&format!("power {action}")) }
     fn network(&self, action: &str, _: &Value) -> PlatformResult<String> { unavailable(&format!("network {action}")) }
     fn notify(&self, _: &str, _: &str) -> PlatformResult<String> { unavailable("notify") }
-    fn file_index_search(&self, _: &str, _: usize) -> PlatformResult<String> { unavailable("file_index_search") }
+    fn notify_action(&self, action: &str, _: &Value) -> PlatformResult<String> { unavailable(&format!("notify {action}")) }
+    fn file_index_search(&self, _: &str, _: usize, _: &str) -> PlatformResult<String> { unavailable("file_index_search") }
     fn autostart(&self, action: &str, _: &Value) -> PlatformResult<String> { unavailable(&format!("autostart {action}")) }
     fn script(&self, lang: &str, _: &str) -> PlatformResult<String> { unavailable(&format!("script {lang}")) }
+    fn shortcut(&self, action: &str, _: &Value) -> PlatformResult<String> { unavailable(&format!("shortcut {action}")) }
     fn permissions(&self) -> PlatformResult<String> { unavailable("permissions") }
     fn system_report(&self) -> PlatformResult<String> { unavailable("system_report") }
 }
 
 static PORTABLE: UnimplementedPlatformOps = UnimplementedPlatformOps;
 
+#[cfg(target_os = "linux")]
+pub fn current() -> &'static dyn PlatformOps {
+    &linux::LINUX
+}
+
+#[cfg(not(target_os = "linux"))]
 pub fn current() -> &'static dyn PlatformOps {
     &PORTABLE
 }

@@ -1425,27 +1425,56 @@ impl ToolRegistry {
             "windows" => platform::current().windows(action, args).map_err(|e| e.to_string()),
             "display" => platform::current().display(action, args).map_err(|e| e.to_string()),
             "power" => platform::current().power(action, args).map_err(|e| e.to_string()),
-            "network" => platform::current().network(action, args).map_err(|e| e.to_string()),
-            "notify" => platform::current().notify(
-                args.get("title").and_then(Value::as_str).unwrap_or("HARNESS-S"),
-                args.get("message").and_then(Value::as_str).unwrap_or(""),
-            ).map_err(|e| e.to_string()),
+            "network" => {
+                let mut effective = args.clone();
+                if action == "http"
+                    && let Some(alias) = args.get("secret_alias").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+                {
+                    if args.get("confirm").and_then(Value::as_bool) != Some(true) {
+                        return Err("network http: secret_alias требует confirm: true".into());
+                    }
+                    let secret_host = args.get("secret_host").and_then(Value::as_str).map(str::trim)
+                        .ok_or("network http: secret_host обязателен при secret_alias")?;
+                    let url = args.get("url").and_then(Value::as_str).ok_or("network http: url обязателен")?;
+                    let host = url.split_once("://").and_then(|(_, rest)| rest.split('/').next())
+                        .map(|authority| authority.rsplit('@').next().unwrap_or(authority))
+                        .map(|host_port| {
+                            if let Some(rest) = host_port.strip_prefix('[') {
+                                rest.split(']').next().unwrap_or("").to_string()
+                            } else {
+                                host_port.split(':').next().unwrap_or("").to_string()
+                            }
+                        })
+                        .unwrap_or_default();
+                    if !host.eq_ignore_ascii_case(secret_host) {
+                        return Err(format!(
+                            "network http: secret_alias можно отправить только на host «{secret_host}», а url указывает на «{host}»"
+                        ));
+                    }
+                    let secret = storage.get_secret(alias).map_err(|e| e.to_string())?
+                        .ok_or_else(|| format!("секрет «{alias}» не найден"))?;
+                    let header = args.get("secret_header").and_then(Value::as_str).unwrap_or("Authorization");
+                    let prefix = args.get("secret_prefix").and_then(Value::as_str).unwrap_or("");
+                    effective["_secret_header_name"] = json!(header);
+                    effective["_secret_header_value"] = json!(format!("{prefix}{secret}"));
+                }
+                platform::current().network(action, &effective).map_err(|e| e.to_string())
+            }
+            "notify" => platform::current().notify_action(action, args).map_err(|e| e.to_string()),
             "spotlight" => platform::current().file_index_search(
                 args.get("query").and_then(Value::as_str).unwrap_or(""),
                 args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize,
+                args.get("scope").and_then(Value::as_str).unwrap_or("home"),
             ).map_err(|e| e.to_string()),
             "launchd" => platform::current().autostart(action, args).map_err(|e| e.to_string()),
-            "app_script" | "shortcut" => {
-                let lang = if name == "shortcut" { "applescript" } else { args.get("language").and_then(Value::as_str).unwrap_or("applescript") };
+            "shortcut" => platform::current().shortcut(action, args).map_err(|e| e.to_string()),
+            "app_script" => {
+                let lang = args.get("language").and_then(Value::as_str).unwrap_or("applescript");
                 let source = args.get("source").or_else(|| args.get("name")).and_then(Value::as_str).unwrap_or("");
                 platform::current().script(lang, source).map_err(|e| e.to_string())
             }
             "permissions" => platform::current().permissions().map_err(|e| e.to_string()),
-            "system" => {
-                if args.get("action").and_then(Value::as_str) == Some("report") {
-                    platform::current().system_report().map_err(|e| e.to_string())
-                } else { platform::current().system_report().map_err(|e| e.to_string()) }
-            }
+            "system" => platform::current().system_report_with(args).map_err(|e| e.to_string()),
             "workspace" => match action {
                 "get" | "" => Ok(self.workspace.display().to_string()),
                 "set" => {
@@ -1693,8 +1722,10 @@ impl ToolRegistry {
                 Ok(format!("восстановлено: {}", target.display()))
             }
             "files" => match action {
-                "dmg_mount" | "dmg_unmount" | "dmg_eject" => Err(format!("files {action}: требует confirm и отдельного DMG-бэкенда")),
-                _ => Ok("files: список томов доступен через `system`".into()),
+                "volumes" | "" => platform::current().system_report_with(&json!({"sections": ["volumes"]})).map_err(|e| e.to_string()),
+                "eject" => Err("files eject: на Linux используй `udisksctl unmount -b <устройство>` (требуется confirm)".into()),
+                "dmg_mount" | "dmg_unmount" | "dmg_eject" => Err(format!("files {action}: DMG на Linux не монтируется (нужен confirm и отдельный DMG-бэкенд)")),
+                _ => Err(format!("files: неизвестное действие {action}")),
             },
             "contacts" | "calendar" | "share" => Err(format!("{name}: системный бэкенд macOS/Linux ещё не подключён в этом срезе")),
             _ => Err(format!("инструмент {name} зарегистрирован, но реализация для этой платформы ещё не добавлена")),
